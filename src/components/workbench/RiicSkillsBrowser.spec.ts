@@ -159,6 +159,46 @@ describe('RiicSkillsBrowser.vue', () => {
     }
   })
 
+  it('finds the v080 operators by pinyin, code name or initials and renders every stage', async () => {
+    const wrapper = mount(RiicSkillsBrowser)
+    try {
+      const input = wrapper.get<HTMLInputElement>('[data-test="search-operator-input"]')
+      for (const [query, name, stages] of [['chuxun', '初旬', 2], ['Roland', '罗兰', 3], ['mfs', '莫菲丝', 2]] as const) {
+        await input.setValue(query)
+        const card = wrapper.get(`[data-test="op-card-${name}"]`)
+        expect(card.get('.op-avatar-img').attributes('src')).toBe(getOperatorAvatarUrl(name))
+        expect(card.findAll('.skill-item')).toHaveLength(stages)
+      }
+      const icon = wrapper.get('[data-test="op-card-莫菲丝"] img[alt="去吧！卡尔顿们"]')
+      expect(icon.attributes('src')).toBe('/building_skill/bskill_tra_spd&limit_dream.webp')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('follows the dream provider from the trade skill and the beneficiary from the dorm skill', async () => {
+    const wrapper = mount(RiicSkillsBrowser)
+    try {
+      await wrapper.get('[data-test="tab-TRADING"]').trigger('click')
+      await wrapper.get('[data-test="synergy-toggle-btn"]').trigger('click')
+      await wrapper.get<HTMLInputElement>('[data-test="search-skill-input"]').setValue('爱丽丝')
+      const trade = wrapper.get('[data-test="op-card-莫菲丝"]')
+      expect(trade.findAll('.skill-name-text').map(skill => skill.text())).toEqual(['去吧！卡尔顿们'])
+      const link = trade.get('.resource-link')
+      expect(link.findAll('strong,span,button').map(element => element.text())).toEqual(['梦境', '提供', '爱丽丝', '受益', '莫菲丝'])
+      await link.get('button').trigger('click')
+
+      const dorm = wrapper.get('[data-test="op-card-爱丽丝"]')
+      const skills = dorm.findAll('.skill-item')
+      expect(skills.map(skill => skill.get('.skill-name-text').text())).toEqual(['睡前故事', '梦境呓语'])
+      expect(skills[1]!.find('.resource-link').exists()).toBe(false)
+      await skills[0]!.get('.resource-link button:last-child').trigger('click')
+      expect(wrapper.get('[data-test="op-card-莫菲丝"]').findAll('.skill-item')).toHaveLength(2)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('shows both recycling skill stages and excludes workshop skills in the recycle tab', async () => {
     const wrapper = mount(RiicSkillsBrowser)
     await wrapper.get('[data-test="tab-RECYCLE"]').trigger('click')

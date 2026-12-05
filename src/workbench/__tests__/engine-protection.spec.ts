@@ -21,11 +21,13 @@ describe('Engine Protection & Calculation Equivalence', () => {
     // Ling/Sui consumption reset. Authorized 2026-10-25 formula corrections
     // restrict control morale providers to their unlocked skills/current room,
     // gate synergy providers by skill stage, and require Texas beside Lappland.
-    // calculate.ts and the default report oracle retain their accepted baseline.
+    // v079 added Frozen River's trade/dorm skills. v080 adds Morpheus's dream
+    // trade bonus and checks built facilities before assigning support morale.
+    // The 48-hour v079 roster comparison and the default report below cover old inputs.
     // Hashes are normalized to LF.
     expect(fileSha256('engine/calculate.ts')).toBe('34739fc18ac6f96af10dda40d03e3b0fe92a698b8556dd4dfd905998ce345c4a')
-    expect(fileSha256('engine/morale.ts')).toBe('0158fdf05cd05698eef1e998f83753dc2d06422c92af04d3797bf8614afa0b62')
-    expect(fileSha256('engine/operatorRules.ts')).toBe('209f1d8765e5c1db35f3601e28ce123e6bac1109b66c08fbe63c5b86c8543558')
+    expect(fileSha256('engine/morale.ts')).toBe('4b34d4694a1e414ee3387670902e3e0d452332598563d157dee60bba43d1c539')
+    expect(fileSha256('engine/operatorRules.ts')).toBe('421e7ca0084ed8823e1e45e3ccb169389a4d008d6badcf46c5efd98df6a15232')
   })
 
   it('produces deterministic baseline report for default configuration', () => {

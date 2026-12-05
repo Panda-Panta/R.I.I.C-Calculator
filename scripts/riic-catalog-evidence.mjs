@@ -6,6 +6,77 @@ const roomLabels = { MANUFACTURE: '制造站', TRADING: '贸易站', POWER: '发
   DORMITORY: '宿舍', MEETING: '会客室', WORKSHOP: '加工站', TRAINING: '训练室', HIRE: '办公室', RECYCLE: '回收站' }
 const compact = value => value.replace(/\s+/g, '')
 
+/** Dream production and Perception conversion are independent Alice skills. */
+export function dreamSkillSynergy(operatorName, skill, terms) {
+  const id = 'cc.bd_a1_a2'
+  if (!skill.description.includes('<$' + id + '>')) return undefined
+  const dream = terms[id]
+  const lines = dream.description.split('\n')
+  const namesAfter = (lines, heading) => {
+    const index = lines.indexOf(heading)
+    assert.ok(index >= 0 && lines[index + 1], heading)
+    return lines[index + 1].split('、').map(name => name.trim())
+  }
+  const providers = namesAfter(lines, '由以下干员的基建技能提供')
+  // Follow direct skill targets only. Related variables (e.g. Perception)
+  // have their own providers, which do not supply this resource.
+  const affectedSkills = lines.filter(line => line.startsWith('可影响') && line.endsWith('相关技能'))
+    .flatMap(line => [...line.matchAll(/<\$(cc\.[^>]+)>/g)].map(match => terms[match[1]]))
+    .map(term => ({ name: term.termName, owners: namesAfter(term.description.split('\n'), '拥有该基建技能的干员') }))
+  const beneficiaries = [...new Set(affectedSkills.flatMap(term => term.owners))]
+  const grants = skill.buffId === 'dorm_rec_bd_n1_n2[000]' && providers.includes(operatorName)
+  const uses = affectedSkills.some(term => term.name === skill.buffName && term.owners.includes(operatorName))
+  if ((!grants && !uses) || !beneficiaries.length) return undefined
+  return { operators: (grants ? beneficiaries : providers).filter(name => name !== operatorName), factions: [],
+    resources: [{ name: dream.termName, providers, beneficiaries }] }
+}
+
+/** Publish only the portable portion of a verified live-data skill receipt. */
+export function summarizeUnpackerReceipt(bytes, game) {
+  const value = JSON.parse(bytes.toString('utf8'))
+  assert.equal(value.provider, 'ArknightsUnpacker')
+  assert.equal(value.mirror.commit, game.commit, 'Unpacker comparison commit differs')
+  assert.equal(value.localGame.sourceVersion, game.sourceVersion, 'Unpacker client version differs')
+  assert.equal(value.localGame.dataVersion, /VersionControl:([^\s]+)/.exec(game.sourceVersion)?.[1], 'Unpacker data version differs')
+  assert.equal(value.mirror.sourceVersion, game.sourceVersion, 'Unpacker mirror version differs')
+  for (const [key, count] of Object.entries(game.counts)) {
+    assert.equal(value.verification[key], count, 'Unpacker count differs: ' + key)
+  }
+  const tables = {}
+  for (const [filename, expected] of Object.entries(game.sources)) {
+    const name = filename.replace(/\.(?:txt|json)$/, '')
+    const table = value.tables[name]
+    const mirrorHash = value.mirror.sources[filename].sha256
+    assert.equal(mirrorHash, expected.sha256, 'Unpacker mirror hash differs: ' + filename)
+    assert.match(table.source.sha256, /^[a-f0-9]{64}$/)
+    assert.match(table.normalized.sha256, /^[a-f0-9]{64}$/)
+    tables[name] = { sourceLayer: table.source.layer, sourceSha256: table.source.sha256,
+      normalizedSha256: table.normalized.sha256, mirrorSha256: mirrorHash }
+  }
+  const { version, commit, workingTreeDirty, decoderVersion, schemaCommit, normalizerSha256 } = value.tool
+  return { schemaVersion: 1, provider: value.provider, status: 'verified', checkedAt: value.checkedAt,
+    receiptSha256: createHash('sha256').update(bytes).digest('hex'),
+    tool: { version, commit, workingTreeDirty, decoderVersion, schemaCommit, normalizerSha256 },
+    localGame: { dataVersion: value.localGame.dataVersion, sourceVersion: game.sourceVersion,
+      resourceVersion: value.localGame.resourceVersion, activeIndexSha256: value.localGame.activeIndex.sha256 },
+    mirror: { repository: value.mirror.repository, commit: game.commit }, tables,
+    verification: value.verification, unknownFields: value.unknownFields, evidenceBoundary: value.evidenceBoundary }
+}
+
+/** Keep a previous verification date only when the published snapshot is identical. */
+export function unpackerEvidenceForSnapshot(game, previous, comparisonBytes) {
+  if (comparisonBytes) return summarizeUnpackerReceipt(comparisonBytes, game)
+  if (previous?.status === 'verified' && previous.provider === 'ArknightsUnpacker' &&
+      previous.mirror.commit === game.commit && previous.localGame.sourceVersion === game.sourceVersion &&
+      previous.localGame.dataVersion === /VersionControl:([^\s]+)/.exec(game.sourceVersion)?.[1] &&
+      Object.entries(game.counts).every(([key, count]) => previous.verification[key] === count) &&
+      Object.entries(game.sources).every(([file, source]) =>
+        previous.tables[file.replace(/\.(?:txt|json)$/, '')]?.mirrorSha256 === source.sha256)) return previous
+  return { schemaVersion: 1, provider: 'ArknightsUnpacker', status: 'unverified', sourceVersion: game.sourceVersion,
+    mirror: { repository: game.repository, commit: game.commit },
+    evidenceBoundary: 'This GameData snapshot has no matching local PC comparison receipt.' }
+}
+
 /** Prior evidence selects identities to recheck; it never supplies this generation's result. */
 export function selectPrtsOperators(operators, added, previous = {}) {
   const byId = new Map(operators.map(operator => [operator.sourceId, operator]))

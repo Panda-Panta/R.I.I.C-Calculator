@@ -15,6 +15,24 @@ function scenario(name?: string, initialMorale = 24) {
 }
 
 describe.each(['mower-default', 'mower-alpha'] as const)('reception production in %s simulation', schedulingModel => {
+  it('applies Renatu’s office fatigue and keeps Roland’s clue-type preference neutral to counts', () => {
+    const workspace = scenario('罗兰').sourceWorkspace
+    workspace.mainPlan.facilities.contact.slots = [
+      { occupant: { kind: 'operator', operatorId: '初旬' }, groupId: null, replacements: [] },
+    ]
+    workspace.mainPlan.conf.workaholic.push('初旬')
+    const schedule = compileRosterSchedule(workspace, { operatorMorale: { [id('初旬')]: 4 } })
+    const report = simulateSchedule(schedule, { schedulingModel, sampleHours: 4 })
+    expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
+    const office = report.operators.find(operator => operator.operatorId === id('初旬'))!
+    expect(office.workHours).toBeCloseTo(2)
+    expect(office.exhaustedHours).toBeCloseTo(2)
+    expect(office.finalMorale).toBe(0)
+    // 126% room/ambience plus 4% rarity, 16% promotion, and 5% active staffing.
+    expect(report.receptionClues?.progress).toBeCloseTo(4 * 1.51 / 20)
+    expect(report.receptionClues?.completed).toBe(0)
+  })
+
   it('records serializable exchange production through the real scheduling and production entry', () => {
     const report = simulateSchedule(scenario('跃跃'), {
       schedulingModel, sampleHours: 24, maxStepHours: 1,

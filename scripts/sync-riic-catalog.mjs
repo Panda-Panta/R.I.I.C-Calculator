@@ -5,14 +5,15 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { pinyin } from 'pinyin-pro'
-import { selectPrtsOperators, verifyPrtsOperator, mergeLogisticsEvidence, assertRecycleRulesCurrent } from './riic-catalog-evidence.mjs'
+import { selectPrtsOperators, verifyPrtsOperator, mergeLogisticsEvidence, assertRecycleRulesCurrent,
+  dreamSkillSynergy, unpackerEvidenceForSnapshot } from './riic-catalog-evidence.mjs'
 
 // Offline generation: downloaded sources are hashed and cross-checked before any output.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const input = path.resolve(process.argv[2] ?? '')
 const output = process.argv[3] && path.resolve(process.argv[3])
 if (!process.argv[2] || !output || output === root) {
-  throw new Error('Usage: node scripts/sync-riic-catalog.mjs <verified source directory> <staging directory>')
+  throw new Error('Usage: node scripts/sync-riic-catalog.mjs <verified source directory> <staging directory> [verified Unpacker comparison JSON]')
 }
 const read = file => JSON.parse(fs.readFileSync(path.join(input, file), 'utf8'))
 const old = file => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'))
@@ -86,8 +87,10 @@ for (const [id, base] of Object.entries(characters)) {
     const phase = phases[skill.unlock.phase]
     const priorSkill = priorDisplay?.skills.find(value => value.buffId === skill.buffId && value.slot === slotIndex + 1)
     const termReferences = [...new Set([...skill.description.matchAll(/<+\$(cc\.[^>]+)>/g)].map(match => match[1]))]
-    let synergy = priorSkill?.synergy ?? null
-    if (!priorSkill) {
+    // Resource relationships are rebuilt from this version's terms.
+    const previousSynergy = priorSkill?.synergy?.resources ? null : priorSkill?.synergy
+    let synergy = dreamSkillSynergy(base.name, skill, constants.termDescriptionDict) ?? previousSynergy ?? null
+    if (!priorSkill && !synergy) {
       const factions = []
       for (const termId of termReferences) {
         const term = constants.termDescriptionDict[termId]
@@ -101,7 +104,8 @@ for (const [id, base] of Object.entries(characters)) {
       room: roomNames[skill.roomType] ?? skill.roomType, roomCode: skill.roomType,
       phase, level: skill.unlock.level, unlockDesc: phase + (skill.unlock.level > 1 ? ` Lv.${skill.unlock.level}` : ''),
       efficiency: skill.efficiency, buffColor: skill.buffColor, textColor: skill.textColor,
-      description: clean(skill.description), synergy, skillIcon: skill.skillIcon }
+      description: clean(skill.description), synergy, skillIcon: skill.skillIcon,
+      ...(termReferences.length ? { termReferences } : {}) }
     display.skills.push(value)
     decodedSkills.push({ ...value, buffCategory: skill.buffCategory, targets: skill.targets,
       targetGroupSortId: skill.targetGroupSortId,
@@ -188,6 +192,10 @@ write(skillRoot + 'catalog.decoded.json', { metadata: { ...old(skillRoot + 'cata
 write(skillRoot + 'terms.json', { sourcePath: sources['gamedata_const.json'].url, dataVersion: version,
   sourceSha256: sources['gamedata_const.json'].sha256, sourceCommit: commit, terms })
 write(skillRoot + 'gamedata-source-manifest.json', gameManifest)
+const unpackerFile = skillRoot + 'unpacker-source-manifest.json'
+const previousUnpacker = fs.existsSync(path.join(root, unpackerFile)) ? old(unpackerFile) : null
+const comparisonBytes = process.argv[4] ? fs.readFileSync(path.resolve(process.argv[4])) : null
+write(unpackerFile, unpackerEvidenceForSnapshot(gameManifest, previousUnpacker, comparisonBytes))
 write(skillRoot + 'logistics-update-manifest.json', crossCheck)
 write('src/data/riic-skills-database.json', displays, false)
 write('src/data/riic-gamedata-source-manifest.json', gameManifest)
@@ -203,8 +211,11 @@ write('src/data/support-facilities.generated.json', { sourceCommit: commit, sour
   workshop: { formulas: Object.values(building.workshopFormulas).map(formula => ({ formulaId: formula.formulaId,
     itemId: formula.itemId, name: items[formula.itemId]?.name ?? formula.itemId, baseByproductRate: formula.extraOutcomeRate })) } })
 let html = fs.readFileSync(path.join(root, skillRoot, 'riic_skills_browser.html'), 'utf8')
+const inlineJson = value => JSON.stringify(value).replaceAll('<', '\\u003c')
 assert.match(html, /const operators = \[[^\n]*\];/)
-html = html.replace(/const operators = \[[^\n]*\];/, `const operators = ${JSON.stringify(displays)};`)
+assert.match(html, /const termDefinitions = \{[^\n]*\};/)
+html = html.replace(/const operators = \[[^\n]*\];/, () => `const operators = ${inlineJson(displays)};`)
+html = html.replace(/const termDefinitions = \{[^\n]*\};/, () => `const termDefinitions = ${inlineJson(terms)};`)
 html = html.replace(/\d+ 干员 \/ \d+ 技能阶段 · v[\d.]+/, `${counts.operators} 干员 / ${counts.skillStages} 技能阶段 · v${version}`)
 if (!html.includes('data-room="RECYCLE"')) {
   html = html.replace(/( *<button[^\n]+data-room="HIRE"[^\n]+\n)/, '$1        <button class="btn-tab" data-room="RECYCLE">回收站 <span class="tab-count">0</span></button>\n')

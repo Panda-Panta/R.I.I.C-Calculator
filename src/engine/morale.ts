@@ -83,7 +83,7 @@ function assignments(config: AppConfig): Assignment[] {
     }
   }
   for (const roomType of ['office', 'reception', 'recycle'] as const) {
-    if (roomType === 'recycle' && !config.facilities.recycle) continue
+    if (!config.facilities[roomType]) continue
     const peers = selected(config, config.facilityOperatorIds[roomType] ?? [])
     for (const operator of peers) result.push({ operator, roomId: roomType, roomType, peers })
   }

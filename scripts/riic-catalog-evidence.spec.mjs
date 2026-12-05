@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { selectPrtsOperators, verifyPrtsOperator, mergeLogisticsEvidence, assertRecycleRulesCurrent } from './riic-catalog-evidence.mjs'
+import { validateUnpackerSource } from '../.codex/skills/arknights-riic-mechanics/scripts/validate.mjs'
+import { selectPrtsOperators, verifyPrtsOperator, mergeLogisticsEvidence, assertRecycleRulesCurrent,
+  dreamSkillSynergy, summarizeUnpackerReceipt, unpackerEvidenceForSnapshot } from './riic-catalog-evidence.mjs'
 
 const operator = {
   sourceId: 'char_fixture', name: '示例', slots: [[
@@ -14,6 +16,71 @@ const table = '<table><tr><th>条件</th><th>图标</th><th>技能1</th><th>房�
 const response = (html = table, extra = {}) => Buffer.from(JSON.stringify({ parse: { title: operator.name, revid: 123, text: { '*': html }, ...extra } }))
 
 describe('offline RIIC evidence regeneration', () => {
+  it('links the Dream producer and beneficiary independently of the Perception conversion slot', () => {
+    const terms = {
+      'cc.bd_a1_a2': { termName: '梦境', description: '可影响<$cc.bd_a1>感知信息相关变量\n可影响<$cc.bd_morpheus_1>去吧！卡尔顿们相关技能\n由以下干员的基建技能提供\n爱丽丝' },
+      'cc.bd_a1': { termName: '感知信息', description: '由以下干员的基建技能提供\n爱丽丝、迷迭香、夕' },
+      'cc.bd_morpheus_1': { termName: '去吧！卡尔顿们', description: '拥有该基建技能的干员\n莫菲丝' },
+    }
+    const description = '<$cc.bd_a1_a2>梦境'
+    const grants = dreamSkillSynergy('爱丽丝', { buffId: 'dorm_rec_bd_n1_n2[000]', description }, terms)
+    const uses = dreamSkillSynergy('莫菲丝', { buffName: '去吧！卡尔顿们', description }, terms)
+    expect(grants.operators).toEqual(['莫菲丝'])
+    expect(uses.operators).toEqual(['爱丽丝'])
+    expect(uses.resources).toEqual([{ name: '梦境', providers: ['爱丽丝'], beneficiaries: ['莫菲丝'] }])
+    expect(grants.resources).toEqual(uses.resources)
+    expect(dreamSkillSynergy('爱丽丝', { buffId: 'dorm_rec_bd_n1[000]', description }, terms)).toBeUndefined()
+    expect(dreamSkillSynergy('莫菲丝', { buffId: 'trade_ord_spd&limit&bd[001]', description: '效率+20%' }, terms)).toBeUndefined()
+  })
+
+  it('pins the portable Unpacker summary to the exact mirror and excludes local filesystem metadata', () => {
+    const hash = '1'.repeat(64)
+    const expected = { commit: 'abc', sourceVersion: 'VersionControl:80.0.0', counts: { operators: 441 }, sources: { 'building_data.json': { sha256: hash } } }
+    const receipt = { provider: 'ArknightsUnpacker', mirror: { commit: 'abc', sourceVersion: expected.sourceVersion, sources: expected.sources },
+      localGame: { dataVersion: '80.0.0', sourceVersion: expected.sourceVersion, activeIndex: { filename: 'private-index', sha256: hash } },
+      tables: { building_data: { source: { sha256: hash, filename: 'private-bundle' }, normalized: { sha256: hash } } },
+      tool: { version: '1', sourceFiles: ['private-source-list'] }, verification: { operators: 441 } }
+    const bytes = Buffer.from(JSON.stringify(receipt))
+    const summary = summarizeUnpackerReceipt(bytes, expected)
+    expect(summary.status).toBe('verified')
+    expect(summary.tables.building_data.mirrorSha256).toBe(hash)
+    expect(JSON.stringify(summary)).not.toContain('private-')
+    expect(() => summarizeUnpackerReceipt(bytes, { ...expected, commit: 'another' })).toThrow(/commit/)
+    expect(() => summarizeUnpackerReceipt(bytes, { ...expected, counts: { operators: 440 } })).toThrow(/count/)
+    expect(() => summarizeUnpackerReceipt(bytes, { ...expected, sources: { 'building_data.json': { sha256: '2'.repeat(64) } } })).toThrow(/hash/)
+    expect(unpackerEvidenceForSnapshot(expected, null, bytes)).toEqual(summary)
+    expect(unpackerEvidenceForSnapshot(expected, summary, null)).toBe(summary)
+    for (const changed of [{ ...expected, commit: 'another' }, { ...expected, sourceVersion: 'v81' },
+      { ...expected, counts: { operators: 442 } }, { ...expected, sources: { 'building_data.json': { sha256: '2'.repeat(64) } } }]) {
+      const evidence = unpackerEvidenceForSnapshot(changed, summary, null)
+      expect(evidence.status).toBe('unverified')
+      expect(evidence).not.toHaveProperty('tables')
+      expect(evidence).not.toHaveProperty('checkedAt')
+    }
+  })
+
+  it('rejects mixed versions, table hashes and counts before rebuilding a skill package manifest', () => {
+    const names = ['building_data', 'character_table', 'gamedata_const', 'item_table', 'data_version']
+    const hash = 'a'.repeat(64), sourceVersion = 'VersionControl:80.0.0'
+    const source = { commit: 'abc', sourceVersion, sources: Object.fromEntries(names.map(name =>
+      [name + (name === 'data_version' ? '.txt' : '.json'), { sha256: hash }])) }
+    const counts = { operators: 441, terms: 83 }
+    const pc = { schemaVersion: 1, provider: 'ArknightsUnpacker', status: 'verified', receiptSha256: hash,
+      mirror: { commit: source.commit }, localGame: { sourceVersion, dataVersion: '80.0.0' }, verification: counts,
+      tables: Object.fromEntries(names.map(name => [name, { mirrorSha256: hash }])) }
+    expect(() => validateUnpackerSource(pc, source, counts)).not.toThrow()
+    expect(() => validateUnpackerSource(pc, { ...source, commit: 'def' }, counts)).toThrow(/commit/)
+    expect(() => validateUnpackerSource({ ...pc, localGame: { ...pc.localGame, dataVersion: '79.0.0' } }, source, counts)).toThrow(/version/)
+    expect(() => validateUnpackerSource(pc, { ...source, sourceVersion: 'VersionControl:81.0.0' }, counts)).toThrow(/version/)
+    for (const name of names) {
+      expect(() => validateUnpackerSource({ ...pc, tables: { ...pc.tables, [name]: { mirrorSha256: '0'.repeat(64) } } }, source, counts)).toThrow(/hash/)
+    }
+    expect(() => validateUnpackerSource(pc, source, { ...counts, terms: 84 })).toThrow(/count/)
+    const unchecked = { schemaVersion: 1, provider: pc.provider, status: 'unverified', sourceVersion, mirror: pc.mirror }
+    expect(() => validateUnpackerSource(unchecked, source, counts)).not.toThrow()
+    expect(() => validateUnpackerSource({ ...unchecked, checkedAt: 'yesterday' }, source, counts)).toThrow(/earlier/)
+  })
+
   it('rechecks previously covered operators even when there are no additions', () => {
     expect(selectPrtsOperators([operator], [], { prts: [{ characterId: operator.sourceId, name: operator.name }] })).toEqual([operator])
   })

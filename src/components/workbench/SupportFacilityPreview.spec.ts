@@ -11,6 +11,8 @@ import type { AppConfig } from '../../domain/types'
 const HOMEBOUND = 'char_4232_hbound'
 const TOLEDO = 'char_393_toledo'
 const CLEMENSHA = 'char_4231_clemnt'
+const RENATU = 'char_4241_renatu'
+const ROLAND = 'char_4240_roland'
 const mounted: VueWrapper[] = []
 
 function stageConfig(id: string, phase: number): AppConfig {
@@ -143,6 +145,44 @@ describe('support facility previews', () => {
     await wrapper.setProps({ config: { ...withPeer, operatorMorale: { char_123_fang: 0 } } })
     expect(wrapper.text()).toContain('线索搜集速度 +20%')
     expect(wrapper.text()).toContain('2.00/h')
+  })
+
+  it('shows Renatu’s selected office skill and drops both bonuses when she exhausts', async () => {
+    const config = stageConfig(RENATU, 0)
+    config.facilityOperatorIds.office = [RENATU]
+    const wrapper = preview(config, 'contact')
+    expect(wrapper.text()).toContain('初旬的联络速度 +30%')
+    expect(wrapper.text()).toContain('2.00/h')
+    const elite = stageConfig(RENATU, 2)
+    elite.facilityOperatorIds.office = [RENATU]
+    await wrapper.setProps({ config: elite })
+    expect(wrapper.text()).toContain('联络速度 +45%')
+    await wrapper.setProps({ config: { ...elite, operatorMorale: { [RENATU]: 0 } } })
+    expect(wrapper.text()).toContain('联络速度 +0%')
+    expect(wrapper.text()).toContain('0.00/h')
+  })
+
+  it('shows Roland’s missing-clue preference only while awake with his second slot unlocked', async () => {
+    const config = stageConfig(ROLAND, 0)
+    config.facilityOperatorIds.reception = [ROLAND, CLEMENSHA]
+    const wrapper = preview(config, 'meeting')
+    expect(wrapper.text()).not.toContain('茶会邀约')
+    const elite = stageConfig(ROLAND, 2)
+    elite.facilityOperatorIds.reception = [ROLAND, CLEMENSHA]
+    await wrapper.setProps({ config: elite })
+    expect(wrapper.text()).toContain('线索板上缺少的线索')
+    expect(wrapper.text()).toContain('线索搜集速度 +35%')
+    await wrapper.setProps({ config: { ...elite, zeroMoraleOperatorIds: [ROLAND] } })
+    expect(wrapper.text()).not.toContain('茶会邀约')
+    expect(wrapper.text()).toContain('线索搜集速度 +20%')
+  })
+
+  it('keeps independent missing-clue skills visible without assuming an exchange', () => {
+    const config = createDefaultConfig()
+    config.facilityOperatorIds.reception = ['char_4215_buddy', 'char_445_wscoot']
+    const text = preview(config, 'meeting').text()
+    expect(text).toContain('罗德岛隐秘队·隐秘专家')
+    expect(text).not.toContain('骋风·眼观六路')
   })
 
   it('previews Homebound relative crafting probability for the selected unlocked formula', async () => {

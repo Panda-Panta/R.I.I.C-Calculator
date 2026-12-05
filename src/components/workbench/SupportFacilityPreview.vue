@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { NCheckbox, NSelect } from 'naive-ui'
 import type { AppConfig } from '../../domain/types'
-import { evaluateHomeboundByproduct, evaluateNewContactAndClueSkills, evaluateRecycleEfficiency, WORKSHOP_FORMULAS } from '../../engine/supportFacilitySkills'
+import { contactSkillOperator, evaluateHomeboundByproduct, evaluateNewContactAndClueSkills, evaluateRecycleEfficiency, missingClueSkillNames, WORKSHOP_FORMULAS } from '../../engine/supportFacilitySkills'
 import { currentMoraleRates } from '../../engine/morale'
 
 const props = defineProps<{ config: AppConfig; roomId: string }>()
@@ -29,8 +29,9 @@ const recycle = computed(() => recyclePreview.value.value)
 const bonuses = computed(() => evaluateNewContactAndClueSkills(props.config))
 const workshop = computed(() => evaluateHomeboundByproduct(props.config, product.value))
 const rates = computed(() => currentMoraleRates(props.config).rates)
-const hasToledo = computed(() => props.config.facilityOperatorIds.office.includes('char_393_toledo'))
+const contactOperator = computed(() => contactSkillOperator(props.config))
 const hasClemensha = computed(() => props.config.facilityOperatorIds.reception.includes('char_4231_clemnt'))
+const cluePreferences = computed(() => missingClueSkillNames(props.config))
 const hasHomebound = computed(() => props.config.facilityOperatorIds.workshop.includes('char_4232_hbound'))
 const productOptions = [...new Map(WORKSHOP_FORMULAS.map(formula => [formula.itemId, { label: formula.name, value: formula.itemId }])).values()]
 const percent = (value: number) => Number((value * 100).toFixed(2))
@@ -45,11 +46,12 @@ const percent = (value: number) => Number((value * 100).toFixed(2))
     <div v-if="config.facilities.recycle === 3" class="preview-detail">提效仅预览持续激活时的速度；排班模拟不自动投料。</div>
   </div>
   <div v-else-if="recyclePreview.error" class="support-preview preview-error" role="status" data-test="support-preview-error">{{ recyclePreview.error }}</div>
-  <div v-else-if="roomId === 'contact' && config.facilities.office > 0 && hasToledo" class="support-preview" data-test="toledo-preview">
-    德·托莱多技能：联络速度 +{{ bonuses.contactBonus }}% · 当前心情消耗 {{ rates.char_393_toledo?.toFixed(2) ?? '0.00' }}/h
+  <div v-else-if="roomId === 'contact' && contactOperator" class="support-preview" data-test="contact-preview">
+    {{ contactOperator.name }}的联络速度 +{{ bonuses.contactBonus }}% · 当前心情消耗 {{ rates[contactOperator.charId]?.toFixed(2) ?? '0.00' }}/h
   </div>
-  <div v-else-if="roomId === 'meeting' && config.facilities.reception > 0 && hasClemensha" class="support-preview" data-test="clemensha-preview">
-    克莱门莎技能：线索搜集速度 +{{ bonuses.clueBonus }}% · 当前心情消耗 {{ rates.char_4231_clemnt?.toFixed(2) ?? '0.00' }}/h
+  <div v-else-if="roomId === 'meeting' && config.facilities.reception > 0 && (hasClemensha || cluePreferences.length)" class="support-preview">
+    <div v-if="hasClemensha" data-test="clemensha-preview">克莱门莎技能：线索搜集速度 +{{ bonuses.clueBonus }}% · 当前心情消耗 {{ rates.char_4231_clemnt?.toFixed(2) ?? '0.00' }}/h</div>
+    <div v-if="cluePreferences.length">{{ cluePreferences.join('、') }}使会客室更容易获得线索板上缺少的线索。游戏数据未给出具体概率。</div>
   </div>
   <div v-else-if="roomId === 'factory' && config.facilities.workshop > 0 && hasHomebound" class="support-preview" data-test="homebound-preview">
     <n-select v-model:value="product" :options="productOptions" size="small" class="workshop-product" />

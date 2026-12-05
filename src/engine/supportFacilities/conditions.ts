@@ -5,6 +5,8 @@ export const SUPPORT_OPERATOR_IDS = {
   toledo: 'char_393_toledo',
   clementia: 'char_4231_clemnt',
   homebound: 'char_4232_hbound',
+  renatu: 'char_4241_renatu',
+  roland: 'char_4240_roland',
 } as const
 
 /** A workplace provider must still be assigned, awake and positive in the current frame. */

@@ -1,7 +1,7 @@
 {
-  "sourceCommit": "63c7cec73c3858d0ae913f85cc89af3cef4d744f",
-  "sourceVersion": "Stream://torappu-data/v079/rel79.0\nChange:127206 on 2026/10/28\nVersionControl:79.0.0",
-  "buildingSha256": "8092fc04f331b579cea088b6d8d21cc3c9af5e73823c971ba815fc5df48a99c7",
+  "sourceCommit": "a4a8be6de10f69f96490c0d3e7282759b8b0941c",
+  "sourceVersion": "Stream://torappu-data/v080/rel80.0\nChange:129750 on 2026/11/27\nVersionControl:80.0.0",
+  "buildingSha256": "1dec5fdf023274c5a80f9c4ddacb1af755b1f3f1bda564d784d736ecbdd3ab2b",
   "recycle": {
     "phases": [
       {

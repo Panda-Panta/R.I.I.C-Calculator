@@ -52,6 +52,24 @@ describe('user reference singleton admission and theoretical ranking', () => {
     place(w, 'room_3_1', ['贝洛内'])
     expect(theory(w, 'room_3_1', '贝洛内')).toBe(30)
   })
+  it.each(['main', 'backup'] as const)('ranks Morpheus using her unlocked dream skill and actual dorm in %s', role => {
+    const workspace = createDefaultWorkspace()
+    const position = { roomId: 'room_3_1' as const, slotIndex: 0 }
+    const pool = ['莫菲丝', '能天使'].map(id)
+    const rank = (phase: number) => {
+      const owned = compileOperatorInventory([
+        { operator: '莫菲丝', elitePhase: phase, level: 1 },
+        { operator: '能天使', elitePhase: 2, level: 1 },
+        { operator: '爱丽丝', elitePhase: 0, level: 1 },
+      ])
+      return rankStaffingCandidates(workspace, owned, position, pool, role)
+    }
+    expect(rank(2)).toEqual([...pool].reverse())
+    workspace.mainPlan.facilities.dormitory_1.level = 5
+    place(workspace, 'dormitory_1', ['爱丽丝'])
+    expect(rank(0)).toEqual([...pool].reverse())
+    expect(rank(2)).toEqual(pool)
+  })
   it('ranks warmed Mechanist above 35% operators independently of input order', () => {
     const w = createDefaultWorkspace(), p = { roomId: 'room_2_1' as const, slotIndex: 0 }
     const pool = ['酒神', '红豆', '机械师', '断罪者'].map(id)
