@@ -9,12 +9,14 @@ export interface TradeConditionalContext {
   presentOperators: readonly OperatorRecord[]
   eliteFacilities: number
   woodCatnip: number
+  dreamLayers: number
 }
 
 export interface ConditionalTradeBonus {
   value: number
   /** The result already contains any named same-room partner bonus. */
   includesNamedTarget: boolean
+  detail?: string
 }
 
 /** Source-backed additions that must be evaluated before a direct-percent parser. */
@@ -42,6 +44,8 @@ export function evaluateTradeConditionalSkill(
       return bonus(25 + Math.min(10, context.eliteFacilities) * 2)
     case 'trade_ord_spd&limit&bd[000]':
       return bonus(5 + context.woodCatnip * 3)
+    case 'trade_ord_spd&limit&bd[002]':
+      return { ...bonus(25 + context.dreamLayers * 3), detail: `梦境 ${context.dreamLayers} 层` }
     case 'trade_ord_spd_ext[020]':
       return bonus(25 + (presentOperators.some(operator => operator.name === '伺夜') ? 5 : 0))
     case 'trade_ord_spd_ext[021]':

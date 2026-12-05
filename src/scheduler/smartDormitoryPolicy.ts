@@ -320,6 +320,20 @@ export function findTopPerCapitaProductionOperators(
   return targets
 }
 
+/** Reserve a bed for each member of the largest shift and one spare. */
+export function minimumFreeDormBeds(workspace: RosterWorkspace): number {
+  const groups = new Map<string, number>()
+  for (const room of Object.values(workspace.mainPlan.facilities)) {
+    if (room.type === 'dormitory') continue
+    for (const slot of room.slots) {
+      if (slot.occupant.kind === 'operator' && slot.groupId) {
+        groups.set(slot.groupId, (groups.get(slot.groupId) ?? 0) + 1)
+      }
+    }
+  }
+  return Math.max(1, ...groups.values()) + 1
+}
+
 export function applySmartDormitoryPolicy(
   workspace: RosterWorkspace,
   options: SmartDormitoryOptions = {},
@@ -515,24 +529,11 @@ export function applySmartDormitoryPolicy(
   }
   const keeperReport: Record<string, { aoe?: string; single?: string }> = {}
 
-  // Calculate maxGroupSize and required Free beds
-  const groupSizes = new Map<string, number>()
-  for (const [rId, fac] of Object.entries(facilities)) {
-    if (rId.startsWith('dormitory')) continue
-    for (const slot of fac.slots) {
-      if (slot.occupant.kind === 'operator' && slot.groupId) {
-        groupSizes.set(slot.groupId, (groupSizes.get(slot.groupId) ?? 0) + 1)
-      }
-    }
-  }
-  const maxGroupSize = Math.max(0, ...groupSizes.values(), 1)
-  const minRequiredFreeBeds = maxGroupSize + 1
-
   let totalDormBeds = 0
   for (const dId of dormIds) {
     totalDormBeds += facilities[dId]?.slots.length ?? 0
   }
-  const maxPermanentAllowed = Math.max(0, totalDormBeds - minRequiredFreeBeds)
+  const maxPermanentAllowed = Math.max(0, totalDormBeds - minimumFreeDormBeds(workspace))
 
   let currentPermanentCount = fiammettaRoomId ? 1 : 0
   for (const dId of dormIds) {

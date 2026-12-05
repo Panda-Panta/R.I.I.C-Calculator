@@ -10,6 +10,7 @@ import { hasConsumptionSkill } from './fixedDuty'
 import { rosterIncomeSearchSteps, type IncomeSearchResult } from './rosterIncomeSearch'
 import { validatePhysicalRoster } from './rosterDraft'
 import { generateMolecularCandidates } from './molecularSynthesis'
+import { proposeMorpheusDormKeeper } from './morpheusDormCandidate'
 import { computeManufacturingRoster, type ComputedRosterCalculation } from './computedManufacturingRoster'
 import { runGlobalPerCapitaReplacement } from './globalPerCapitaReplacement'
 import { preservesFormedCombinations } from './combinationIntegrity'
@@ -353,6 +354,16 @@ function* smartRosterSteps(
     uniqueCandidates.push({ id: 'computed-assignment', workspace: computed.workspace,
       staticScore: completeShiftScores(computed.workspace, inventory)?.mean ?? null, simScore: null, diagnostics: [] })
   }
+  }
+
+  for (const original of uniqueCandidates) {
+    const workspace = proposeMorpheusDormKeeper(original.workspace, inventory, lockedPositions, lockedOperators)
+    if (!workspace) continue
+    const fingerprint = workspaceFingerprint(workspace)
+    if (seenFingerprints.has(fingerprint)) continue
+    seenFingerprints.add(fingerprint)
+    uniqueCandidates.push({ id: original.id + '-dream', workspace, staticScore: null, simScore: null, diagnostics: [] })
+    break
   }
 
   if (options.enableBackupGeneration === true) {

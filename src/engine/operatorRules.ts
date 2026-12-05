@@ -800,9 +800,11 @@ export function evaluateOperators(
         const conditional = evaluateTradeConditionalSkill(skill, {
           config, roomOperators: activeOperators, presentOperators: globalContext.presentOperators,
           eliteFacilities: globalContext.eliteFacilities, woodCatnip: globalContext.woodCatnip,
+          dreamLayers: globalContext.dreamLayers,
         })
         if (conditional) {
           applied = conditional.value
+          facilityDetail = conditional.detail ?? ''
         } else if (skill.buffId === 'trade_ord_spd&dorm&lv[010]' || skill.buffId === 'trade_ord_spd&dorm&lv[000]') {
           const multiplier = skill.buffId.endsWith('[010]') ? 2 : 1
           applied = config.facilities.dormitories.reduce<number>((sum, level) => sum + level, 0) * multiplier

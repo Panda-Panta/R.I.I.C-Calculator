@@ -231,6 +231,13 @@
 
               <!-- Skill Description with Rich Annotations -->
               <div class="skill-desc-text" v-html="formatRichDesc(s.description, s.synergy)"></div>
+              <div v-for="resource in s.synergy?.resources" :key="resource.name" class="resource-link">
+                <strong>{{ resource.name }}</strong>
+                <span>提供</span>
+                <button v-for="name in resource.providers" :key="name" type="button" @click="showLinkedOperator(name)">{{ name }}</button>
+                <span>受益</span>
+                <button v-for="name in resource.beneficiaries" :key="name" type="button" @click="showLinkedOperator(name)">{{ name }}</button>
+              </div>
             </div>
           </div>
         </div>
@@ -377,6 +384,11 @@ const resetAllFilters = () => {
   selectedProf.value = '全部'
   onlySynergies.value = false
   displayLimit.value = 60
+}
+
+function showLinkedOperator(name: string) {
+  resetAllFilters()
+  opQuery.value = name
 }
 
 // Filtered List
@@ -1087,6 +1099,26 @@ const formatRichDesc = (desc: string, synergy: RiicSkillSynergy | null): string 
   font-size: 13px;
   line-height: 1.6;
   color: #cbd5e1;
+}
+
+.resource-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.resource-link button {
+  border: none;
+  background: transparent;
+  color: #38bdf8;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
 }
 
 /* Synergy Highlights and Popovers */

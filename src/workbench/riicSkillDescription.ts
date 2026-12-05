@@ -6,6 +6,7 @@ export interface RiicSkillSynergyFaction {
 export interface RiicSkillSynergy {
   operators?: string[]
   factions?: RiicSkillSynergyFaction[]
+  resources?: { name: string; providers: string[]; beneficiaries: string[] }[]
 }
 
 const htmlEntities: Record<string, string> = {

@@ -37,13 +37,13 @@ describe('owned operator skill stages', () => {
     const before = JSON.stringify(OPERATORS)
     const full=compileOperatorInventory(fullCatalogIdleInventory())
     expect(full.valid).toBe(true)
-    expect(full.operators).toHaveLength(438)
+    expect(full.operators).toHaveLength(441)
     expect(full.operators.every(operator=>operator.matchesMaximumSkills)).toBe(true)
     for (const operator of OPERATORS) {
       const max = operator.rarity <= 2 ? [0,30] : operator.rarity === 3 ? [1,55] : [2,70 + (operator.rarity - 4)*10]
       expect(selectUnlockedSkills(operator,max[0]!,max[1]!).map(s => s.buffId),operator.name).toEqual(operator.skills.map(s => s.buffId))
     }
-    expect(OPERATORS).toHaveLength(438)
+    expect(OPERATORS).toHaveLength(441)
     expect(JSON.stringify(OPERATORS)).toBe(before)
   })
 })

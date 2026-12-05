@@ -1,8 +1,8 @@
 {
-  "sourcePath": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/63c7cec73c3858d0ae913f85cc89af3cef4d744f/zh_CN/gamedata/excel/gamedata_const.json",
-  "dataVersion": "79.0.0",
-  "sourceSha256": "6d0cddc5153b4b43c9cddd829b3c075da109f246b0229398a97bcca03db08109",
-  "sourceCommit": "63c7cec73c3858d0ae913f85cc89af3cef4d744f",
+  "sourcePath": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/a4a8be6de10f69f96490c0d3e7282759b8b0941c/zh_CN/gamedata/excel/gamedata_const.json",
+  "dataVersion": "80.0.0",
+  "sourceSha256": "5d949a4fc9bafe845482ec3a4009fd5df0b745470bcb3f8d24132827ee17bc0f",
+  "sourceCommit": "a4a8be6de10f69f96490c0d3e7282759b8b0941c",
   "terms": {
     "cc.bd_A_1": {
       "termId": "cc.bd_A_1",
@@ -77,12 +77,17 @@
     "cc.bd_a1_a2": {
       "termId": "cc.bd_a1_a2",
       "termName": "梦境",
-      "description": "可影响<$cc.bd_a1><@cc.rem>感知信息</></>相关变量\n由以下干员的基建技能提供\n爱丽丝"
+      "description": "可影响<$cc.bd_a1><@cc.rem>感知信息</></>相关变量\n可影响<$cc.bd_morpheus_1><@cc.rem>去吧！卡尔顿们</></>相关技能\n由以下干员的基建技能提供\n爱丽丝"
     },
     "cc.bd_a1_a3": {
       "termId": "cc.bd_a1_a3",
       "termName": "小节",
       "description": "可影响<$cc.bd_a1><@cc.rem>感知信息</></>相关变量\n由以下干员的基建技能提供\n车尔尼"
+    },
+    "cc.bd_morpheus_1": {
+      "termId": "cc.bd_morpheus_1",
+      "termName": "去吧！卡尔顿们",
+      "description": "拥有该基建技能的干员\n莫菲丝"
     },
     "cc.bd.costdrop": {
       "termId": "cc.bd.costdrop",
@@ -419,47 +424,47 @@
     "schemaVersion": 1,
     "provider": "arkntools",
     "route": "https://arkntools.app/#/riic",
-    "retrievedAt": "2026-11-05T05:26:29.220501+00:00",
+    "retrievedAt": "2026-12-05T18:39:38.637Z",
     "checkUrl": "https://data.arkntools.app/check.json",
     "check": {
-      "mapMd5": "ce5c405e",
-      "timestamp": 1793596383822,
+      "mapMd5": "334647cd",
+      "timestamp": 1796167973093,
       "version": "2.5.0"
     },
-    "mapUrl": "https://data.arkntools.app/map.ce5c405e.json",
-    "mapSha256": "01032818becb830898e2e19042b98bbd9076e747d7969959c7148f6617b273c4",
+    "mapUrl": "https://data.arkntools.app/map.334647cd.json",
+    "mapSha256": "d5311a4f1a374ee23437e82993d65b57d278fcf0ba5d3e3803236a9d8e4de35d",
     "resources": {
       "building": {
-        "url": "https://data.arkntools.app/data/building.a267480d.json",
-        "filename": "building.a267480d.json",
-        "sha256": "0629be80d8a1536b71d0cae7e1b74e707c15c38f5d7926e3066e6a057cd28aec"
+        "url": "https://data.arkntools.app/data/building.e9ffae13.json",
+        "filename": "building.e9ffae13.json",
+        "sha256": "004c6c4a4c535101f88abe4263e93cb646a7f8d49565a16d876e823e441bbe4b"
       },
       "character": {
-        "url": "https://data.arkntools.app/data/character.333962cd.json",
-        "filename": "character.333962cd.json",
-        "sha256": "f5dfca3d15b5e38e8bfc17c09345a5fbb98c3f99c74933fb4fdf3406b11db347"
+        "url": "https://data.arkntools.app/data/character.9d44d674.json",
+        "filename": "character.9d44d674.json",
+        "sha256": "2a96ef181528e2600552ba6871c1cced917951d509078cccf918799437b941f8"
       },
       "cnBuilding": {
-        "url": "https://data.arkntools.app/locales/cn/building.ac5ab471.json",
-        "filename": "building.ac5ab471.json",
-        "sha256": "9644cfa201c3584e6c3de2c3ead4bdc928ffdfd9cfd919e56427c815cd764a66"
+        "url": "https://data.arkntools.app/locales/cn/building.b1360ef2.json",
+        "filename": "building.b1360ef2.json",
+        "sha256": "5c245e35cfb798efeb14ed32510a3779a55aea0fdd251a5a1cb022334fcfdf4c"
       },
       "cnCharacter": {
-        "url": "https://data.arkntools.app/locales/cn/character.c5ac09b5.json",
-        "filename": "character.c5ac09b5.json",
-        "sha256": "43ac1660898a0e17d08fa5b9f7112476bcc85c2794931eb44a0d4e89e1f17c82"
+        "url": "https://data.arkntools.app/locales/cn/character.60e788fd.json",
+        "filename": "character.60e788fd.json",
+        "sha256": "1a5106f608b6741a311154108f81900633b64c7ed03ad95b67ddddae7270e996"
       },
       "cnTerm": {
-        "url": "https://data.arkntools.app/locales/cn/term.3ed0dfee.json",
-        "filename": "term.3ed0dfee.json",
-        "sha256": "7001712ee09aefe8cf8fbeac61a2fbf3d483d982378ca779e44ba7f4fba1bf5b"
+        "url": "https://data.arkntools.app/locales/cn/term.9b298dd0.json",
+        "filename": "term.9b298dd0.json",
+        "sha256": "6e73afb4db62a17ca5c2d583320734b6a0599c26e50a4742d86214a1a82dac86"
       }
     },
     "verification": {
-      "operators": 438,
-      "skillStageEntries": 944,
-      "skillTagLabels": 778,
-      "terms": 82,
+      "operators": 441,
+      "skillStageEntries": 951,
+      "skillTagLabels": 785,
+      "terms": 83,
       "comparison": "All obtainable operator stages match GameData skill IDs, unlocks, facility types, names, raw descriptions and icons."
     }
   }

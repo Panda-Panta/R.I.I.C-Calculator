@@ -8,12 +8,56 @@ import { evaluateNewContactAndClueSkills } from './supportFacilitySkills'
 
 const clem = 'char_4231_clemnt'
 const toledo = 'char_393_toledo'
+const renatu = 'char_4241_renatu'
+const roland = 'char_4240_roland'
 function atStage(id: string, phase: number): OperatorRecord {
   const operator = OPERATOR_MAP.get(id)!
   return { ...operator, skills: selectUnlockedSkills(operator, phase, 1) }
 }
 
 describe('new logistics conditions and morale', () => {
+  it.each([[0, 30], [1, 30], [2, 45]])('Renatu E%s provides %s contact speed and pays one extra mood per hour', (phase, speed) => {
+    const config = createDefaultConfig()
+    config.operatorRecords = { [renatu]: atStage(renatu, phase) }
+    config.controlOperatorIds = ['char_002_amiya']
+    config.facilityOperatorIds.office = [renatu]
+    expect(evaluateNewContactAndClueSkills(config).contactBonus).toBe(speed)
+    expect(currentMoraleRates(config).rates[renatu]).toBeCloseTo(1.95)
+
+    config.zeroMoraleOperatorIds = [renatu]
+    expect(evaluateNewContactAndClueSkills(config).contactBonus).toBe(0)
+    expect(currentMoraleRates(config).rates[renatu]).toBeUndefined()
+    config.zeroMoraleOperatorIds = []
+    config.facilities.office = 0
+    expect(evaluateNewContactAndClueSkills(config).contactBonus).toBe(0)
+    expect(currentMoraleRates(config).rates[renatu]).toBeUndefined()
+
+    config.facilities.office = 3
+    config.facilityOperatorIds.office = [toledo]
+    config.facilityOperatorIds.reception = [renatu]
+    expect(evaluateNewContactAndClueSkills(config).contactBonus).toBe(30)
+    expect(currentMoraleRates(config).rates[renatu]).toBeCloseTo(.95)
+  })
+
+  it.each([[0, .15], [1, .15], [2, .2]])('Roland E%s restores %s to his dorm, retaining only the strongest group effect', (phase, bonus) => {
+    const config = createDefaultConfig()
+    const fang = 'char_123_fang', durin = 'char_501_durin'
+    config.controlOperatorIds = []
+    config.operatorRecords = { [roland]: atStage(roland, phase) }
+    config.facilities.dormitories = [5, 5]
+    config.facilityOperatorIds.dormitories = [[roland, fang], [durin]]
+    const moods = new Map([[roland, 0], [fang, 10]])
+    const read = () => evaluateDormitoryRecovery(config, 0, moods, 5000)
+    const separate = read()
+    expect(separate.unquantified).toEqual([])
+    expect(separate.rates.get(roland)).toBeCloseTo(4 + bonus)
+    expect(separate.rates.get(fang)).toBeCloseTo(4 + bonus)
+    config.facilityOperatorIds.dormitories = [[roland, fang, durin], []]
+    expect(read().rates.get(fang)).toBeCloseTo(4.25)
+    config.facilityOperatorIds.dormitories = [[fang], [roland, durin]]
+    expect(read().rates.get(fang)).toBe(4)
+  })
+
   it.each([[0, false, 2], [2, false, 2], [2, true, 3]] as const)(
     'Clemensha E%s with coworker=%s consumes %s per hour', (phase, together, expected) => {
       const config = createDefaultConfig()

@@ -39,7 +39,7 @@
 
 ## 纳入范围
 
-共 907 个索引文件，其中应用 TypeScript/Vue/CSS 文件 318 个，业务测试文件 421 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
+共 913 个索引文件，其中应用 TypeScript/Vue/CSS 文件 319 个，业务测试文件 424 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
 
 ### 根目录管理入口
 
@@ -93,12 +93,14 @@
 │   ├── mower-plan-source-manifest.json
 │   ├── new-operators-v078.md
 │   ├── new-operators-v079.md
+│   ├── new-operators-v080.md
 │   ├── orders.md
 │   ├── package-manifest.json
 │   ├── riic_skills_browser.html
 │   ├── simulation.md
 │   ├── taxonomy.md
-│   └── terms.json
+│   ├── terms.json
+│   └── unpacker-source-manifest.json
 ├── scripts/
 │   ├── check-freshness.mjs
 │   ├── query.mjs
@@ -323,6 +325,7 @@ src/
 │   ├── morale.spec.ts
 │   ├── morale.ts
 │   ├── moraleSui.spec.ts
+│   ├── morpheusDream.spec.ts
 │   ├── newLogisticsImpact.spec.ts
 │   ├── newLogisticsRules.spec.ts
 │   ├── operatorGroups.ts
@@ -472,6 +475,8 @@ src/
 │   ├── molecularCandidateCoverage.spec.ts
 │   ├── molecularSynthesis.spec.ts
 │   ├── molecularSynthesis.ts
+│   ├── morpheusDormCandidate.spec.ts
+│   ├── morpheusDormCandidate.ts
 │   ├── mowerLearnedCandidates.spec.ts
 │   ├── multiStartSearch.spec.ts
 │   ├── multiStartSearch.ts
@@ -942,7 +947,8 @@ src/
 │   │   ├── mowerQrConstants.ts
 │   │   ├── mowerQrCurrent.spec.ts
 │   │   ├── mowerRecycle.spec.ts
-│   │   └── newOperatorsV079.spec.ts
+│   │   ├── newOperatorsV079.spec.ts
+│   │   └── newOperatorsV080.spec.ts
 │   ├── composables/
 │   │   ├── useSmartRosterGeneration.spec.ts
 │   │   ├── useSmartRosterGeneration.ts
@@ -1022,8 +1028,8 @@ src/
 
 | 位置 | 文件数 |
 | --- | ---: |
-| `public/avatar/` | 441 |
-| `public/building_skill/` | 565 |
+| `public/avatar/` | 444 |
+| `public/building_skill/` | 566 |
 | `public/licenses/` | 1 |
 | `public/product/` | 5 |
 | `public/.nojekyll` | 1 |

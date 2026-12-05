@@ -23,6 +23,7 @@ export interface RiicGlobalContext {
   /** Physical presence, including exhausted occupants; use assignedOperators for active providers. */
   presentOperators: readonly OperatorRecord[]
   assignedOperators: readonly OperatorRecord[]
+  dreamLayers: number
   perceptionInformation: GlobalResourceValue
   thoughtChain: GlobalResourceValue
   silentResonance: GlobalResourceValue
@@ -196,8 +197,9 @@ function derivePerceptionInformation(
   config: AppConfig,
   activeOperatorIds?: ReadonlySet<string>,
   moraleValues?: ReadonlyMap<string, number>,
-): { value: number; details: string[]; rosmontisActive: boolean; ebenholzActive: boolean } {
+): { value: number; details: string[]; dreamLayers: number; rosmontisActive: boolean; ebenholzActive: boolean } {
   let value = 0
+  let dreamLayers = 0
   const details: string[] = []
   const activeInRooms = (type: 'manufacture' | 'trading') => new Set(
     config.rooms
@@ -231,9 +233,12 @@ function derivePerceptionInformation(
   config.facilityOperatorIds.dormitories.forEach((operatorIds, index) => {
     const level = config.facilities.dormitories[index] ?? 0
     const activeIds = operatorIds.filter((id) => isActive(id, config, activeOperatorIds))
-    if ((activeIds.includes('char_338_iris') && hasOperatorSkill(config,'char_338_iris','dorm_rec_bd_n1[000]'))) {
-      value += level
-      details.push(`爱丽丝 +${level}`)
+    if (activeIds.includes('char_338_iris') && hasOperatorSkill(config, 'char_338_iris', 'dorm_rec_bd_n1_n2[000]')) {
+      dreamLayers += level
+      if (hasOperatorSkill(config, 'char_338_iris', 'dorm_rec_bd_n1[000]')) {
+        value += level
+        details.push(`爱丽丝 +${level}`)
+      }
     }
     if ((activeIds.includes('char_4047_pianst') && hasOperatorSkill(config,'char_4047_pianst','dorm_rec_bd_n1[100]'))) {
       value += level
@@ -254,7 +259,7 @@ function derivePerceptionInformation(
     details.push('令 +10')
   }
 
-  return { value, details, rosmontisActive, ebenholzActive }
+  return { value, details, dreamLayers, rosmontisActive, ebenholzActive }
 }
 
 function deriveAdditionalGoldProductionLines(
@@ -472,6 +477,7 @@ export function buildRiicGlobalContext(
     assignedOperators,
     ...controlResources,
     eliteFacilities: occupiedGroupFacilities(config, 'elite'),
+    dreamLayers: perception.dreamLayers,
     perceptionInformation,
     thoughtChain,
     silentResonance,
