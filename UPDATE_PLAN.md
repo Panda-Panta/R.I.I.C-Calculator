@@ -1,4 +1,4 @@
-# 2026-12-06 国服 v080 干员与基建算法
+# 2026-12-06 国服 v080 干员与基建算法（主线、后勤 skill 与本机安装已交付）
 
 - 从与计算器同在 Arknights 目录的 ArknightsUnpacker 重新提取本机游戏五表，核对完整槽位、阶段、后勤术语与当前公开来源。相对线上 v079 已识别莫菲丝、初旬、罗兰，同时核查旧干员、术语和设施参数的变化。
 - 采用与远端 main、test 相同的完整源码基线 `bce3a3e5296a89588d96fa23f8d1feebd702c34d`。独立检出和源码归档保存在原工程 `artifacts/gamedata-20261206/`，备份 `source-before.zip` 的 SHA-256 为 `430730cc72d3527d69f1e1eb40a6aa11a9bc8b5ef47904ecfae2995ef19fe4a3`。
@@ -10,6 +10,10 @@
 - 真实 Chrome 158 验证干员库、三人头像与七阶段图标、主班和候补录入；断网离线 skill 可检索全七阶段，能从爱丽丝与莫菲丝双向定位梦境，外部请求为零。未测真实游戏运行效果或线索掉率。资源固定 Mower `8cc62708`。既有 Mower 排班/回收源码的变化与旧 PRTS 页面复核结果见 [freshness](.codex/skills/arknights-riic-mechanics/references/freshness.md)。
 - 已将同级解包查询写入正式后勤 skill、本机 live-data skill 及原始工程实际加载的 skill 入口。独立 skill [PR #6](https://github.com/Panda-Panta/arknights-riic-mechanics/pull/6) 已合并至 `9cd80365`，test 已同步。可安装 ZIP 26 文件通过逐项校验，SHA-256 `7f669dfd9da8730fe5488845e9082a2f414da592c1c36a81a54efe8daf9d81a6`。来源核验、浏览器、排班数值和程序备份保存在原工程 `artifacts/gamedata-20261206/`。
 - 自动排班按实际练度让莫菲丝进入贸易主班和候补候选。精二时在普通贸易位与宿舍均允许调整的范围内比较梦境组合，保留原排班、已有锁定、绑组、候补及换班所需床位。两组小型排班均跑完 24h 预热及 72h 采样，爱丽丝由一级宿舍调整至五级后的日均加权产出为 2600→2800，已有五级宿舍爱丽丝时换入莫菲丝为 2733.33→2800。去掉莫菲丝，排班、候选、诊断及收益与 v079 对照完全一致。本轮独立审查提出的三项问题均已修复并复核。自动配员与架构专项 74 项通过，安全安装同步夹具 15 项通过。
+- 计算器 [PR #47](https://github.com/Panda-Panta/R.I.I.C-Calculator/pull/47) 已合并。候选 `1d48631e` 与拉回的主线 `f29d3b4acf296cde6c2c0b679f2c73d57c4b6bb6` 的源码树均为 `04f604f5cfe665340853c101ab2172a2ce877185`，远端 test 已普通快进。类型检查、结构索引校验与生产构建通过。本机全量回归 6,099 项通过，外部 Excel 排班审计按项目默认设置跳过，另有 1 项自动排班长测超过 120 秒。使用最终提交和原限时单独复测，该用例在 67.35 秒内通过。
+- 安装前预览确认 5 个旧管理文件可清理。脚本已备份并校验原安装的 1,051 个文件，更新后逐项验证 1,026 个管理文件及 28 个原有非管理文件。安装清单 SHA-256 为 `497dcfc6919ecdb2c7493fac7a6d022776a838849d3b1243818d52a81ea93f10`。安装使用同一源码树的干净构建，BUILD-INFO 记录主线 `f29d3b4a`、软件版本 1.1.3，保留原生外壳。预览、完整备份和同步结果在本次独立检出的 `artifacts/install-sync/v080-preview/` 及 `v080-install/`。
+- 实际启动安装目录中的桌面程序，在独立 WebView2 配置中用拼音或英文检索三人，读到 2、2、3 个阶段并解码全部头像和技能图标。公网 [GitHub Pages](https://panda-panta.github.io/R.I.I.C-Calculator/) 已部署，在线主包包含三人，四份新增图片与来源哈希一致。桌面及线上收据分别见原工程 `artifacts/gamedata-20261206/installed-runtime.json` 和 `pages-v080.json`。
+- 实际主线的 [Windows 发布流水线](https://github.com/Panda-Panta/R.I.I.C-Calculator/actions/runs/47559790182) 一次通过，最终 424 个测试文件共 6,105 项通过，1 项可选外部审计跳过。流水线校验便携包内资源后发布了 [Windows x64 预发布包](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases/tag/commit-f29d3b4acf296cde6c2c0b679f2c73d57c4b6bb6)。ZIP 为 69,743,611 字节，发布资产摘要与随包 SHA256SUMS.txt 一致，SHA-256 为 `52202be0b2193b7f69be71c5602d9b21b4cada5c873efd865a0c7468bbc5a9ae`。[Pages 部署](https://github.com/Panda-Panta/R.I.I.C-Calculator/actions/runs/47559790240) 通过。本次交付记录仅更新本文，程序及安装追溯到上述主线提交。
 
 # 2026-11-05 v079 六名新干员录入（源码、skill 与本机文件已交付）
 
