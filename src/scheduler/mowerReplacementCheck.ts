@@ -52,11 +52,23 @@ function ordinaryReplacements(data:MowerSchedulingData,owner:MowerOperatorState)
  const candidates=owner.multiGroup?mowerSharedReplacements(owner,mowerRestingBindingGroups(data,owner)):owner.replacement
  return candidates.filter(name=>name!=='Free'&&!trade(data,name))
 }
+function hasMultipleOrdinaryReplacementsWith(data:MowerSchedulingData,owner:MowerOperatorState,coverName:string):boolean {
+ const raw=owner.multiGroup?mowerSharedReplacements(owner,mowerRestingBindingGroups(data,owner)):owner.replacement
+ let foundCover=false,first='',distinct=0
+ for(let i=0;i<raw.length;i++){
+  const name=raw[i]!
+  if(name==='Free'||trade(data,name))continue
+  if(name===coverName)foundCover=true
+  if(distinct===0){first=name;distinct=1}
+  else if(distinct===1&&name!==first)distinct=2
+  if(foundCover&&distinct>=2)return true
+ }
+ return false
+}
 function applies(data:MowerSchedulingData,target:MowerReplacementCheckTarget):boolean {
  const owner=data.operators[target.owner],cover=data.operators[target.cover]
  if(target.room.startsWith('dorm')||target.room==='train'||target.index<0||data.plan[target.room]?.[target.index]!==target.owner||!owner?.isHigh()||!cover||cover.isHigh()||cover.workaholic||cover.currentRoom!==target.room||cover.currentIndex!==target.index)return false
- const candidates=ordinaryReplacements(data,owner)
- return candidates.includes(target.cover)&&new Set(candidates).size>1
+ return hasMultipleOrdinaryReplacementsWith(data,owner,target.cover)
 }
 function reservations(data:MowerSchedulingData,queue:MowerTaskQueue,task:MowerTask,options:MowerReplacementCheckOptions){
  const tasks=queue.tasks.filter(other=>other!==task)
@@ -89,7 +101,7 @@ export function mowerReplacementCheckSnapshot(data:MowerSchedulingData,queue:Mow
  return structuredClone({target,environment:JSON.stringify({
   slots:data.plan[target.room],candidates,
   limits:[...names].sort().flatMap(name=>{const op=data.operators[name];return op?[[name,op.lowerLimit,op.upperLimit,op.restInFull,op.workaholic,data.excludedCandidates.has(name)]]:[]}),
-  occupants:Object.values(data.operators).filter(op=>op.currentRoom===target.room).map(op=>[op.currentIndex,op.name]).sort((a,b)=>Number(a[0])-Number(b[0])||String(a[1]).localeCompare(String(b[1]))),
+  occupants:data.operatorList().filter(op=>op.currentRoom===target.room).map(op=>[op.currentIndex,op.name]).sort((a,b)=>Number(a[0])-Number(b[0])||String(a[1]).localeCompare(String(b[1]))),
   product:options.productByRoom?.[target.room]??null,
   refreshDrained:(options.refreshDrainedNames??[]).flatMap(name=>{const op=data.operators[name];return op?[[name,op.currentRoom,op.currentIndex]]:[]}).sort(),
  }),observations,reservations:[[...names].filter(name=>reserved.names.has(name)).sort(),[...positions].filter(position=>reserved.slots.has(position)).sort()],
@@ -100,20 +112,46 @@ export function syncMowerReplacementChecks(data:MowerSchedulingData,queue:MowerT
  if(!data.alpha||options.initialMoodReadPending)return
  // Discovery does not move operators. Match currentOperator's first actor at a
  // coordinate, rather than currentRoom's deliberately last-write room view.
- const occupants=new Map<string,Map<number,MowerOperatorState>>()
- for(const op of Object.values(data.operators)){
-  const room=op.currentRoom,index=op.currentIndex
-  let row=occupants.get(room);if(!row){row=new Map();occupants.set(room,row)}
-  if(!row.has(index))row.set(index,op)
- }
- const concrete=new Set(queue.tasks.filter(task=>!task.replacementCheck&&(task===options.currentTask||task.timeMicros<=data.nowMicros)).flatMap(task=>Object.entries(task.plan).flatMap(([room,row])=>row.flatMap((name,index)=>name!=='Current'&&name!==occupants.get(room)?.get(index)?.name?[alphaPosition(room,index)]:[]))))
  const targets=new Map<string,MowerReplacementCheckTarget>()
- if(!options.emergencyFrozen)for(const [room,row] of Object.entries(data.plan))row.forEach((owner,index)=>{
-  const cover=occupants.get(room)?.get(index)?.name;if(!cover)return
-  const target={room,index,owner,cover};if(applies(data,target))targets.set(key(target),target)
- })
+ if(!options.emergencyFrozen){
+  const plan=data.plan,ops=data.operators
+  for(const room in plan){
+   if(room.startsWith('dorm')||room==='train')continue
+   const row=plan[room]!
+   for(let index=0;index<row.length;index++){
+    const coverOp=data.currentOperator(room,index)
+    if(!coverOp||coverOp.isHigh()||coverOp.workaholic)continue
+    const ownerName=row[index]!
+    const ownerOp=ops[ownerName]
+    if(!ownerOp||!ownerOp.isHigh())continue
+    if(hasMultipleOrdinaryReplacementsWith(data,ownerOp,coverOp.name)){
+     const target:MowerReplacementCheckTarget={room,index,owner:ownerName,cover:coverOp.name}
+     targets.set(key(target),target)
+    }
+   }
+  }
+ }
+ const tasks=queue.tasks
+ let hasExistingChecks=false
+ for(let i=0;i<tasks.length;i++){if(tasks[i]!.replacementCheck){hasExistingChecks=true;break}}
+ if(targets.size===0&&!hasExistingChecks)return
+ const concrete=new Set<string>()
+ const nowMicros=data.nowMicros,currentTask=options.currentTask
+ for(let i=0;i<tasks.length;i++){
+  const task=tasks[i]!
+  if(task.replacementCheck||task!==currentTask&&task.timeMicros>nowMicros)continue
+  const taskPlan=task.plan
+  for(const room in taskPlan){
+   const row=taskPlan[room]!
+   for(let index=0;index<row.length;index++){
+    const name=row[index]!
+    if(name!=='Current'&&name!==data.currentOperator(room,index)?.name)concrete.add(alphaPosition(room,index))
+   }
+  }
+ }
  const existing=new Set<string>(),remove=new Set<MowerTask>()
- for(const task of queue.tasks){
+ for(let i=0;i<tasks.length;i++){
+  const task=tasks[i]!
   const check=task.replacementCheck;if(!check)continue
   const id=key(check.target)
   if(!targets.has(id)||existing.has(id)||concrete.has(alphaPosition(check.target.room,check.target.index))&&!task.retainsExecution){remove.add(task);continue}
@@ -128,7 +166,7 @@ export function syncMowerReplacementChecks(data:MowerSchedulingData,queue:MowerT
    delete check.failure;delete task.executionFailure;task.executionRetained=true
   }
  }
- queue.tasks=queue.tasks.filter(task=>!remove.has(task))
+ if(remove.size)queue.tasks=tasks.filter(task=>!remove.has(task))
  for(const [id,target] of targets){
   if(existing.has(id)||concrete.has(alphaPosition(target.room,target.index)))continue
   const task=new MowerTask({time:fromMowerMicros(data.nowMicros),metadata:`替班心情检查：${data.operators[target.cover]!.nativeName}`})

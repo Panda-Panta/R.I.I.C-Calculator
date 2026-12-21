@@ -22,6 +22,25 @@ for (const [id, term] of Object.entries(terms)) {
   }
 }
 
+const MEMBERS_BY_DIMENSION: Record<IdentityDimension, Map<string, ReadonlySet<string>>> = {
+  nationId: new Map(),
+  groupId: new Map(),
+  teamId: new Map(),
+}
+for (const [key, termId] of Object.entries(IDENTITY_TERMS)) {
+  const members = termMembers.get(termId)
+  if (!members) continue
+  const sep = key.indexOf(':')
+  const dim = key.slice(0, sep) as IdentityDimension
+  const val = key.slice(sep + 1)
+  MEMBERS_BY_DIMENSION[dim].set(val, members)
+}
+
+const FACTION_DIMENSIONS = new Map<string, IdentityDimension>([
+  ['sui', 'groupId'], ['lgd', 'groupId'], ['rainbow', 'teamId'], ['kjerag', 'nationId'], ['karlan', 'groupId'],
+  ['student', 'teamId'], ['lee', 'teamId'], ['sargon', 'nationId'], ['abyssal', 'groupId'],
+])
+
 /** Identity follows raw isSpChar metadata; no name or ID-number heuristics. */
 export function isRiicAlter(operator: OperatorRecord): boolean {
   return operator.isAlter === true
@@ -40,20 +59,19 @@ export function matchesRiicIdentity(
   dimension: IdentityDimension,
   value: string,
 ): boolean {
-  const termId = IDENTITY_TERMS[dimension + ':' + value]
-  const members = termId ? termMembers.get(termId) : undefined
-  if (members) return members.has(operator.name)
-  return effectiveRiicIdentity(operator)[dimension] === value
+  const members = MEMBERS_BY_DIMENSION[dimension].get(value)
+  if (members !== undefined) return members.has(operator.name)
+  return (operator.isAlter === true ? null : operator[dimension]) === value
 }
 
 /** Legacy mood rules pass one semantic group key; resolve its dimension explicitly. */
 export function matchesRiicFaction(operator: OperatorRecord, ...keys: string[]): boolean {
-  const dimensions: Record<string, IdentityDimension> = {
-    sui: 'groupId', lgd: 'groupId', rainbow: 'teamId', kjerag: 'nationId', karlan: 'groupId',
-    student: 'teamId', lee: 'teamId', sargon: 'nationId', abyssal: 'groupId',
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    const dimension = FACTION_DIMENSIONS.get(key)
+    if (dimension !== undefined && matchesRiicIdentity(operator, dimension, key)) {
+      return true
+    }
   }
-  return keys.some(key => {
-    const dimension = dimensions[key]
-    return dimension !== undefined && matchesRiicIdentity(operator, dimension, key)
-  })
+  return false
 }

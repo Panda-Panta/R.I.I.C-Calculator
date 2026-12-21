@@ -1,4 +1,4 @@
-import { operatorFor, hasOperatorSkill } from '../domain/operatorContext'
+import { operatorFor } from '../domain/operatorContext'
 import { matchesRiicFaction as isFaction, isRiicAlter as isAlter } from '../domain/riicIdentity'
 import { OPERATOR_MAP, type OperatorRecord, type OperatorSkill } from '../domain/operators'
 import type { AppConfig, OperatorMoraleResult, OutputRoom, RoomType } from '../domain/types'
@@ -16,15 +16,9 @@ interface Assignment {
   peers: OperatorRecord[]
 }
 
-interface ResourceValues {
-  enthusiasm: number
-  fireworks: number
-}
-
 interface RateSnapshot {
-  rates: Map<string, number>
-  details: Map<string, string[]>
-  resources: ResourceValues
+  rates: Record<string, number>
+  details: Record<string, string[]>
 }
 
 export interface CurrentMoraleRates {
@@ -41,18 +35,6 @@ export interface MoraleSimulation {
   roomShiftDetails: Record<string, string[]>
 }
 
-function dormitoryRecoveryPerHour(config: AppConfig) {
-  const builtDorms = config.facilities.dormitories.filter(level => level > 0)
-  if (!builtDorms.length) return 0
-  return builtDorms
-    .reduce<number>((sum, level) => sum + 1.5 + level * 0.5, 0) /
-    builtDorms.length
-}
-
-function leavesAtZeroMorale(operatorId: string, config: AppConfig) {
-  return operatorId !== 'char_285_medic2' && !(config.workaholicOperatorIds ?? []).includes(operatorId)
-}
-
 const MLYNAR_EXTENDED_SKILLS = new Set([
   '左膀右臂', 'S.W.E.E.P.', '零食网络', '清理协议', '替身', '必要责任', '护卫',
   '小小的领袖', '独善其身', '笑靥如春', '金盏花诗会', '捍卫之道', '博识生手',
@@ -66,377 +48,773 @@ const CUSTOM_MOOD_SKILLS = new Set([
   '“未完的故事”', '羁绊相生', '成效优先', '英雄的骄傲·β',
 ])
 
-function selected(config: AppConfig, ids: string[]) {
-  return ids.map((id) => operatorFor(config, id)).filter((item): item is OperatorRecord => Boolean(item))
+const SUPPORT_OPERATOR_ID_SET = new Set<string>(Object.values(SUPPORT_OPERATOR_IDS))
+const MLYNAR_OTHER_FACILITY_TYPES = new Set<Assignment['roomType']>(['power', 'manufacture', 'trading', 'office', 'reception'])
+const MLYNAR_BONUS_TYPES = new Set<Assignment['roomType']>(['power', 'office', 'reception'])
+
+const RELEVANT_ROOM_TYPES: Record<Assignment['roomType'], string> = {
+  office: 'HIRE',
+  reception: 'MEETING',
+  control: 'CONTROL',
+  manufacture: 'MANUFACTURE',
+  trading: 'TRADING',
+  power: 'POWER',
+  recycle: 'RECYCLE',
 }
 
-function assignments(config: AppConfig): Assignment[] {
-  const result: Assignment[] = []
-  const controlPeers = selected(config, config.controlOperatorIds)
-  for (const operator of controlPeers) {
-    result.push({ operator, roomId: '控制中枢', roomType: 'control', peers: controlPeers })
+const CONSUME_RE = /心情每小时消耗([+-])([\d.]+)/
+const RECOVER_RE = /心情每小时恢复\+([\d.]+)/
+const SCOPE_OTHERS_RE = /除自身以外|其余干员/
+const SCOPE_ROOM_RE = /当前制造站内所有干员|贸易站内(?:全体)?干员|全体心情|控制中枢内所有干员/
+const SAME_ROOM_RE = /当与(.+?)在同一个(?:制造站|贸易站)时/
+const CONTROL_TOGETHER_RE = /当与(.+?)进驻控制中枢一起工作时/
+
+type MoodScope = 'room' | 'others' | 'self'
+
+interface ParsedMoraleSkill {
+  isCustomMood: boolean
+  mentionsDorm: boolean
+  requiresExpRecipe: boolean
+  isTexasPartner: boolean
+  isMeetSpdCostChar: boolean
+  sameRoomPartnerName: string | null
+  controlTogetherPartnerName: string | null
+  consumptionDelta: number | null
+  moodScope: MoodScope
+}
+
+const parsedMoraleSkillCache = new WeakMap<OperatorSkill, ParsedMoraleSkill>()
+
+function getParsedMoraleSkill(skill: OperatorSkill): ParsedMoraleSkill {
+  let cached = parsedMoraleSkillCache.get(skill)
+  if (cached !== undefined) return cached
+
+  const desc = skill.description
+  const buffId = skill.buffId
+
+  let delta: number | null = null
+  const consume = CONSUME_RE.exec(desc)
+  if (consume) {
+    delta = (consume[1] === '+' ? 1 : -1) * Number(consume[2])
+  } else {
+    const recover = RECOVER_RE.exec(desc)
+    if (recover) delta = -Number(recover[1])
   }
-  for (const room of config.rooms) {
-    const peers = selected(config, room.operatorIds)
-    for (const operator of peers) {
-      result.push({ operator, roomId: room.id, roomType: room.type, room, peers })
+
+  const scope: MoodScope = SCOPE_OTHERS_RE.test(desc)
+    ? 'others'
+    : SCOPE_ROOM_RE.test(desc)
+      ? 'room'
+      : 'self'
+
+  const sameRoom = SAME_ROOM_RE.exec(desc)
+  const controlTogether = CONTROL_TOGETHER_RE.exec(desc)
+
+  cached = {
+    isCustomMood: CUSTOM_MOOD_SKILLS.has(skill.name),
+    mentionsDorm: desc.includes('宿舍'),
+    requiresExpRecipe: desc.includes('生产作战记录类配方时'),
+    isTexasPartner: buffId === 'trade_ord_limit&cost_P[000]' || buffId === 'trade_ord_limit&cost_P[001]',
+    isMeetSpdCostChar: buffId === 'meet_spd&cost_char[000]',
+    sameRoomPartnerName: sameRoom ? sameRoom[1]! : null,
+    controlTogetherPartnerName: controlTogether ? controlTogether[1]! : null,
+    consumptionDelta: delta,
+    moodScope: scope,
+  }
+  parsedMoraleSkillCache.set(skill, cached)
+  return cached
+}
+
+function hasBuff(op: OperatorRecord, buffId: string): boolean {
+  const skills = op.skills
+  for (let i = 0; i < skills.length; i++) {
+    if (skills[i]!.buffId === buffId) return true
+  }
+  return false
+}
+
+function dormitoryRecoveryPerHour(config: AppConfig) {
+  let sum = 0
+  let count = 0
+  const dorms = config.facilities.dormitories
+  for (let i = 0; i < dorms.length; i++) {
+    const level = dorms[i]!
+    if (level > 0) {
+      sum += 1.5 + level * 0.5
+      count++
     }
   }
-  for (const roomType of ['office', 'reception', 'recycle'] as const) {
-    if (!config.facilities[roomType]) continue
-    const peers = selected(config, config.facilityOperatorIds[roomType] ?? [])
-    for (const operator of peers) result.push({ operator, roomId: roomType, roomType, peers })
+  return count ? sum / count : 0
+}
+
+function leavesAtZeroMorale(operatorId: string, config: AppConfig) {
+  return operatorId !== 'char_285_medic2' && !(config.workaholicOperatorIds ?? []).includes(operatorId)
+}
+
+function hasControlSkill(a: Assignment | undefined, buffId: string): boolean {
+  if (a === undefined) return false
+  const skills = a.operator.skills
+  for (let i = 0; i < skills.length; i++) {
+    const s = skills[i]!
+    if (s.roomType === 'CONTROL' && s.buffId === buffId) return true
+  }
+  return false
+}
+
+function selected(config: AppConfig, ids: readonly string[]): OperatorRecord[] {
+  const result: OperatorRecord[] = []
+  const records = config.operatorRecords
+  if (records !== undefined) {
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!
+      const op = records[id] ?? OPERATOR_MAP.get(id)
+      if (op !== undefined) result.push(op)
+    }
+  } else {
+    for (let i = 0; i < ids.length; i++) {
+      const op = OPERATOR_MAP.get(ids[i]!)
+      if (op !== undefined) result.push(op)
+    }
   }
   return result
 }
 
-function relevantRoomType(roomType: Assignment['roomType']) {
-  return roomType === 'office' ? 'HIRE' : roomType === 'reception' ? 'MEETING' : roomType === 'control' ? 'CONTROL' : roomType.toUpperCase()
+function assignments(config: AppConfig): Assignment[] {
+  const result: Assignment[] = []
+  const controlIds = config.controlOperatorIds
+  if (controlIds.length > 0) {
+    const controlPeers = selected(config, controlIds)
+    for (let i = 0; i < controlPeers.length; i++) {
+      result.push({ operator: controlPeers[i]!, roomId: '控制中枢', roomType: 'control', peers: controlPeers })
+    }
+  }
+  const rooms = config.rooms
+  for (let i = 0; i < rooms.length; i++) {
+    const room = rooms[i]!
+    const opIds = room.operatorIds
+    if (opIds.length === 0) continue
+    const peers = selected(config, opIds)
+    for (let j = 0; j < peers.length; j++) {
+      result.push({ operator: peers[j]!, roomId: room.id, roomType: room.type, room, peers })
+    }
+  }
+  const facilities = config.facilities
+  const facOps = config.facilityOperatorIds
+  if (facilities.office) {
+    const ids = facOps.office
+    if (ids !== undefined && ids.length > 0) {
+      const peers = selected(config, ids)
+      for (let j = 0; j < peers.length; j++) result.push({ operator: peers[j]!, roomId: 'office', roomType: 'office', peers })
+    }
+  }
+  if (facilities.reception) {
+    const ids = facOps.reception
+    if (ids !== undefined && ids.length > 0) {
+      const peers = selected(config, ids)
+      for (let j = 0; j < peers.length; j++) result.push({ operator: peers[j]!, roomId: 'reception', roomType: 'reception', peers })
+    }
+  }
+  if (facilities.recycle) {
+    const ids = facOps.recycle
+    if (ids !== undefined && ids.length > 0) {
+      const peers = selected(config, ids)
+      for (let j = 0; j < peers.length; j++) result.push({ operator: peers[j]!, roomId: 'recycle', roomType: 'recycle', peers })
+    }
+  }
+  return result
 }
 
-function activeAssignments(all: Assignment[], activeIds: Set<string>) {
-  return all.filter((assignment) => activeIds.has(assignment.operator.charId))
-}
-
-function conditionMatches(skill: OperatorSkill, assignment: Assignment, activeIds: Set<string>, config: AppConfig) {
-  const description = skill.description
-  const peers = assignment.peers.filter(peer => activeIds.has(peer.charId) &&
-    (skill.buffId !== 'meet_spd&cost_char[000]' || isSupportOperatorWorking(config, peer.charId, activeIds)))
-  if (!supportSkillConditionMatches(skill, assignment.operator.charId, peers.map(peer => peer.charId))) return false
-  if (description.includes('生产作战记录类配方时') && assignment.room?.product !== 'exp') return false
-  if (skill.buffId === 'trade_ord_limit&cost_P[000]' || skill.buffId === 'trade_ord_limit&cost_P[001]') {
-    return assignment.peers.some(peer => peer.name === '德克萨斯')
+function conditionMatchesParsed(
+  skill: OperatorSkill,
+  parsed: ParsedMoraleSkill,
+  assignment: Assignment,
+  activeIds: Set<string>,
+  config: AppConfig,
+): boolean {
+  if (parsed.isMeetSpdCostChar) {
+    const activePeerIds: string[] = []
+    const peers = assignment.peers
+    for (let i = 0; i < peers.length; i++) {
+      const id = peers[i]!.charId
+      if (activeIds.has(id) && isSupportOperatorWorking(config, id, activeIds)) {
+        activePeerIds.push(id)
+      }
+    }
+    if (!supportSkillConditionMatches(skill, assignment.operator.charId, activePeerIds)) return false
   }
-  const sameRoom = description.match(/当与(.+?)在同一个(?:制造站|贸易站)时/)
-  if (sameRoom) {
-    return assignment.peers.some((peer) => peer.name === sameRoom[1] && activeIds.has(peer.charId))
+  if (parsed.requiresExpRecipe && assignment.room?.product !== 'exp') return false
+  if (parsed.isTexasPartner) {
+    const peers = assignment.peers
+    for (let i = 0; i < peers.length; i++) {
+      if (peers[i]!.name === '德克萨斯') return true
+    }
+    return false
   }
-  const controlTogether = description.match(/当与(.+?)进驻控制中枢一起工作时/)
-  if (controlTogether) {
-    return assignment.peers.some((peer) => peer.name === controlTogether[1] && activeIds.has(peer.charId))
+  if (parsed.sameRoomPartnerName !== null) {
+    const targetName = parsed.sameRoomPartnerName
+    const peers = assignment.peers
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i]!
+      if (peer.name === targetName && activeIds.has(peer.charId)) return true
+    }
+    return false
+  }
+  if (parsed.controlTogetherPartnerName !== null) {
+    const targetName = parsed.controlTogetherPartnerName
+    const peers = assignment.peers
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i]!
+      if (peer.name === targetName && activeIds.has(peer.charId)) return true
+    }
+    return false
   }
   return true
-}
-
-function consumptionDelta(description: string): number | null {
-  const consume = description.match(/心情每小时消耗([+-])([\d.]+)/)
-  if (consume) return (consume[1] === '+' ? 1 : -1) * Number(consume[2])
-  const recover = description.match(/心情每小时恢复\+([\d.]+)/)
-  return recover ? -Number(recover[1]) : null
-}
-
-function moodScope(description: string): 'room' | 'others' | 'self' {
-  if (/除自身以外|其余干员/.test(description)) return 'others'
-  if (/当前制造站内所有干员|贸易站内(?:全体)?干员|全体心情|控制中枢内所有干员/.test(description)) {
-    return 'room'
-  }
-  return 'self'
-}
-
-function resources(
-  config: AppConfig,
-  all: Assignment[],
-  activeIds: Set<string>,
-  morale: Map<string, number>,
-): ResourceValues {
-  const activeControlIds = new Set(
-    activeAssignments(all, activeIds)
-      .filter((item) => item.roomType === 'control')
-      .map((item) => item.operator.charId),
-  )
-  let enthusiasm = 0
-  if (activeControlIds.has('char_4186_tmoris')) enthusiasm += 10
-  if (activeControlIds.has('char_4183_mortis')) enthusiasm += 20
-  if (activeControlIds.has('char_4185_amoris')) enthusiasm += 10
-  if (activeControlIds.has('char_4184_dolris')) {
-    enthusiasm += Math.max(
-      0,
-      Math.min(config.facilities.dormitories.filter(level => level > 0).length * 5, config.dormitoryOccupantCount),
-    )
-  }
-
-  const fireworks = deriveWorldlyFireworks(config, activeIds, morale)
-
-  return { enthusiasm, fireworks }
-}
-
-function targetsForScope(
-  source: Assignment,
-  all: Assignment[],
-  activeIds: Set<string>,
-  scope: ReturnType<typeof moodScope>,
-) {
-  if (scope === 'self') return [source]
-  return source.peers
-    .filter((peer) => activeIds.has(peer.charId))
-    .filter((peer) => scope !== 'others' || peer.charId !== source.operator.charId)
-    .map((peer) => all.find((item) => item.operator.charId === peer.charId))
-    .filter((item): item is Assignment => Boolean(item))
 }
 
 function computeRates(
   config: AppConfig,
   all: Assignment[],
   activeIds: Set<string>,
-  morale: Map<string, number>,
+  getMorale: () => Map<string, number>,
+  includeDetails: boolean,
 ): RateSnapshot {
-  const rates = new Map<string, number>()
-  const details = new Map<string, string[]>()
-  const active = activeAssignments(all, activeIds)
-  const activeControl = active.filter((item) => item.roomType === 'control')
+  const rates: Record<string, number> = {}
+  const details: Record<string, string[]> = {}
+
+  const active: Assignment[] = []
+  const activeControl: Assignment[] = []
+
+  // Control center special operators (at most 5 in control, single switch avoids Map + 22 lookups)
+  let amiyaInControl: Assignment | undefined
+  let lingInControl: Assignment | undefined
+  let chenInControl: Assignment | undefined
+  let kroos2InControl: Assignment | undefined
+  let lava2InControl: Assignment | undefined
+  let hbisc2InControl: Assignment | undefined
+  let ashInControl: Assignment | undefined
+  let blitzInControl: Assignment | undefined
+  let rfrostInControl: Assignment | undefined
+  let tachakInControl: Assignment | undefined
+  let gnosisInControl: Assignment | undefined
+  let pocaInControl: Assignment | undefined
+  let hmauInControl: Assignment | undefined
+  let varkisInControl: Assignment | undefined
+  let theresaInControl: Assignment | undefined
+  let chongyueInControl: Assignment | undefined
+  let sakikoInControl: Assignment | undefined
+  let mutsumiInControl: Assignment | undefined
+  let dolrisInControl: Assignment | undefined
+  let amorisInControl: Assignment | undefined
+  let tmorisInControl: Assignment | undefined
+  let gladiiaInControl: Assignment | undefined
+  let mlynarInControl: Assignment | undefined
+  let wisdelInControl: Assignment | undefined
+
+  let waaiFuRooms: Set<string> | null = null
+  let chimes: Assignment | undefined
+  let shu: Assignment | undefined
+
+  for (let i = 0; i < all.length; i++) {
+    const assignment = all[i]!
+    const charId = assignment.operator.charId
+    if (!activeIds.has(charId)) continue
+    active.push(assignment)
+    const rt = assignment.roomType
+    if (rt === 'control') {
+      activeControl.push(assignment)
+      if (amiyaInControl === undefined && assignment.operator.name === '阿米娅') amiyaInControl = assignment
+      switch (charId) {
+        case 'char_2023_ling': if (lingInControl === undefined) lingInControl = assignment; break
+        case 'char_010_chen': if (chenInControl === undefined) chenInControl = assignment; break
+        case 'char_1021_kroos2': if (kroos2InControl === undefined) kroos2InControl = assignment; break
+        case 'char_1011_lava2': if (lava2InControl === undefined) lava2InControl = assignment; break
+        case 'char_1024_hbisc2': if (hbisc2InControl === undefined) hbisc2InControl = assignment; break
+        case 'char_456_ash': if (ashInControl === undefined) ashInControl = assignment; break
+        case 'char_457_blitz': if (blitzInControl === undefined) blitzInControl = assignment; break
+        case 'char_458_rfrost': if (rfrostInControl === undefined) rfrostInControl = assignment; break
+        case 'char_459_tachak': if (tachakInControl === undefined) tachakInControl = assignment; break
+        case 'char_206_gnosis': if (gnosisInControl === undefined) gnosisInControl = assignment; break
+        case 'char_197_poca': if (pocaInControl === undefined) pocaInControl = assignment; break
+        case 'char_226_hmau': if (hmauInControl === undefined) hmauInControl = assignment; break
+        case 'char_4166_varkis': if (varkisInControl === undefined) varkisInControl = assignment; break
+        case 'char_4134_cetsyr': if (theresaInControl === undefined) theresaInControl = assignment; break
+        case 'char_2024_chyue': if (chongyueInControl === undefined) chongyueInControl = assignment; break
+        case 'char_4182_oblvns': if (sakikoInControl === undefined) sakikoInControl = assignment; break
+        case 'char_4183_mortis': if (mutsumiInControl === undefined) mutsumiInControl = assignment; break
+        case 'char_4184_dolris': if (dolrisInControl === undefined) dolrisInControl = assignment; break
+        case 'char_4185_amoris': if (amorisInControl === undefined) amorisInControl = assignment; break
+        case 'char_4186_tmoris': if (tmorisInControl === undefined) tmorisInControl = assignment; break
+        case 'char_474_glady': if (gladiiaInControl === undefined) gladiiaInControl = assignment; break
+        case 'char_4064_mlynar': if (mlynarInControl === undefined) mlynarInControl = assignment; break
+        case 'char_1035_wisdel': if (wisdelInControl === undefined) wisdelInControl = assignment; break
+      }
+    } else if (rt === 'manufacture') {
+      if (charId === 'char_243_waaifu') {
+        if (waaiFuRooms === null) waaiFuRooms = new Set<string>()
+        waaiFuRooms.add(assignment.roomId)
+      } else if (shu === undefined && charId === 'char_2025_shu') {
+        shu = assignment
+      }
+    } else if (rt === 'trading') {
+      if (chimes === undefined && charId === 'char_4083_chimes') {
+        chimes = assignment
+      }
+    }
+  }
+
   const activeControlCount = activeControl.length
-  const resourceValues = resources(config, all, activeIds, morale)
-  const lingResetsSuiConsumption = activeControl.some(item =>
-    item.operator.charId === 'char_2023_ling' && hasOperatorSkill(config, item.operator.charId, 'control_facCostReset[000]'),
-  )
-  const resetConsumptionIds = new Set(lingResetsSuiConsumption
-    ? activeControl.filter(item => isFaction(item.operator, 'sui')).map(item => item.operator.charId)
-    : [])
 
-  const add = (target: Assignment, delta: number, detail: string) => {
-    if (resetConsumptionIds.has(target.operator.charId)) return
-    rates.set(target.operator.charId, (rates.get(target.operator.charId) ?? 0) + delta)
-    const targetDetails = details.get(target.operator.charId) ?? []
-    if (!targetDetails.includes(detail)) targetDetails.push(detail)
-    details.set(target.operator.charId, targetDetails)
-  }
-  const addAll = (targets: Assignment[], delta: number, detail: string) => {
-    for (const target of targets) add(target, delta, detail)
+  const lingResetsSuiConsumption = lingInControl !== undefined && hasBuff(lingInControl.operator, 'control_facCostReset[000]')
+  let resetConsumptionIds: Set<string> | null = null
+  if (lingResetsSuiConsumption) {
+    resetConsumptionIds = new Set<string>()
+    for (let i = 0; i < activeControlCount; i++) {
+      const op = activeControl[i]!.operator
+      if (isFaction(op, 'sui')) resetConsumptionIds.add(op.charId)
+    }
   }
 
-  for (const assignment of active) {
-    let rate = 1 - activeControlCount * 0.05
-    const baseDetails = [
-      '基础消耗 1/h',
-      `控制中枢 ${activeControlCount} 人：-${(activeControlCount * 0.05).toFixed(2)}/h`,
-    ]
+  let cachedEnthusiasm: number | null = null
+  const getEnthusiasm = (): number => {
+    if (cachedEnthusiasm !== null) return cachedEnthusiasm
+    let val = 0
+    if (tmorisInControl !== undefined) val += 10
+    if (mutsumiInControl !== undefined) val += 20
+    if (amorisInControl !== undefined) val += 10
+    if (dolrisInControl !== undefined) {
+      let builtDormCount = 0
+      const dorms = config.facilities.dormitories
+      for (let i = 0; i < dorms.length; i++) {
+        if (dorms[i]! > 0) builtDormCount++
+      }
+      val += Math.max(0, Math.min(builtDormCount * 5, config.dormitoryOccupantCount))
+    }
+    cachedEnthusiasm = val
+    return val
+  }
+
+  let cachedFireworks: number | null = null
+  const getFireworks = (): number => {
+    if (cachedFireworks !== null) return cachedFireworks
+    cachedFireworks = deriveWorldlyFireworks(config, activeIds, getMorale())
+    return cachedFireworks
+  }
+
+  const add = (id: string, delta: number, detail?: string) => {
+    if (resetConsumptionIds !== null && resetConsumptionIds.has(id)) return
+    if (delta !== 0) {
+      rates[id] = (rates[id] ?? 0) + delta
+    } else if (rates[id] === undefined) {
+      rates[id] = 0
+    }
+    if (includeDetails && detail !== undefined) {
+      const targetDetails = details[id]
+      if (targetDetails === undefined) {
+        details[id] = [detail]
+      } else if (!targetDetails.includes(detail)) {
+        targetDetails.push(detail)
+      }
+    }
+  }
+  const addAll = (targets: readonly Assignment[], delta: number, detail?: string) => {
+    for (let i = 0; i < targets.length; i++) add(targets[i]!.operator.charId, delta, detail)
+  }
+
+  const controlBaseReduction = activeControlCount * 0.05
+  const controlBaseRate = 1 - controlBaseReduction
+  const controlBaseLabel = includeDetails ? `控制中枢 ${activeControlCount} 人：-${controlBaseReduction.toFixed(2)}/h` : ''
+
+  for (let i = 0; i < active.length; i++) {
+    const assignment = active[i]!
+    let rate = controlBaseRate
+    let roomCount = 0
+    let roomReduction = 0
     if (assignment.roomType === 'manufacture' || assignment.roomType === 'trading') {
-      const count = assignment.room?.operatorIds.length ?? 0
-      const reduction = count >= 3 ? 0.1 : count >= 2 ? 0.05 : 0
-      rate -= reduction
-      if (reduction) baseDetails.push(`${count} 人进驻减免：-${reduction.toFixed(2)}/h`)
+      roomCount = assignment.room?.operatorIds.length ?? 0
+      roomReduction = roomCount >= 3 ? 0.1 : roomCount >= 2 ? 0.05 : 0
+      if (roomReduction) rate -= roomReduction
     }
-    if (resetConsumptionIds.has(assignment.operator.charId)) {
-      baseDetails.push('令·杯莫停：同中枢岁干员仅保留基础消耗与中枢人数减免')
+    const id = assignment.operator.charId
+    rates[id] = rate
+    if (includeDetails) {
+      const baseDetails = ['基础消耗 1/h', controlBaseLabel]
+      if (roomReduction) {
+        baseDetails.push(`${roomCount} 人进驻减免：-${roomReduction.toFixed(2)}/h`)
+      }
+      if (resetConsumptionIds !== null && resetConsumptionIds.has(id)) {
+        baseDetails.push('令·杯莫停：同中枢岁干员仅保留基础消耗与中枢人数减免')
+      }
+      details[id] = baseDetails
     }
-    rates.set(assignment.operator.charId, rate)
-    details.set(assignment.operator.charId, baseDetails)
   }
 
-  const waaiFuRooms = new Set(
-    active
-      .filter((item) => item.operator.charId === 'char_243_waaifu' && item.roomType === 'manufacture')
-      .map((item) => item.roomId),
-  )
-  const shouldCancelPositiveSelf = (
-    source: Assignment,
-    delta: number,
-    scope: ReturnType<typeof moodScope>,
-  ) => delta > 0 && scope === 'self' && waaiFuRooms.has(source.roomId)
-
-  for (const source of active) {
-    for (const skill of source.operator.skills.filter((item) => item.roomType === relevantRoomType(source.roomType))) {
-      if (CUSTOM_MOOD_SKILLS.has(skill.name) || !conditionMatches(skill, source, activeIds, config)) continue
-      if (skill.description.includes('宿舍')) continue
-      const delta = consumptionDelta(skill.description)
+  for (let i = 0; i < active.length; i++) {
+    const source = active[i]!
+    const targetRoomType = RELEVANT_ROOM_TYPES[source.roomType]
+    const skills = source.operator.skills
+    for (let j = 0; j < skills.length; j++) {
+      const skill = skills[j]!
+      if (skill.roomType !== targetRoomType) continue
+      const parsed = getParsedMoraleSkill(skill)
+      if (parsed.isCustomMood || parsed.mentionsDorm) continue
+      const delta = parsed.consumptionDelta
       if (delta === null) continue
-      const scope = moodScope(skill.description)
-      if (shouldCancelPositiveSelf(source, delta, scope)) {
-        add(source, 0, `槐琥·团队精神：消除 ${source.operator.name}·${skill.name} 的自身消耗`)
+      if (!conditionMatchesParsed(skill, parsed, source, activeIds, config)) continue
+      const scope = parsed.moodScope
+      if (delta > 0 && scope === 'self' && waaiFuRooms !== null && waaiFuRooms.has(source.roomId)) {
+        if (includeDetails) {
+          add(source.operator.charId, 0, `槐琥·团队精神：消除 ${source.operator.name}·${skill.name} 的自身消耗`)
+        }
         continue
       }
-      addAll(
-        targetsForScope(source, all, activeIds, scope),
+      const detail = includeDetails
+        ? `${source.operator.name}·${skill.name}：${delta > 0 ? '+' : ''}${delta}/h`
+        : undefined
+      if (scope === 'self') {
+        add(source.operator.charId, delta, detail)
+      } else {
+        const peers = source.peers
+        const sourceId = source.operator.charId
+        for (let k = 0; k < peers.length; k++) {
+          const peerId = peers[k]!.charId
+          if (!activeIds.has(peerId)) continue
+          if (scope === 'others' && peerId === sourceId) continue
+          add(peerId, delta, detail)
+        }
+      }
+    }
+  }
+
+  if (activeControlCount > 0) {
+    const applyCountRecovery = (
+      source: Assignment | undefined,
+      buffId: string,
+      predicate: (operator: OperatorRecord) => boolean,
+      amount: number,
+      label: string,
+    ) => {
+      if (!hasControlSkill(source, buffId)) return
+      let count = 0
+      for (let i = 0; i < activeControlCount; i++) {
+        if (predicate(activeControl[i]!.operator)) count++
+      }
+      if (count) {
+        addAll(
+          activeControl,
+          -count * amount,
+          includeDetails ? `${label}：${count} 人，-${(count * amount).toFixed(2)}/h` : undefined,
+        )
+      }
+    }
+
+    if (chenInControl !== undefined) {
+      applyCountRecovery(chenInControl, 'control_mp_cost&faction[000]', (operator) => isFaction(operator, 'lgd'), 0.05, '陈·德才兼备')
+    }
+    if (kroos2InControl !== undefined) {
+      applyCountRecovery(kroos2InControl, 'control_mp_cost&faction[900]', isAlter, 0.05, includeDetails ? `${kroos2InControl.operator.name}·异格者` : '')
+    }
+    if (lava2InControl !== undefined) {
+      applyCountRecovery(lava2InControl, 'control_mp_cost&faction[900]', isAlter, 0.05, includeDetails ? `${lava2InControl.operator.name}·异格者` : '')
+    }
+    if (hbisc2InControl !== undefined) {
+      applyCountRecovery(hbisc2InControl, 'control_mp_cost&faction[900]', isAlter, 0.05, includeDetails ? `${hbisc2InControl.operator.name}·异格者` : '')
+    }
+    if (ashInControl !== undefined) {
+      applyCountRecovery(ashInControl, 'control_mp_cost&faction[990]', (operator) => isFaction(operator, 'rainbow'), 0.05, includeDetails ? `${ashInControl.operator.name}·彩虹小队` : '')
+    }
+    if (blitzInControl !== undefined) {
+      applyCountRecovery(blitzInControl, 'control_mp_cost&faction[990]', (operator) => isFaction(operator, 'rainbow'), 0.05, includeDetails ? `${blitzInControl.operator.name}·彩虹小队` : '')
+    }
+    if (rfrostInControl !== undefined) {
+      applyCountRecovery(rfrostInControl, 'control_mp_cost&faction[990]', (operator) => isFaction(operator, 'rainbow'), 0.05, includeDetails ? `${rfrostInControl.operator.name}·彩虹小队` : '')
+    }
+    if (tachakInControl !== undefined) {
+      applyCountRecovery(tachakInControl, 'control_mp_cost&faction[990]', (operator) => isFaction(operator, 'rainbow'), 0.05, includeDetails ? `${tachakInControl.operator.name}·彩虹小队` : '')
+    }
+    if (gnosisInControl !== undefined) {
+      applyCountRecovery(gnosisInControl, 'control_mp_cost&faction[030]', (operator) => isFaction(operator, 'kjerag', 'karlan'), 0.05, '灵知·幕后指挥')
+    }
+    if (pocaInControl !== undefined) {
+      applyCountRecovery(pocaInControl, 'control_mp_cost&faction[020]', (operator) => isFaction(operator, 'student'), 0.05, '早露·学生会会长')
+    }
+
+    if (hmauInControl !== undefined && hasControlSkill(hmauInControl, 'control_mp_cost&faction2[000]')) {
+      const leeOperators: Assignment[] = []
+      for (let i = 0; i < activeControlCount; i++) {
+        const item = activeControl[i]!
+        if (isFaction(item.operator, 'lee')) leeOperators.push(item)
+      }
+      if (leeOperators.length) {
+        addAll(
+          activeControl,
+          -leeOperators.length * 0.05,
+          includeDetails ? `吽·坚毅随和：全员 -${(leeOperators.length * 0.05).toFixed(2)}/h` : undefined,
+        )
+        const leeDetail = includeDetails ? `吽·坚毅随和：鲤氏派系额外 -${(leeOperators.length * 0.2).toFixed(2)}/h` : undefined
+        const leeDelta = -leeOperators.length * 0.2
+        for (let i = 0; i < leeOperators.length; i++) {
+          add(leeOperators[i]!.operator.charId, leeDelta, leeDetail)
+        }
+      }
+    }
+
+    if (varkisInControl !== undefined) {
+      for (let i = 0; i < activeControlCount; i++) {
+        const item = activeControl[i]!
+        if (item.operator.charId !== varkisInControl.operator.charId && isFaction(item.operator, 'sargon')) {
+          add(varkisInControl.operator.charId, 0.02, includeDetails ? '摆渡人·英雄的骄傲·β：与萨尔贡干员同驻，+0.02/h' : undefined)
+          break
+        }
+      }
+    }
+
+    if (theresaInControl !== undefined && amiyaInControl !== undefined && hasBuff(theresaInControl.operator, 'control_mp_cost_double[001]')) {
+      add(theresaInControl.operator.charId, -0.1, includeDetails ? '魔王·“未完的故事”：与阿米娅同驻，-0.1/h' : undefined)
+      add(amiyaInControl.operator.charId, -0.1, includeDetails ? '魔王·“未完的故事”：与魔王同驻，-0.1/h' : undefined)
+    }
+
+    if (chongyueInControl !== undefined) {
+      add(chongyueInControl.operator.charId, 0.5, includeDetails ? '重岳·知我为我：+0.5/h' : undefined)
+    }
+
+    if (sakikoInControl !== undefined) {
+      const enthusiasm = getEnthusiasm()
+      if (enthusiasm >= 40) {
+        add(sakikoInControl.operator.charId, 0.05, includeDetails ? `丰川祥子·生活的重压：热情值 ${enthusiasm}，+0.05/h` : undefined)
+      }
+    }
+    if (mutsumiInControl !== undefined) {
+      if (sakikoInControl !== undefined && hasBuff(mutsumiInControl.operator, 'control_mp_cost_reset[000]')) {
+        if (includeDetails) {
+          add(mutsumiInControl.operator.charId, 0, '若叶睦·互为半身：与丰川祥子同驻，消除自身技能消耗')
+        }
+      } else {
+        const enthusiasm = getEnthusiasm()
+        const delta = Math.floor(enthusiasm / 8) * 0.01
+        if (delta) {
+          add(mutsumiInControl.operator.charId, delta, includeDetails ? `若叶睦·演技的怪物：热情值 ${enthusiasm}，+${delta.toFixed(2)}/h` : undefined)
+        }
+      }
+    }
+    if (sakikoInControl !== undefined) {
+      if (dolrisInControl !== undefined && hasBuff(dolrisInControl.operator, 'control_dorm_rec2[000]')) {
+        add(sakikoInControl.operator.charId, -0.1, includeDetails ? '三角初华·羁绊相生：丰川祥子 -0.1/h' : undefined)
+      }
+      if (amorisInControl !== undefined && hasBuff(amorisInControl.operator, 'control_mp&meet_spd[000]')) {
+        add(sakikoInControl.operator.charId, 0.05, includeDetails ? '祐天寺若麦·成效优先：丰川祥子 +0.05/h' : undefined)
+      }
+    }
+
+    if (gladiiaInControl !== undefined) {
+      // cc.g.abyssal: physical presence, not productive/positive-morale workers.
+      const morale = getMorale()
+      const dormIds = new Set<string>()
+      const dorms = config.facilityOperatorIds.dormitories
+      for (let i = 0; i < dorms.length; i++) {
+        const dorm = dorms[i]!
+        for (let j = 0; j < dorm.length; j++) dormIds.add(dorm[j]!)
+      }
+      const seenPresent = new Set<string>()
+      let outside = 0
+      let restingCount = 0
+      let full = 0
+      const zeroMoraleSet = config.zeroMoraleOperatorIds.length > 0 ? new Set(config.zeroMoraleOperatorIds) : null
+      const visitIds = (ids: readonly string[]) => {
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i]!
+          if (seenPresent.has(id)) continue
+          seenPresent.add(id)
+          const op = operatorFor(config, id)
+          if (op === undefined || !isFaction(op, 'abyssal')) continue
+          if (dormIds.has(op.charId)) {
+            restingCount++
+            const m = morale.get(op.charId) ?? (zeroMoraleSet !== null && zeroMoraleSet.has(op.charId) ? 0 : config.operatorMorale[op.charId] ?? 24)
+            if (m >= 24 - 1e-8) full++
+          } else {
+            outside++
+          }
+        }
+      }
+      for (let i = 0; i < config.rooms.length; i++) visitIds(config.rooms[i]!.operatorIds)
+      visitIds(config.controlOperatorIds)
+      for (let i = 0; i < dorms.length; i++) visitIds(dorms[i]!)
+      visitIds(config.facilityOperatorIds.reception)
+      visitIds(config.facilityOperatorIds.workshop)
+      visitIds(config.facilityOperatorIds.office)
+      visitIds(config.facilityOperatorIds.training)
+      visitIds(recyclingOccupants(config))
+      visitIds(config.efficiencyResources.extraWorkplaceOperatorIds)
+
+      const delta = 0.5 * (outside - restingCount - full)
+      add(
+        gladiiaInControl.operator.charId,
         delta,
-        `${source.operator.name}·${skill.name}：${delta > 0 ? '+' : ''}${delta}/h`,
+        includeDetails ? `歌蕾蒂娅·潮汐守望：宿舍外 ${outside}，宿舍内 ${restingCount}（满心情 ${full}），${delta >= 0 ? '+' : ''}${delta}/h` : undefined,
       )
     }
   }
 
-  const hasActiveControlSkill = (sourceId: string, buffId: string) => activeControl.some(({ operator }) =>
-    operator.charId === sourceId && operator.skills.some(skill => skill.roomType === 'CONTROL' && skill.buffId === buffId),
-  )
-  const applyCountRecovery = (
-    sourceId: string,
-    buffId: string,
-    predicate: (operator: OperatorRecord) => boolean,
-    amount: number,
-    label: string,
-  ) => {
-    if (!hasActiveControlSkill(sourceId, buffId)) return
-    const count = activeControl.filter((item) => predicate(item.operator)).length
-    if (count) addAll(activeControl, -count * amount, `${label}：${count} 人，-${(count * amount).toFixed(2)}/h`)
+  if (chimes !== undefined) {
+    const isE2 = hasBuff(chimes.operator, 'trade_cost&bd2[001]')
+    const rate = isE2 ? 0.02 : 0.01
+    const fireworks = getFireworks()
+    const delta = -0.1 - Math.floor(fireworks / 10) * rate
+    const detail = includeDetails
+      ? `铎铃·${isE2 ? '万里传书' : '跋山涉水'}：人间烟火 ${fireworks}，${delta.toFixed(2)}/h`
+      : undefined
+    for (let i = 0; i < active.length; i++) {
+      if (active[i]!.roomId === chimes.roomId) add(active[i]!.operator.charId, delta, detail)
+    }
   }
 
-  applyCountRecovery('char_010_chen', 'control_mp_cost&faction[000]', (operator) => isFaction(operator, 'lgd'), 0.05, '陈·德才兼备')
-  for (const id of ['char_1021_kroos2', 'char_1011_lava2', 'char_1024_hbisc2']) {
-    applyCountRecovery(id, 'control_mp_cost&faction[900]', isAlter, 0.05, `${OPERATOR_MAP.get(id)?.name ?? id}·异格者`)
+  if (shu !== undefined) {
+    const delta = -0.1
+    const detail = includeDetails ? `黍·春雷响，万物长：${delta.toFixed(2)}/h` : undefined
+    for (let i = 0; i < active.length; i++) {
+      if (active[i]!.roomId === shu.roomId) add(active[i]!.operator.charId, delta, detail)
+    }
   }
-  for (const id of ['char_456_ash', 'char_457_blitz', 'char_458_rfrost', 'char_459_tachak']) {
-    applyCountRecovery(id, 'control_mp_cost&faction[990]', (operator) => isFaction(operator, 'rainbow'), 0.05, `${OPERATOR_MAP.get(id)?.name ?? id}·彩虹小队`)
-  }
-  applyCountRecovery('char_206_gnosis', 'control_mp_cost&faction[030]', (operator) => isFaction(operator, 'kjerag', 'karlan'), 0.05, '灵知·幕后指挥')
-  applyCountRecovery('char_197_poca', 'control_mp_cost&faction[020]', (operator) => isFaction(operator, 'student'), 0.05, '早露·学生会会长')
 
-  if (hasActiveControlSkill('char_226_hmau', 'control_mp_cost&faction2[000]')) {
-    const leeOperators = activeControl.filter((item) => isFaction(item.operator, 'lee'))
-    if (leeOperators.length) {
-      addAll(activeControl, -leeOperators.length * 0.05, `吽·坚毅随和：全员 -${(leeOperators.length * 0.05).toFixed(2)}/h`)
-      for (const lee of leeOperators) {
-        add(lee, -leeOperators.length * 0.2, `吽·坚毅随和：鲤氏派系额外 -${(leeOperators.length * 0.2).toFixed(2)}/h`)
+  if (activeControlCount > 0) {
+    const mlynarActive = mlynarInControl !== undefined && hasBuff(mlynarInControl.operator, 'control_mp_lonely[000]')
+    let mlynarExpansion = 0
+    if (mlynarActive) {
+      let extendedCount = 0
+      for (let i = 0; i < activeControlCount; i++) {
+        const skills = activeControl[i]!.operator.skills
+        for (let j = 0; j < skills.length; j++) {
+          const s = skills[j]!
+          if (s.roomType === 'CONTROL' && MLYNAR_EXTENDED_SKILLS.has(s.name)) extendedCount++
+        }
+      }
+      mlynarExpansion = extendedCount * 0.05
+    }
+
+    let otherFacilityRecovery = 0
+    let otherFacilityLabel = ''
+    if (wisdelInControl !== undefined && hasBuff(wisdelInControl.operator, 'control_mp_expand_double[000]')) {
+      const value = theresaInControl !== undefined ? 0.2 : 0.1
+      if (value > otherFacilityRecovery) {
+        otherFacilityRecovery = value
+        if (includeDetails) {
+          otherFacilityLabel = `维什戴尔·巴别塔之帜${value === 0.2 ? '（魔王联动）' : ''}`
+        }
+      }
+    }
+    if (chongyueInControl !== undefined && hasBuff(chongyueInControl.operator, 'control_mp_bd_cost_expand[000]')) {
+      const fireworks = getFireworks()
+      const value = 0.05 + Math.floor(fireworks / 20) * 0.05
+      if (value > otherFacilityRecovery) {
+        otherFacilityRecovery = value
+        if (includeDetails) {
+          otherFacilityLabel = `重岳·孤光共照（人间烟火 ${fireworks}）`
+        }
+      }
+    }
+    if (mlynarActive || otherFacilityRecovery > 0) {
+      // cc.c.room2 explicitly lists these five facilities; recycling is outside its scope.
+      for (let i = 0; i < active.length; i++) {
+        const target = active[i]!
+        if (!MLYNAR_OTHER_FACILITY_TYPES.has(target.roomType)) continue
+        const mlynarRecovery = mlynarActive ? mlynarExpansion + (MLYNAR_BONUS_TYPES.has(target.roomType) ? 0.1 : 0) : 0
+        const recovery = Math.max(mlynarRecovery, otherFacilityRecovery)
+        if (includeDetails && mlynarActive && target.roomType === 'power') {
+          add(target.operator.charId, 0, '玛恩纳候选效果：发电站 -0.1/h，与扩展合计后参与同类最高')
+        }
+        if (recovery) {
+          add(
+            target.operator.charId,
+            -recovery,
+            includeDetails
+              ? `公事公办/孤光共照/巴别塔之帜：同类最高 -${recovery.toFixed(2)}/h（${mlynarRecovery >= otherFacilityRecovery ? '玛恩纳' : otherFacilityLabel}）`
+              : undefined,
+          )
+        }
       }
     }
   }
 
-  const varkis = activeControl.find((item) => item.operator.charId === 'char_4166_varkis')
-  if (varkis && activeControl.some((item) =>
-    item.operator.charId !== varkis.operator.charId && isFaction(item.operator, 'sargon'),
-  )) {
-    add(varkis, 0.02, '摆渡人·英雄的骄傲·β：与萨尔贡干员同驻，+0.02/h')
-  }
-
-  const theresa = activeControl.find((item) => item.operator.charId === 'char_4134_cetsyr')
-  const amiya = activeControl.find((item) => item.operator.name === '阿米娅')
-  if (theresa && amiya && hasOperatorSkill(config,theresa.operator.charId,'control_mp_cost_double[001]')) {
-    add(theresa, -0.1, '魔王·“未完的故事”：与阿米娅同驻，-0.1/h')
-    add(amiya, -0.1, '魔王·“未完的故事”：与魔王同驻，-0.1/h')
-  }
-
-  const chongyue = activeControl.find((item) => item.operator.charId === 'char_2024_chyue')
-  if (chongyue) {
-    add(chongyue, 0.5, '重岳·知我为我：+0.5/h')
-  }
-
-  const sakiko = activeControl.find((item) => item.operator.charId === 'char_4182_oblvns')
-  if (sakiko && resourceValues.enthusiasm >= 40) {
-    add(sakiko, 0.05, `丰川祥子·生活的重压：热情值 ${resourceValues.enthusiasm}，+0.05/h`)
-  }
-  const mutsumi = activeControl.find((item) => item.operator.charId === 'char_4183_mortis')
-  if (mutsumi) {
-    if (sakiko && hasOperatorSkill(config,mutsumi.operator.charId,'control_mp_cost_reset[000]')) {
-      add(mutsumi, 0, '若叶睦·互为半身：与丰川祥子同驻，消除自身技能消耗')
-    } else {
-      const delta = Math.floor(resourceValues.enthusiasm / 8) * 0.01
-      if (delta) add(mutsumi, delta, `若叶睦·演技的怪物：热情值 ${resourceValues.enthusiasm}，+${delta.toFixed(2)}/h`)
-    }
-  }
-  if (sakiko && activeControl.some((item) => item.operator.charId === 'char_4184_dolris' && hasOperatorSkill(config,item.operator.charId,'control_dorm_rec2[000]'))) {
-    add(sakiko, -0.1, '三角初华·羁绊相生：丰川祥子 -0.1/h')
-  }
-  if (sakiko && activeControl.some((item) => item.operator.charId === 'char_4185_amoris' && hasOperatorSkill(config,item.operator.charId,'control_mp&meet_spd[000]'))) {
-    add(sakiko, 0.05, '祐天寺若麦·成效优先：丰川祥子 +0.05/h')
-  }
-
-  const gladiia = activeControl.find((item) => item.operator.charId === 'char_474_glady')
-  if (gladiia) {
-    // cc.g.abyssal: physical presence, not productive/positive-morale workers.
-    const dormIds = new Set(config.facilityOperatorIds.dormitories.flat())
-    const hunters = buildRiicGlobalContext(config, activeIds, morale).presentOperators.filter(op => isFaction(op, 'abyssal'))
-    const outside = hunters.filter(op => !dormIds.has(op.charId)).length
-    const resting = hunters.filter(op => dormIds.has(op.charId))
-    const full = resting.filter(op => (morale.get(op.charId) ?? (config.zeroMoraleOperatorIds.includes(op.charId) ? 0 : config.operatorMorale[op.charId] ?? 24)) >= 24 - 1e-8).length
-    const delta = .5 * (outside - resting.length - full)
-    add(gladiia, delta, `歌蕾蒂娅·潮汐守望：宿舍外 ${outside}，宿舍内 ${resting.length}（满心情 ${full}），${delta >= 0 ? '+' : ''}${delta}/h`)
-
-  }
-
-  const chimes = active.find((item) => item.operator.charId === 'char_4083_chimes' && item.roomType === 'trading')
-  if (chimes) {
-    const isE2 = hasOperatorSkill(config, chimes.operator.charId, 'trade_cost&bd2[001]')
-    const rate = isE2 ? 0.02 : 0.01
-    const skillName = isE2 ? '万里传书' : '跋山涉水'
-    const delta = -0.1 - Math.floor(resourceValues.fireworks / 10) * rate
-    addAll(
-      active.filter((item) => item.roomId === chimes.roomId),
-      delta,
-      `铎铃·${skillName}：人间烟火 ${resourceValues.fireworks}，${delta.toFixed(2)}/h`,
-    )
-  }
-
-  const shu = active.find((item) => item.operator.charId === 'char_2025_shu' && item.roomType === 'manufacture')
-  if (shu) {
-    const delta = -0.1
-    addAll(
-      active.filter((item) => item.roomId === shu.roomId),
-      delta,
-      `黍·春雷响，万物长：${delta.toFixed(2)}/h`,
-    )
-  }
-
-  const mlynarActive = activeControl.some(item => item.operator.charId === 'char_4064_mlynar' && hasOperatorSkill(config,item.operator.charId,'control_mp_lonely[000]'))
-  const mlynarExpansion = mlynarActive ? activeControl.reduce((count, item) => count + item.operator.skills.filter(
-    skill => skill.roomType === 'CONTROL' && MLYNAR_EXTENDED_SKILLS.has(skill.name),
-  ).length, 0) * .05 : 0
-
-  let otherFacilityRecovery = 0
-  let otherFacilityLabel = ''
-  if (activeControl.some((item) => item.operator.charId === 'char_1035_wisdel' && hasOperatorSkill(config,item.operator.charId,'control_mp_expand_double[000]'))) {
-    const value = activeControl.some((item) => item.operator.charId === 'char_4134_cetsyr') ? 0.2 : 0.1
-    if (value > otherFacilityRecovery) {
-      otherFacilityRecovery = value
-      otherFacilityLabel = `维什戴尔·巴别塔之帜${value === 0.2 ? '（魔王联动）' : ''}`
-    }
-  }
-  if (activeControl.some((item) => item.operator.charId === 'char_2024_chyue' && hasOperatorSkill(config,item.operator.charId,'control_mp_bd_cost_expand[000]'))) {
-    const value = 0.05 + Math.floor(resourceValues.fireworks / 20) * 0.05
-    if (value > otherFacilityRecovery) {
-      otherFacilityRecovery = value
-      otherFacilityLabel = `重岳·孤光共照（人间烟火 ${resourceValues.fireworks}）`
-    }
-  }
-  // cc.c.room2 explicitly lists these five facilities; recycling is outside its scope.
-  for (const target of active.filter(item => ['power','manufacture','trading','office','reception'].includes(item.roomType))) {
-    const mlynarRecovery = mlynarActive ? mlynarExpansion + (['power','office','reception'].includes(target.roomType) ? .1 : 0) : 0
-    const recovery = Math.max(mlynarRecovery, otherFacilityRecovery)
-    if (mlynarActive && target.roomType === 'power') add(target, 0, '玛恩纳候选效果：发电站 -0.1/h，与扩展合计后参与同类最高')
-    if (recovery) add(target, -recovery, `公事公办/孤光共照/巴别塔之帜：同类最高 -${recovery.toFixed(2)}/h（${mlynarRecovery >= otherFacilityRecovery ? '玛恩纳' : otherFacilityLabel}）`)
-  }
-
-  return { rates, details, resources: resourceValues }
+  return { rates, details }
 }
 
 /** Evaluate the currently occupied roster only. Dynamic schedulers use this
  * adapter after each atomic roster change instead of invoking legacy rotation. */
-export function currentMoraleRates(config: AppConfig): CurrentMoraleRates {
+export function currentMoraleRates(
+  config: AppConfig,
+  options?: { includeDetails?: boolean },
+): CurrentMoraleRates {
+  const includeDetails = options?.includeDetails ?? true
   const all = assignments(config)
-  const morale = new Map(all.map(({ operator, roomType }) => {
+  const zeroIds = config.zeroMoraleOperatorIds
+  const zeroLen = zeroIds.length
+  const zeroMoraleSet = zeroLen > 4 ? new Set(zeroIds) : null
+  const activeIds = new Set<string>()
+  const operatorMorale = config.operatorMorale
+  let morale: Map<string, number> | null = null
+
+  const getMoraleFor = (id: string, roomType: Assignment['roomType']): number => {
     // Preserve the frozen legacy adapter; new support providers also accept its explicit zero flag.
-    const newSupport = roomType === 'recycle' || Object.values(SUPPORT_OPERATOR_IDS).some(id => id === operator.charId)
-    const initial = newSupport && config.zeroMoraleOperatorIds.includes(operator.charId)
-      ? 0 : config.operatorMorale[operator.charId] ?? 24
-    return [operator.charId, Math.max(0, Math.min(24, initial))] as const
-  }))
-  const activeIds = new Set(all
-    .map(({ operator }) => operator.charId)
-    .filter((id) => (morale.get(id) ?? 0) > 0))
-  const snapshot = computeRates(config, all, activeIds, morale)
-  const unquantified: string[] = []
+    const isZero = zeroLen > 0 &&
+      (roomType === 'recycle' || SUPPORT_OPERATOR_ID_SET.has(id)) &&
+      (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+    const initial = isZero ? 0 : (operatorMorale[id] ?? 24)
+    return initial <= 0 ? 0 : initial >= 24 ? 24 : initial
+  }
+
+  for (let i = 0; i < all.length; i++) {
+    const a = all[i]!
+    const id = a.operator.charId
+    if (getMoraleFor(id, a.roomType) > 0) activeIds.add(id)
+    else activeIds.delete(id)
+  }
+
+  const getMorale = (): Map<string, number> => {
+    if (morale !== null) return morale
+    morale = new Map<string, number>()
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i]!
+      const id = a.operator.charId
+      morale.set(id, getMoraleFor(id, a.roomType))
+    }
+    return morale
+  }
+
+  const snapshot = computeRates(config, all, activeIds, getMorale, includeDetails)
   return {
-    unquantified,
-    rates: Object.fromEntries(snapshot.rates),
-    details: Object.fromEntries(snapshot.details),
+    unquantified: [],
+    rates: snapshot.rates,
+    details: snapshot.details,
   }
 }
 
-function boundaryValues(assignment: Assignment) {
-  if (assignment.operator.charId === 'char_4062_totter') return [20, 16, 12, 8, 4]
-  if (assignment.operator.charId === 'char_2023_ling' || assignment.operator.charId === 'char_2015_dusk') return [12]
-  return []
+const TOTTER_BOUNDARIES = [20, 16, 12, 8, 4] as const
+const SUI_BOUNDARIES = [12] as const
+const EMPTY_MORALE_BOUNDARIES = [] as const
+
+function boundaryValues(assignment: Assignment): readonly number[] {
+  const id = assignment.operator.charId
+  if (id === 'char_4062_totter') return TOTTER_BOUNDARIES
+  if (id === 'char_2023_ling' || id === 'char_2015_dusk') return SUI_BOUNDARIES
+  return EMPTY_MORALE_BOUNDARIES
 }
 
 function nextBoundaryDuration(
   all: Assignment[],
   activeIds: Set<string>,
   morale: Map<string, number>,
-  rates: Map<string, number>,
+  rates: Record<string, number>,
 ) {
   let duration = Number.POSITIVE_INFINITY
-  for (const assignment of all) {
+  for (let i = 0; i < all.length; i++) {
+    const assignment = all[i]!
     const id = assignment.operator.charId
     if (!activeIds.has(id)) continue
+    const boundaries = boundaryValues(assignment)
+    if (boundaries.length === 0) continue
     const value = morale.get(id) ?? 0
-    const rate = rates.get(id) ?? 1
-    for (const boundary of boundaryValues(assignment)) {
+    const rate = rates[id] ?? 1
+    for (let j = 0; j < boundaries.length; j++) {
+      const boundary = boundaries[j]!
       if (rate > 0 && value > boundary + 1e-7) duration = Math.min(duration, (value - boundary) / rate)
       if (rate < 0 && value < boundary - 1e-7) duration = Math.min(duration, (boundary - value) / -rate)
     }
@@ -448,15 +826,19 @@ function nudgeBoundaryCrossings(
   all: Assignment[],
   activeIds: Set<string>,
   morale: Map<string, number>,
-  rates: Map<string, number>,
+  rates: Record<string, number>,
 ) {
   let changed = false
-  for (const assignment of all) {
+  for (let i = 0; i < all.length; i++) {
+    const assignment = all[i]!
     const id = assignment.operator.charId
     if (!activeIds.has(id)) continue
+    const boundaries = boundaryValues(assignment)
+    if (boundaries.length === 0) continue
     const value = morale.get(id) ?? 0
-    const rate = rates.get(id) ?? 1
-    for (const boundary of boundaryValues(assignment)) {
+    const rate = rates[id] ?? 1
+    for (let j = 0; j < boundaries.length; j++) {
+      const boundary = boundaries[j]!
       if (Math.abs(value - boundary) <= 1e-8 && rate !== 0) {
         morale.set(id, boundary + (rate > 0 ? -1e-7 : 1e-7))
         changed = true
@@ -474,9 +856,10 @@ export function simulateMorale(
   const sampleHours = Math.max(1, options.sampleHours ?? config.hours)
   const totalHours = warmupHours + sampleHours
   const roster = createShiftRoster(config)
+  const zeroMoraleSet = config.zeroMoraleOperatorIds.length > 0 ? new Set(config.zeroMoraleOperatorIds) : null
   const morale = new Map(roster.participants.map((participant) => {
     const configured = config.operatorMorale[participant.operatorId]
-    const initial = config.zeroMoraleOperatorIds.includes(participant.operatorId)
+    const initial = zeroMoraleSet !== null && zeroMoraleSet.has(participant.operatorId)
       ? 0
       : Math.max(0, Math.min(24,
           typeof configured === 'number' && Number.isFinite(configured) ? configured : 24,
@@ -508,19 +891,21 @@ export function simulateMorale(
     ...config.facilityOperatorIds.training,
     ...recyclingOccupants(config),
     ...config.efficiencyResources.extraWorkplaceOperatorIds,
-  ].filter((id) => !config.zeroMoraleOperatorIds.includes(id)))
+  ].filter((id) => zeroMoraleSet === null || !zeroMoraleSet.has(id)))
 
-  const activeIds = () => new Set(
-    [
-      ...[...roster.activeOperatorIds()].filter((id) => (morale.get(id) ?? 0) > 0),
-      ...alwaysPresentIds,
-    ],
-  )
+  const activeIds = () => {
+    const result = new Set<string>(alwaysPresentIds)
+    for (const id of roster.activeOperatorIds()) {
+      if ((morale.get(id) ?? 0) > 0) result.add(id)
+    }
+    return result
+  }
+  const getMorale = () => morale
   const recordSnapshot = (snapshot: RateSnapshot, ids: Set<string>) => {
     for (const id of ids) {
       if (firstRates.has(id)) continue
-      firstRates.set(id, snapshot.rates.get(id) ?? 0)
-      firstDetails.set(id, [...(snapshot.details.get(id) ?? [])])
+      firstRates.set(id, snapshot.rates[id] ?? 0)
+      firstDetails.set(id, [...(snapshot.details[id] ?? [])])
     }
   }
   const applyDepartures = (triggerIds: Set<string>, time: number) => {
@@ -557,11 +942,10 @@ export function simulateMorale(
   }
 
   while (true) {
-    const zeroIds = new Set(
-      [...roster.activeOperatorIds()].filter(
-        (id) => leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-9,
-      ),
-    )
+    const zeroIds = new Set<string>()
+    for (const id of roster.activeOperatorIds()) {
+      if (leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-9) zeroIds.add(id)
+    }
     if (!zeroIds.size) break
     applyDepartures(zeroIds, 0)
   }
@@ -571,17 +955,23 @@ export function simulateMorale(
     const runtimeConfig = roster.currentConfig()
     const all = assignments(runtimeConfig)
     const currentActiveIds = activeIds()
-    let snapshot = computeRates(runtimeConfig, all, currentActiveIds, morale)
-    recordSnapshot(snapshot, currentActiveIds)
+    let needsDetails = false
+    for (const id of currentActiveIds) {
+      if (!firstRates.has(id)) {
+        needsDetails = true
+        break
+      }
+    }
+    let snapshot = computeRates(runtimeConfig, all, currentActiveIds, getMorale, needsDetails)
+    if (needsDetails) recordSnapshot(snapshot, currentActiveIds)
     if (nudgeBoundaryCrossings(all, currentActiveIds, morale, snapshot.rates)) {
-      snapshot = computeRates(runtimeConfig, all, currentActiveIds, morale)
-      recordSnapshot(snapshot, currentActiveIds)
+      snapshot = computeRates(runtimeConfig, all, currentActiveIds, getMorale, false)
     }
     const rates = snapshot.rates
     let duration = Math.min(totalHours - elapsed, nextBoundaryDuration(all, currentActiveIds, morale, rates))
     for (const id of currentActiveIds) {
       if (!morale.has(id)) continue
-      const rate = rates.get(id) ?? 1
+      const rate = rates[id] ?? 1
       if (rate > 0) duration = Math.min(duration, (morale.get(id) ?? 0) / rate)
     }
     if (roster.hasVacancies() && recoveryPerHour > 0) {
@@ -592,45 +982,47 @@ export function simulateMorale(
     }
     if (!Number.isFinite(duration)) duration = totalHours - elapsed
     if (duration <= 1e-9) {
-      const zeroIds = new Set(
-        [...roster.activeOperatorIds()].filter(
-          (id) => leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-9,
-        ),
-      )
+      const zeroIds = new Set<string>()
+      for (const id of roster.activeOperatorIds()) {
+        if (leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-9) zeroIds.add(id)
+      }
       if (zeroIds.size) applyDepartures(zeroIds, elapsed)
       else break
       continue
     }
 
-    const globalContext = buildRiicGlobalContext(runtimeConfig, currentActiveIds, morale)
     const measuredDuration = Math.max(
       0,
       Math.min(elapsed + duration, totalHours) - Math.max(elapsed, warmupHours),
     )
-    for (const room of runtimeConfig.rooms) {
-      efficiencyTotals[room.id] = (efficiencyTotals[room.id] ?? 0) +
-        evaluateOperators(room, runtimeConfig, currentActiveIds, morale, globalContext).efficiencyPercent * measuredDuration
+    if (measuredDuration > 0) {
+      const globalContext = buildRiicGlobalContext(runtimeConfig, currentActiveIds, morale)
+      let powerSum = 0
+      const rooms = runtimeConfig.rooms
+      for (let i = 0; i < rooms.length; i++) {
+        const room = rooms[i]!
+        const eff = evaluateOperators(room, runtimeConfig, currentActiveIds, morale, globalContext).efficiencyPercent
+        efficiencyTotals[room.id] = (efficiencyTotals[room.id] ?? 0) + eff * measuredDuration
+        if (room.type === 'power') {
+          powerSum = powerSum + eff - 100
+        }
+      }
+      powerBonusTotal += powerSum * measuredDuration
     }
-    powerBonusTotal += runtimeConfig.rooms
-      .filter((room) => room.type === 'power')
-      .reduce((sum, room) =>
-        sum + evaluateOperators(room, runtimeConfig, currentActiveIds, morale, globalContext).efficiencyPercent - 100,
-      0) * measuredDuration
 
     for (const id of currentActiveIds) {
       if (!morale.has(id)) continue
-      const rate = rates.get(id) ?? 1
+      const rate = rates[id] ?? 1
       morale.set(id, Math.max(0, Math.min(24, (morale.get(id) ?? 0) - rate * duration)))
     }
     for (const id of roster.inactiveOperatorIds()) {
       morale.set(id, Math.min(24, (morale.get(id) ?? 0) + recoveryPerHour * duration))
     }
     elapsed += duration
-    const zeroIds = new Set(
-      [...roster.activeOperatorIds()].filter(
-        (id) => leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-8,
-      ),
-    )
+    const zeroIds = new Set<string>()
+    for (const id of roster.activeOperatorIds()) {
+      if (leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-8) zeroIds.add(id)
+    }
     if (zeroIds.size) applyDepartures(zeroIds, elapsed)
   }
 

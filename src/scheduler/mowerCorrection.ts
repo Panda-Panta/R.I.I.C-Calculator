@@ -13,13 +13,19 @@ import {alphaCorrectGroupDorms,alphaPosition} from './mowerAlphaDorm'
 import {MowerTask,MOWER_TASK_TYPES as T,fromMowerMicros,toMowerMicros,type MowerTaskPlan,type MowerTaskQueue} from './mowerTaskQueue'
 const placeholders=new Set(['','Current','Free'])
 const requested=(plan:MowerTaskPlan,room:string,index:number)=>plan[room]?.[index]??'Current'
+const hasKeys=(obj:Record<string,unknown>)=>{for(const _ in obj)return true;return false}
 /** Port of resting_correction.off_duty_full_recovery_members, Mower b1a7c951 (MIT). */
 export function mowerOffDutyFullRecoveryMembers(data:MowerSchedulingData):Set<string> {
- return new Set(Object.values(data.operators).filter(op=>{
-  if(!data.alpha||!op.isHigh()||!op.restInFull||op.workaholic||op.room.startsWith('dorm')||op.currentRoom&&!op.isResting()||data.restMoodComplete(op.name))return false
+ const result=new Set<string>()
+ if(!data.alpha)return result
+ const ops=data.operatorList()
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(!op.isHigh()||!op.restInFull||op.workaholic||op.room.startsWith('dorm')||op.currentRoom&&!op.isResting()||data.restMoodComplete(op.name))continue
   const mood=mowerDormCandidateMood(data,op.name)
-  return mood!==undefined&&mood<op.upperLimit
- }).map(op=>op.name))
+  if(mood!==undefined&&mood<op.upperLimit)result.add(op.name)
+ }
+ return result
 }
 
 export function mowerNotValid(data:MowerSchedulingData,op:MowerOperatorState):boolean {
@@ -37,9 +43,14 @@ export function mowerIsDormReplacement(data:MowerSchedulingData,name:string):boo
  return !!resident?.group&&resident.nativeName!=='菲亚梅塔'&&resident.replacement.includes(name)
 }
 export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:MowerTaskPlan):void {
- if(!Object.keys(plan).length)return
- const ends=new Map(data.allDorms().filter(b=>b.name).map(b=>[b.name,b.timeMicros])),resting=new Set<string>(),groups=new Set<string>()
- for(const op of Object.values(data.operators)){
+ if(!hasKeys(plan))return
+ const ends=new Map<string,number|undefined>()
+ const dorms=data.dorms,groupDorms=data.groupDorms
+ for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.name)ends.set(b.name,b.timeMicros)}
+ for(let i=0;i<groupDorms.length;i++){const b=groupDorms[i]!;if(b.name)ends.set(b.name,b.timeMicros)}
+ const resting=new Set<string>(),groups=new Set<string>(),ops=data.operatorList()
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
   if(!op.isHigh()||op.workaholic||op.room.startsWith('dorm')||!op.isResting()&&!mowerCoveredRecoveryPending(data,op))continue
   const end=ends.get(op.name),mood=data.alpha?mowerDormCandidateMood(data,op.name):op.mood,unfinished=end!==undefined?end>data.nowMicros:mood!==undefined&&mood>=0&&mood<op.upperLimit
   if(unfinished){resting.add(op.name);if(op.group&&(!data.alpha||data.isGroupShiftAnchor(op)))groups.add(op.group)}
@@ -54,11 +65,19 @@ export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:Mow
  }
  const protectedRecovery=data.alpha?mowerActiveUrgentRecoveryNames(data):new Set<string>()
  mowerOffDutyFullRecoveryMembers(data).forEach(name=>protectedRecovery.add(name))
- if(data.alpha)for(const group of new Set(Object.values(data.operators).flatMap(op=>op.multiGroup?op.groupBindings.map(binding=>binding.group):[op.group]).filter(Boolean))){
-  const workers=mowerGroupRecoveryWorkers(data,group)
-  if(workers.some(op=>op.isResting())&&workers.some(op=>op.restInFull&&(op.moodIsPrediction||!mowerRecoveryMoodComplete(data,op)&&!(!op.currentRoom&&data.restMoodComplete(op.name)))))for(const member of data.shiftGroupMembers(group)){
-   const op=data.operators[member]!
-   if(!op.room.startsWith('dorm')&&!op.workaholic)protectedRecovery.add(member)
+ if(data.alpha){
+  const allGroups=new Set<string>()
+  for(let i=0;i<ops.length;i++){
+   const op=ops[i]!
+   if(op.multiGroup){for(let j=0;j<op.groupBindings.length;j++){const g=op.groupBindings[j]!.group;if(g)allGroups.add(g)}}
+   else if(op.group)allGroups.add(op.group)
+  }
+  for(const group of allGroups){
+   const workers=mowerGroupRecoveryWorkers(data,group)
+   if(workers.some(op=>op.isResting())&&workers.some(op=>op.restInFull&&(op.moodIsPrediction||!mowerRecoveryMoodComplete(data,op)&&!(!op.currentRoom&&data.restMoodComplete(op.name)))))for(const member of data.shiftGroupMembers(group)){
+    const op=data.operators[member]!
+    if(!op.room.startsWith('dorm')&&!op.workaholic)protectedRecovery.add(member)
+   }
   }
  }
  for(const name of [...protectedRecovery]){
@@ -67,18 +86,28 @@ export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:Mow
  }
  protectedRecovery.forEach(name=>resting.add(name))
  if(!resting.size)return
- const original=structuredClone(plan),reserved=new Set(Object.values(plan).flat().filter(n=>!placeholders.has(n)&&!resting.has(n)))
- for(const op of Object.values(data.operators))if(op.currentRoom&&!op.isResting()){
+ const original=structuredClone(plan),reserved=new Set<string>()
+ for(const room in plan){
+  const row=plan[room]!
+  for(let i=0;i<row.length;i++){const n=row[i]!;if(!placeholders.has(n)&&!resting.has(n))reserved.add(n)}
+ }
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(!op.currentRoom||op.isResting())continue
   const target=requested(original,op.currentRoom,op.currentIndex)
   if(target==='Current'||target===op.name||resting.has(target)&&data.operators[target]!.replacement.includes(op.name))reserved.add(op.name)
  }
  const recall=new Set<string>()
- for(const [room,names] of Object.entries(plan)){
+ for(const room in plan){
   if(room.startsWith('dorm'))continue
-  for(const [index,name] of names.entries()){
+  const names=plan[room]!
+  let actualRow:string[]|undefined
+  for(let index=0;index<names.length;index++){
+   const name=names[index]!
    if(!resting.has(name))continue
    const op=data.operators[name]!;if(room!==op.room||index!==op.index)continue
-   const actual=data.currentRoom(room,true)![index]
+   actualRow??=data.currentRoom(room,true)!
+   const actual=actualRow[index]
    if(actual===name||actual&&op.replacement.includes(actual)&&!data.excludedCandidates.has(actual)){names[index]='Current';continue}
    const candidate=data.replacementCandidates(op).find(n=>{
     const cover=data.operators[n];if(!cover||cover.isHigh()&&(!data.alpha||!mowerSameGroupPrimaryReplacement(data,op,n))||reserved.has(n)||resting.has(n)||data.excludedCandidates.has(n)||mowerIsDormReplacement(data,n)||data.busyRestingNames.has(n)||data.alpha&&data.replacementExhausted(n,op))return false
@@ -90,68 +119,152 @@ export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:Mow
   }
  }
  for(const group of recall)for(const name of data.group(group)){const op=data.operators[name]!;if(!op.room.startsWith('dorm'))(plan[op.room]??=Array(data.plan[op.room]!.length).fill('Current'))[op.index]=name}
- for(const [room,names] of Object.entries(plan)){
-  names.forEach((name,index)=>{if(!placeholders.has(name)&&data.currentRoom(room,true)![index]===name&&!(data.alpha&&data.operators[name]?.needToRefresh(data.nowMicros,2.5)))names[index]='Current'})
-  if(names.every(n=>n==='Current'))delete plan[room]
+ for(const room in plan){
+  const names=plan[room]!
+  const actualRow=data.currentRoom(room,true)!
+  let allCurrent=true
+  for(let index=0;index<names.length;index++){
+   const name=names[index]!
+   if(!placeholders.has(name)&&actualRow[index]===name&&!(data.alpha&&data.operators[name]?.needToRefresh(data.nowMicros,2.5)))names[index]='Current'
+   if(names[index]!=='Current')allCurrent=false
+  }
+  if(allCurrent)delete plan[room]
  }
 }
 export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,explicitSlots:ReadonlySet<string>=new Set(),pending:readonly MowerTask[]=[],currentTask?:MowerTask):MowerTaskPlan {
  const plan:MowerTaskPlan={}
- const admitted=()=>admitMowerDerivedTasks(data,pending.filter(task=>task!==currentTask),[new MowerTask({type:T.SELF_CORRECTION,plan})])[0]?.plan??{}
- const set=(room:string,index:number,name:string)=>{(plan[room]??=Array(data.plan[room]!.length).fill('Current'))[index]=name}
- for(const [room,names] of Object.entries(data.plan))for(const [index,name] of names.entries()){
-  if(data.waitingRecoveryNames.has(name)||data.alpha&&room.startsWith('dorm')&&name==='Free')continue
-  const actual=data.currentRoom(room,true)![index],op=data.operators[name]
-  if(!actual){set(room,index,name);continue}
-  if(name==='Free')continue
-  if(actual!==name&&!(op?.replacement.includes(actual)&&!data.excludedCandidates.has(actual)))set(room,index,name)
+ const admitted=()=>{
+  if(!hasKeys(plan))return {}
+  let hasRetained=false
+  for(let i=0;i<pending.length;i++){const t=pending[i]!;if(t!==currentTask&&t.retainsExecution){hasRetained=true;break}}
+  if(!hasRetained)return plan
+  return admitMowerDerivedTasks(data,pending.filter(task=>task!==currentTask),[new MowerTask({type:T.SELF_CORRECTION,plan})])[0]?.plan??{}
  }
- const miss=Object.values(data.operators).filter(op=>!data.waitingRecoveryNames.has(op.name)&&mowerNotValid(data,op)&&!(data.alpha&&op.multiGroup)&&!(op.group&&op.room.startsWith('dorm'))&&!data.isStandby(op.name)&&!data.busyRestingNames.has(op.name))
- for(const op of miss){
+ const set=(room:string,index:number,name:string)=>{(plan[room]??=Array(data.plan[room]!.length).fill('Current'))[index]=name}
+ for(const room in data.plan){
+  const names=data.plan[room]!,isDorm=room.startsWith('dorm'),actualRow=data.currentRoom(room,true)!
+  for(let index=0;index<names.length;index++){
+   const name=names[index]!
+   if(data.waitingRecoveryNames.has(name)||data.alpha&&isDorm&&name==='Free')continue
+   const actual=actualRow[index]
+   if(!actual){set(room,index,name);continue}
+   if(name==='Free')continue
+   const op=data.operators[name]
+   if(actual!==name&&!(op?.replacement.includes(actual)&&!data.excludedCandidates.has(actual)))set(room,index,name)
+  }
+ }
+ const ops=data.operatorList(),miss:MowerOperatorState[]=[],groups=new Set<string>()
+ let trainBusy=false
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(op.group)groups.add(op.group)
+  if(op.room==='train'&&data.busyRestingNames.has(op.name))trainBusy=true
+  if(!data.waitingRecoveryNames.has(op.name)&&mowerNotValid(data,op)&&!(data.alpha&&op.multiGroup)&&!(op.group&&op.room.startsWith('dorm'))&&!data.isStandby(op.name)&&!data.busyRestingNames.has(op.name))miss.push(op)
+ }
+ for(let i=0;i<miss.length;i++){
+  const op=miss[i]!
   const peers=op.group?data.group(op.group).map(n=>data.operators[n]!):[]
   if(op.group&&(data.alpha?data.groupIsResting(op.group):peers.some(peer=>!peer.room.startsWith('dorm')&&!mowerNotValid(data,peer)&&peer.isResting()))&&(op.workaholic||data.alpha&&data.restMoodComplete(op.name)||op.timeStampMicros!==undefined&&(op.currentMood(data.nowMicros)>=op.upperLimit||op.mood>=op.upperLimit)))continue
   for(const peer of peers)if((!data.alpha||op.currentRoom!==op.room||op.currentIndex!==op.index)&&!data.waitingRecoveryNames.has(peer.name)&&!mowerCoveredRecoveryPending(data,peer)&&(!data.alpha||data.isGroupShiftAnchor(op))&&!peer.room.startsWith('dorm')&&(peer.currentRoom!==peer.room||peer.currentIndex!==peer.index))set(peer.room,peer.index,peer.name)
   set(op.room,op.index,op.name)
   if(op.currentIndex!==-1&&op.currentIndex!==op.index||op.currentRoom&&op.currentRoom!==op.room)set(op.currentRoom,op.currentIndex,data.plan[op.currentRoom]![op.currentIndex]!)
  }
- const groups=new Set(Object.values(data.operators).map(op=>op.group).filter(Boolean))
  for(const group of groups){
-  if(data.group(group).some(name=>mowerCoveredRecoveryPending(data,data.operators[name]!)))continue
-  const peers=data.group(group).map(n=>data.operators[n]!).filter(op=>!data.waitingRecoveryNames.has(op.name)&&!mowerCoveredRecoveryPending(data,op)&&!op.room.startsWith('dorm')&&(!data.alpha||!op.multiGroup&&!op.workaholic&&!data.canStandby(op)))
-  if(peers.some(op=>op.currentRoom&&!op.isResting())&&peers.some(op=>!op.currentRoom||op.isResting()))for(const op of peers)if(!op.currentRoom||op.isResting())set(op.room,op.index,op.name)
+  const memberNames=data.group(group)
+  let coveredPending=false
+  for(let i=0;i<memberNames.length;i++)if(mowerCoveredRecoveryPending(data,data.operators[memberNames[i]!]!)){coveredPending=true;break}
+  if(coveredPending)continue
+  const peers:MowerOperatorState[]=[]
+  let hasWorking=false,hasOff=false
+  for(let i=0;i<memberNames.length;i++){
+   const op=data.operators[memberNames[i]!]!
+   if(data.waitingRecoveryNames.has(op.name)||op.room.startsWith('dorm')||data.alpha&&(op.multiGroup||op.workaholic||data.canStandby(op)))continue
+   peers.push(op)
+   if(op.currentRoom&&!op.isResting())hasWorking=true
+   else hasOff=true
+  }
+  if(hasWorking&&hasOff)for(let i=0;i<peers.length;i++){const op=peers[i]!;if(!op.currentRoom||op.isResting())set(op.room,op.index,op.name)}
  }
- for(const [room,names] of Object.entries(plan))if(skipDorm&&room.startsWith('dorm')&&names.every(n=>n==='Free'||n==='Current'))delete plan[room]
- for(const op of Object.values(data.operators))if(data.busyRestingNames.has(op.name)&&op.room==='train')delete plan.train
+ if(skipDorm)for(const room in plan)if(room.startsWith('dorm')&&plan[room]!.every(n=>n==='Free'||n==='Current'))delete plan[room]
+ if(trainBusy)delete plan.train
  preferMowerRestingReplacements(data,plan)
  if(data.alpha){
   alphaCorrectGroupDorms(data,plan)
-  for(const [room,names] of Object.entries(plan))if(room.startsWith('dorm')){
-   names.forEach((name,index)=>{if(data.restMoodComplete(name)&&data.currentOperator(room,index)?.name!==name)names[index]='Current'})
-   if(names.every(n=>n==='Current'))delete plan[room]
+  for(const room in plan)if(room.startsWith('dorm')){
+   const names=plan[room]!
+   let allCurrent=true
+   for(let index=0;index<names.length;index++){
+    const name=names[index]!
+    if(data.restMoodComplete(name)&&data.currentOperator(room,index)?.name!==name)names[index]='Current'
+    if(names[index]!=='Current')allCurrent=false
+   }
+   if(allCurrent)delete plan[room]
   }
   // Explicit backup positions retain physical occupancy through correction.
   // Source: 3de2b2ac agent_get_mood and _merge_shift_transition (MIT).
-  const explicit:{room:string;index:number;name:string}[]=[],destinations=new Map<string,string>()
-  for(const [room,names] of Object.entries(data.plan))names.forEach((_,index)=>{
-   if(!explicitSlots.has(alphaPosition(room,index)))return
-   const name=data.currentOperator(room,index)?.name??'Free'
-   explicit.push({room,index,name});if(!placeholders.has(name))destinations.set(name,alphaPosition(room,index))
-  })
-  for(const [room,names] of Object.entries(plan))names.forEach((name,index)=>{
-   const destination=destinations.get(name)
-   if(destination!==undefined&&destination!==alphaPosition(room,index))names[index]='Current'
-  })
-  for(const {room,index,name} of explicit)set(room,index,name)
+  if(explicitSlots.size){
+   const explicit:{room:string;index:number;name:string}[]=[],destinations=new Map<string,string>()
+   for(const room in data.plan){
+    const names=data.plan[room]!
+    for(let index=0;index<names.length;index++){
+     const pos=alphaPosition(room,index)
+     if(!explicitSlots.has(pos))continue
+     const name=data.currentOperator(room,index)?.name??'Free'
+     explicit.push({room,index,name});if(!placeholders.has(name))destinations.set(name,pos)
+    }
+   }
+   for(const room in plan){
+    const names=plan[room]!
+    for(let index=0;index<names.length;index++){
+     const destination=destinations.get(names[index]!)
+     if(destination!==undefined&&destination!==alphaPosition(room,index))names[index]='Current'
+    }
+   }
+   for(let i=0;i<explicit.length;i++){const {room,index,name}=explicit[i]!;set(room,index,name)}
+  }
   // Same-slot rereads remain in the correction but do not change group duty.
-  const moving=Object.fromEntries(Object.entries(plan).map(([room,row])=>[room,row.map((name,index)=>data.currentOperator(room,index)?.name===name?'Current':name)]))
-  if(!normalizeMowerSharedArrangement(data,plan,mowerArrangementGroupTransitions(data,moving),explicitSlots))return {}
-  for(const [room,names] of Object.entries(plan))if(names.every(n=>n==='Current'))delete plan[room]
-  const displaced=Object.values(data.operators).filter(op=>op.isHigh()&&op.isResting()&&!op.room.startsWith('dorm')&&!op.workaholic&&!data.busyRestingNames.has(op.name)&&!data.getDormByName(op.name)&&mowerDormCandidateMood(data,op.name)!==undefined&&mowerDormCandidateMood(data,op.name)!<op.upperLimit&&![undefined,'Current',op.name].includes(plan[op.currentRoom]?.[op.currentIndex]))
-  const departed=new Set([...mowerOffDutyFullRecoveryMembers(data),...Object.values(data.operators).filter(op=>mowerCoveredRecoveryPending(data,op)).map(op=>op.name),...displaced.map(op=>op.name)].filter(name=>!data.busyRestingNames.has(name)))
-  for(const [room,row] of Object.entries(plan))if(!room.startsWith('dorm'))row.forEach((name,index)=>{if(departed.has(name))row[index]='Current'})
-  const completed=structuredClone(plan)
-  if(completeMowerDepartedRecovery(data,completed,departed,pending.filter(task=>task!==currentTask),explicitSlots)){for(const room of Object.keys(plan))delete plan[room];Object.assign(plan,completed)}
-  else for(const op of displaced)set(op.currentRoom,op.currentIndex,'Current')
+  if(hasKeys(plan)){
+   const moving:MowerTaskPlan={}
+   for(const room in plan){
+    const row=plan[room]!,nextRow=new Array<string>(row.length)
+    for(let index=0;index<row.length;index++){const name=row[index]!;nextRow[index]=data.currentOperator(room,index)?.name===name?'Current':name}
+    moving[room]=nextRow
+   }
+   if(!normalizeMowerSharedArrangement(data,plan,mowerArrangementGroupTransitions(data,moving),explicitSlots))return {}
+   for(const room in plan)if(plan[room]!.every(n=>n==='Current'))delete plan[room]
+  }
+  const offDuty:string[]=[],covered:string[]=[],displaced:MowerOperatorState[]=[]
+  for(let i=0;i<ops.length;i++){
+   const op=ops[i]!
+   if(!op.isHigh()||op.workaholic||op.room.startsWith('dorm'))continue
+   const busy=data.busyRestingNames.has(op.name)
+   const restingOrOff=!op.currentRoom||op.isResting()
+   if(!busy&&op.restInFull&&restingOrOff&&!data.restMoodComplete(op.name)){
+    const mood=mowerDormCandidateMood(data,op.name)
+    if(mood!==undefined&&mood<op.upperLimit)offDuty.push(op.name)
+   }
+   if(!busy&&mowerCoveredRecoveryPending(data,op))covered.push(op.name)
+   if(!busy&&op.isResting()&&!data.getDormByName(op.name)){
+    const planned=plan[op.currentRoom]?.[op.currentIndex]
+    if(planned!==undefined&&planned!=='Current'&&planned!==op.name){
+     const mood=mowerDormCandidateMood(data,op.name)
+     if(mood!==undefined&&mood<op.upperLimit)displaced.push(op)
+    }
+   }
+  }
+  if(offDuty.length||covered.length||displaced.length){
+   const departed=new Set<string>()
+   for(let i=0;i<offDuty.length;i++)departed.add(offDuty[i]!)
+   for(let i=0;i<covered.length;i++)departed.add(covered[i]!)
+   for(let i=0;i<displaced.length;i++)departed.add(displaced[i]!.name)
+   for(const room in plan)if(!room.startsWith('dorm')){
+    const row=plan[room]!
+    for(let index=0;index<row.length;index++)if(departed.has(row[index]!))row[index]='Current'
+   }
+   const completed=structuredClone(plan)
+   if(completeMowerDepartedRecovery(data,completed,departed,pending.filter(task=>task!==currentTask),explicitSlots)){for(const room of Object.keys(plan))delete plan[room];Object.assign(plan,completed)}
+   else for(let i=0;i<displaced.length;i++)set(displaced[i]!.currentRoom,displaced[i]!.currentIndex,'Current')
+  }
   return admitted()
  }
  for(const group of groups){
@@ -171,7 +284,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
   }
   for(const {room,index,name} of changes){const actual=data.currentOperator(room,index);if(!plan[room]&&actual?.name===name)continue;set(room,index,actual?.name===name?'Current':name)}
  }
- for(const [room,names] of Object.entries(plan))if(names.every(n=>n==='Current'))delete plan[room]
+ for(const room in plan)if(plan[room]!.every(n=>n==='Current'))delete plan[room]
  return admitted()
 }
 export function planMowerCorrection(data:MowerSchedulingData,queue:MowerTaskQueue,force=false,currentTask?:MowerTask,skipDorm=false,onSkip?:()=>void,options:MowerTaskSchedulingOptions={}):MowerTask|undefined {

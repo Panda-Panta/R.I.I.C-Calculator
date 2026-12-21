@@ -4,74 +4,173 @@ import type {MowerOperatorState} from './mowerOperatorState'
 import type {MowerTaskPlan} from './mowerTaskQueue'
 import {alphaPosition} from './mowerDormPolicy'
 
+const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
 export type MowerGroupTransitions=Record<string,boolean>
 /** Native augmenting-path matching retains feasible earlier preferences. */
 export function mowerMatchReplacements(options:Record<string,string[]>,allowPartial=false,preferred:Iterable<string>=[]):Record<string,string>|undefined{
- const preferredNames=new Set(preferred)
- const seed=preferredNames.size?mowerMatchReplacements(Object.fromEntries(Object.entries(options).map(([name,covers])=>[name,covers.filter(cover=>preferredNames.has(cover))])),true)??{}:{}
- const owners=new Map<string,string>(Object.entries(seed).map(([name,cover])=>[cover,name]))
+ const owners=new Map<string,string>()
+ const ownedNames=new Set<string>()
+ const hasPreferred=Array.isArray(preferred)?preferred.length>0:true
+ if(hasPreferred){
+  const preferredNames=preferred instanceof Set?preferred:new Set(preferred)
+  if(preferredNames.size){
+   const filtered:Record<string,string[]>={}
+   for(const name in options){
+    const covers=options[name]!,kept:string[]=[]
+    for(let i=0;i<covers.length;i++){const c=covers[i]!;if(preferredNames.has(c))kept.push(c)}
+    filtered[name]=kept
+   }
+   const seed=mowerMatchReplacements(filtered,true)
+   if(seed)for(const name in seed){owners.set(seed[name]!,name);ownedNames.add(name)}
+  }
+ }
  const reserve=(name:string,seen:Set<string>):boolean=>{
-  for(const cover of options[name]!)if(!owners.has(cover)){owners.set(cover,name);return true}
-  for(const cover of options[name]!){if(seen.has(cover))continue;seen.add(cover);if(reserve(owners.get(cover)!,seen)){owners.set(cover,name);return true}}
+  const covers=options[name]!
+  for(let i=0;i<covers.length;i++){const cover=covers[i]!;if(!owners.has(cover)){owners.set(cover,name);return true}}
+  for(let i=0;i<covers.length;i++){const cover=covers[i]!;if(seen.has(cover))continue;seen.add(cover);if(reserve(owners.get(cover)!,seen)){owners.set(cover,name);return true}}
   return false
  }
- for(const name of Object.keys(options))if(![...owners.values()].includes(name)&&!reserve(name,new Set())&&!allowPartial)return undefined
- return Object.fromEntries([...owners].map(([cover,name])=>[name,cover]))
+ for(const name in options){
+  if(ownedNames.has(name))continue
+  if(reserve(name,new Set()))ownedNames.add(name)
+  else if(!allowPartial)return undefined
+ }
+ const result:Record<string,string>={}
+ for(const [cover,name] of owners)result[name]=cover
+ return result
 }
 export function mowerArrangementGroupTransitions(data:MowerSchedulingData,plan:MowerTaskPlan):MowerGroupTransitions {
  const transitions:MowerGroupTransitions={}
- for(const [room,row] of Object.entries(plan))row.forEach((name,index)=>{
-  const op=data.operators[data.plan[room]?.[index]??'']
-  if(!op?.group||!data.isGroupShiftAnchor(op)||['','Current','Free'].includes(name))return
-  if(name===op.name)transitions[op.group]=false
-  else if(op.replacement.includes(name))transitions[op.group]??=true
- })
+ const ops=data.operators,dataPlan=data.plan
+ for(const room in plan){
+  const row=plan[room]!,planRow=dataPlan[room]
+  if(!planRow)continue
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(name===''||name==='Current'||name==='Free')continue
+   const planName=planRow[index]
+   if(!planName)continue
+   const op=ops[planName]
+   if(!op||!op.group||!data.isGroupShiftAnchor(op))continue
+   if(name===op.name)transitions[op.group]=false
+   else if(op.replacement.includes(name))transitions[op.group]??=true
+  }
+ }
  return transitions
 }
 export function mowerRestingBindingGroups(data:MowerSchedulingData,op:MowerOperatorState,transitions:MowerGroupTransitions={}):string[]{
- return op.groupBindings.filter(binding=>binding.group&&(transitions[binding.group]??data.groupIsResting(binding.group))).map(binding=>binding.group)
+ const bindings=op.groupBindings,out:string[]=[]
+ for(let i=0;i<bindings.length;i++){
+  const g=bindings[i]!.group
+  if(g&&(transitions[g]??data.groupIsResting(g)))out.push(g)
+ }
+ return out
 }
 export function mowerSharedReplacements(op:MowerOperatorState,groups:string[]):string[]{
- return groups.length?op.replacementsForGroup(groups[0]!).filter(name=>groups.slice(1).every(group=>op.replacementsForGroup(group).includes(name))):[...op.replacement]
+ if(!groups.length)return op.replacement.slice()
+ const first=op.replacementsForGroup(groups[0]!)
+ if(groups.length===1)return first.slice()
+ const out:string[]=[]
+ for(let i=0;i<first.length;i++){
+  const name=first[i]!
+  let all=true
+  for(let j=1;j<groups.length;j++){if(!op.replacementsForGroup(groups[j]!).includes(name)){all=false;break}}
+  if(all)out.push(name)
+ }
+ return out
 }
 export function mowerSameGroupPrimaryReplacement(data:MowerSchedulingData,op:MowerOperatorState,name:string,group=op.group):boolean {
  const cover=data.operators[name]
  return !!group&&op.name!==name&&op.isHigh()&&!!cover?.isHigh()&&(cover.multiGroup?cover.groupBindings.some(binding=>binding.group===group):cover.group===group)&&op.replacementsForGroup(group).includes(name)
 }
 export function commitMowerGroupShifts(data:MowerSchedulingData,transitions:MowerGroupTransitions):void {
- const groups=new Set(Object.values(data.operators).flatMap(op=>op.multiGroup?op.groupBindings.map(binding=>binding.group):[op.group]).filter(Boolean))
- for(const group of groups)data.groupShiftState[group]??=data.groupIsResting(group)
- for(const [group,resting] of Object.entries(transitions))if(data.groupShiftState[group]!==resting){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
- Object.assign(data.groupShiftState,transitions)
- for(const op of Object.values(data.operators))if(op.multiGroup){
-  if(op.independentRest){op.group='';op.replacement=[...op.replacementsForGroup('')];continue}
-  const resting=mowerRestingBindingGroups(data,op)
-  if(resting.length){op.group=resting.includes(op.group)?op.group:resting[0]!;op.replacement=[...op.replacementsForGroup(op.group)]}
+ const ops=data.operatorList(),shiftState=data.groupShiftState
+ let multiOps:MowerOperatorState[]|undefined
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(op.multiGroup){
+   (multiOps??=[]).push(op)
+   const bindings=op.groupBindings
+   for(let j=0;j<bindings.length;j++){
+    const g=bindings[j]!.group
+    if(g&&shiftState[g]===undefined)shiftState[g]=data.groupIsResting(g)
+   }
+  }else{
+   const g=op.group
+   if(g&&shiftState[g]===undefined)shiftState[g]=data.groupIsResting(g)
+  }
+ }
+ for(const group in transitions){
+  const resting=transitions[group]!
+  if(shiftState[group]!==resting){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
+  shiftState[group]=resting
+ }
+ if(multiOps){
+  for(let i=0;i<multiOps.length;i++){
+   const op=multiOps[i]!
+   if(op.independentRest){op.group='';op.replacement=op.replacementsForGroup('').slice();continue}
+   const resting=mowerRestingBindingGroups(data,op)
+   if(resting.length){op.group=resting.includes(op.group)?op.group:resting[0]!;op.replacement=op.replacementsForGroup(op.group).slice()}
+  }
  }
 }
 /** A primary covering another group's working slot cannot leave until that slot is released. */
 export function mowerWorkingReplacementBlocked(data:MowerSchedulingData,names:Iterable<string>,plan:MowerTaskPlan={}):boolean {
- const departing=new Set(names)
+ const departing=names instanceof Set?names:new Set(names)
+ if(!departing.size)return false
+ const ops=data.operators,dataPlan=data.plan
  for(const name of departing){
-  const op=data.operators[name];if(!op?.currentRoom||op.isResting()||op.currentRoom===op.room&&op.currentIndex===op.index)continue
+  const op=ops[name];if(!op||!op.currentRoom||op.isResting()||op.currentRoom===op.room&&op.currentIndex===op.index)continue
   const target=plan[op.currentRoom]?.[op.currentIndex]
   if(target&&target!=='Current'&&target!==name)continue
-  const owner=data.operators[data.plan[op.currentRoom]?.[op.currentIndex]??'']
+  const ownerName=dataPlan[op.currentRoom]?.[op.currentIndex]
+  const owner=ownerName?ops[ownerName]:undefined
   if(owner&&!departing.has(owner.name)&&mowerSameGroupPrimaryReplacement(data,owner,name))return true
  }
  return false
 }
 /** Mutates only the caller's plan, and only after every shared cover has a matching. */
-export function normalizeMowerSharedArrangement(data:MowerSchedulingData,plan:MowerTaskPlan,transitions=mowerArrangementGroupTransitions(data,plan),explicitSlots:ReadonlySet<string>=new Set()):boolean {
- const shifting=Object.entries(transitions).flatMap(([group,resting])=>resting?data.shiftGroupMembers(group):[])
- if(mowerWorkingReplacementBlocked(data,shifting,plan))return false
- const followers=Object.values(data.operators).filter(op=>op.multiGroup&&!explicitSlots.has(alphaPosition(op.room,op.index))&&(op.index<(plan[op.room]?.length??0)||op.groupBindings.some(binding=>binding.group in transitions)))
- if(!followers.length)return true
- const managed=new Set(followers.map(op=>op.room+'\0'+op.index))
- const reserved=new Set([...data.reservedProductReplacements,...data.excludedCandidates,...Object.entries(plan).flatMap(([room,row])=>row.filter((name,index)=>!managed.has(room+'\0'+index)&&!['','Current','Free'].includes(name)))])
- const departing=new Set(followers.filter(op=>op.currentRoom===op.room&&op.currentIndex===op.index&&mowerRestingBindingGroups(data,op,transitions).length).map(op=>op.name))
+export function normalizeMowerSharedArrangement(data:MowerSchedulingData,plan:MowerTaskPlan,transitions=mowerArrangementGroupTransitions(data,plan),explicitSlots:ReadonlySet<string>=EMPTY_STRING_SET):boolean {
+ let shifting:string[]|undefined
+ for(const group in transitions){
+  if(!transitions[group])continue
+  const members=data.shiftGroupMembers(group)
+  if(members.length){
+   if(!shifting)shifting=members.slice()
+   else for(let i=0;i<members.length;i++)shifting.push(members[i]!)
+  }
+ }
+ if(shifting&&mowerWorkingReplacementBlocked(data,shifting,plan))return false
+ const ops=data.operatorList()
+ let followers:MowerOperatorState[]|undefined
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(!op.multiGroup)continue
+  if(explicitSlots.size&&explicitSlots.has(alphaPosition(op.room,op.index)))continue
+  if(op.index<(plan[op.room]?.length??0)||op.groupBindings.some(binding=>binding.group in transitions)){
+   (followers??=[]).push(op)
+  }
+ }
+ if(!followers)return true
+ const managed=new Set<string>()
+ for(let i=0;i<followers.length;i++){const op=followers[i]!;managed.add(op.room+'\0'+op.index)}
+ const reserved=new Set<string>(data.reservedProductReplacements)
+ for(const name of data.excludedCandidates)reserved.add(name)
+ for(const room in plan){
+  const row=plan[room]!
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(name!==''&&name!=='Current'&&name!=='Free'&&!managed.has(room+'\0'+index))reserved.add(name)
+  }
+ }
+ const departing=new Set<string>()
+ for(let i=0;i<followers.length;i++){
+  const op=followers[i]!
+  if(op.currentRoom===op.room&&op.currentIndex===op.index&&mowerRestingBindingGroups(data,op,transitions).length)departing.add(op.name)
+ }
  const changes:Record<string,string>={},options:Record<string,string[]>={}
- for(const op of followers){
+ for(let i=0;i<followers.length;i++){
+  const op=followers[i]!
   const groups=mowerRestingBindingGroups(data,op,transitions),target=plan[op.room]?.[op.index],actual=data.currentOperator(op.room,op.index)
   const bindingTransition=op.groupBindings.some(binding=>!!binding.group&&binding.group in transitions)
   const personalRest=op.independentRest&&(op.isResting()||!!data.getDormByName(op.name))&&(bindingTransition||target!==op.name)
@@ -79,24 +178,45 @@ export function normalizeMowerSharedArrangement(data:MowerSchedulingData,plan:Mo
   const candidates=mowerSharedReplacements(op,groups)
   if(!candidates.length)return false
   if(candidates.includes('Free')&&op.room.startsWith('dorm')){
-   let desired=target&&![op.name,'Current'].includes(target)?target:actual&&actual.name!==op.name?actual.name:'Free'
-   if((!target||[op.name,'Current'].includes(target))&&actual&&Object.entries(plan).some(([room,row])=>row.some((name,index)=>name===actual.name&&(room!==op.room||index!==op.index))))desired='Free'
-   if(!['','Current','Free'].includes(desired))options[op.name]=reserved.has(desired)?[]:[desired]
+   let desired=target&&target!==op.name&&target!=='Current'?target:actual&&actual.name!==op.name?actual.name:'Free'
+   if((!target||target===op.name||target==='Current')&&actual){
+    let movedElsewhere=false
+    for(const room in plan){
+     const row=plan[room]!
+     for(let index=0;index<row.length;index++){
+      if(row[index]===actual.name&&(room!==op.room||index!==op.index)){movedElsewhere=true;break}
+     }
+     if(movedElsewhere)break
+    }
+    if(movedElsewhere)desired='Free'
+   }
+   if(desired!==''&&desired!=='Current'&&desired!=='Free')options[op.name]=reserved.has(desired)?[]:[desired]
    else changes[op.name]=desired
    continue
   }
-  options[op.name]=[...new Set([actual?.name,target,...candidates])].filter((name):name is string=>!!name&&candidates.includes(name)).filter(name=>{
-   const cover=data.operators[name];if(reserved.has(name)||!cover)return false
+  const uniqueNames=new Set<string>()
+  if(actual?.name&&candidates.includes(actual.name))uniqueNames.add(actual.name)
+  if(target&&candidates.includes(target))uniqueNames.add(target)
+  for(let j=0;j<candidates.length;j++)uniqueNames.add(candidates[j]!)
+  const opts:string[]=[]
+  for(const name of uniqueNames){
+   const cover=data.operators[name];if(reserved.has(name)||!cover)continue
    const released=plan[cover.currentRoom]?.[cover.currentIndex]
-   return actual?.name===name||!cover.currentRoom||cover.isResting()&&!data.dormReplacementForSlot(name,cover.currentRoom,cover.currentIndex)||!!released&&!['Current',name].includes(released)||(departing.has(name)||Object.values(plan).some(row=>row.includes(name)))&&groups.some(group=>mowerSameGroupPrimaryReplacement(data,op,name,group))
-  })
+   let inPlan=false
+   if(!departing.has(name)){
+    for(const room in plan){if(plan[room]!.includes(name)){inPlan=true;break}}
+   }
+   if(actual?.name===name||!cover.currentRoom||cover.isResting()&&!data.dormReplacementForSlot(name,cover.currentRoom,cover.currentIndex)||!!released&&released!=='Current'&&released!==name||(departing.has(name)||inPlan)&&groups.some(group=>mowerSameGroupPrimaryReplacement(data,op,name,group)))opts.push(name)
+  }
+  options[op.name]=opts
  }
  const matched=mowerMatchReplacements(options);if(!matched)return false
  Object.assign(changes,matched)
- for(const [name,target] of Object.entries(changes)){
+ for(const name in changes){
+  const target=changes[name]!
   const op=data.operators[name]!,desired=data.currentOperator(op.room,op.index)?.name===target?'Current':target
   if(desired!=='Current'||plan[op.room])(plan[op.room]??=Array(data.plan[op.room]!.length).fill('Current'))[op.index]=desired
  }
- for(const [room,row] of Object.entries(plan))if(row.every(name=>name==='Current'))delete plan[room]
+ for(const room in plan)if(plan[room]!.every(name=>name==='Current'))delete plan[room]
  return true
 }

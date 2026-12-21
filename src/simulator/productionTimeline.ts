@@ -6,6 +6,7 @@ import { parseProduct, serializeProduct } from '../domain/mowerProducts'
 import type {AppConfig} from '../domain/types'
 import {OPERATOR_MAP} from '../domain/operators'
 import {evaluateManufacturingCapacity,type OperatorEfficiencyResult} from '../engine/operatorRules'
+import type {RiicGlobalContext} from '../engine/globalContext'
 import {evaluateTradeOrderCapacity} from '../engine/orderCapacity'
 import type {CompiledSchedule} from '../scheduler/types'
 import type {RuntimeState} from '../scheduler/rosterRuntime'
@@ -31,7 +32,7 @@ export interface ProductionOptions {
  droneTarget?:'gold'|'exp'|'none'|'trading';droneTradingRoomId?:string;droneRoomId?:string;droneReserve?:number
  fragmentFormulaByRoom?:Record<string,'fragment-orirock'|'fragment-device'>
 }
-export interface ProductionFrame {desiredProducts?:Record<string,string>;time:number;config:AppConfig;active:Set<string>;morale:Map<string,number>;evaluations:Record<string,OperatorEfficiencyResult>}
+export interface ProductionFrame {desiredProducts?:Record<string,string>;time:number;config:AppConfig;active:Set<string>;morale:Map<string,number>;evaluations:Record<string,OperatorEfficiencyResult>;staticEvaluationKey?:number;globalContext?:RiicGlobalContext}
 export interface ProductionEvent {time:number;type:string;roomId?:string;orderId?:string;amount?:number;operatorIds?:string[];delta?:ResourceAmounts;order?:CompletedOrder;fromProduct?:string;toProduct?:string}
 type CompletedOrder=ReturnType<typeof finishOrder>
 interface ManufactureRoom {completedByProduct:Record<string,number>;pendingSwitch?:{target:string;accelerated:boolean;readyAt?:number};roomId:string;state:ManufacturingState;blockedHours:number;blockedMaterialHours:number;collectedItems:number}
@@ -47,6 +48,7 @@ export interface ProductionReport {
 }
 const EPS=1e-8
 const resources:ResourceKind[]=['gold','lmd','exp','fragment','orundum','drone','orirock','device']
+const resourceSet=new Set<string>(resources)
 const difference=(a:ResourceAmounts,b:ResourceAmounts)=>Object.fromEntries(resources.map(k=>[k,(a[k]??0)-(b[k]??0)])) as ResourceAmounts
 function capture(frame:ProductionFrame,roomId:string):SpecialCapture {
  const room=frame.config.rooms.find(r=>r.id===roomId)!
@@ -73,7 +75,9 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
  const ledger=createLedger(initial),materialsConsumed:ResourceAmounts={}
  let drones=createDroneState(initial.drone??0,droneCapacity),serial=0,valid=true,nextCollection=interval||Infinity
  const events:ProductionEvent[]=[],manufactures=new Map<string,ManufactureRoom>(),trades=new Map<string,TradeRoom>()
+ const manufactureList:ManufactureRoom[]=[],tradeList:TradeRoom[]=[]
  let observedFacilityTypes:Record<string,string>={}
+ let lastObservedRooms:AppConfig['rooms']|undefined
  // Capture the original main plan once; a speculative backup must not change its own predicate.
  const baseProducts=Object.fromEntries(Object.values(schedule.sourceWorkspace.mainPlan.facilities).map(room=>{
   const raw=schedule.sourceWorkspace.compatibility.facilityMetadata?.[room.roomId]?.rawProduct
@@ -85,18 +89,31 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   mowerFacilityTypes:{configurable:true,enumerable:true,get:()=>({...observedFacilityTypes})},
  })
  let recycle: ReturnType<typeof createRecycleTimeline> | undefined
- const capacityByEvaluation=new WeakMap<ProductionFrame['evaluations'],Map<string,{moodBand:string;bonus:number}>>()
+ const capacityByEvaluation=new WeakMap<ProductionFrame['evaluations'],Map<string,{moodBand:number;bonus:number}>>()
+ const tradeCapacityByEvaluation=new WeakMap<ProductionFrame['evaluations'],Map<string,ReturnType<typeof evaluateTradeOrderCapacity>>>()
+ let synchronizedInitialized=false,lastSyncedStaticKey=-1,lastSyncedRecycleLevel=0
+ let lastSyncedRooms:AppConfig['rooms']|undefined
+ let cachedStaticCapKey=-1
+ const cachedStaticManuBonus=new Map<string,number>()
+ const cachedStaticTradeCap=new Map<string,ReturnType<typeof evaluateTradeOrderCapacity>>()
  let opening:ResourceAmounts|undefined=warmupHours===0?{...ledger.balances}:undefined,openingIn:ResourceAmounts={},openingOut:ResourceAmounts={}
+ let completedOrderLmd=0
+ let cachedActualProducts:Record<string,string>={}
+ let actualProductsDirty=true
  const unsupported=(code:string,message:string)=>{valid=false;diagnostic(code,message)}
  const record=(type:string,extra:Omit<ProductionEvent,'type'|'time'>={},time=state.time)=>events.push({time,type,...extra})
  // Append-only, local ownership: avoid cloning the complete ledger for every manufactured item.
  const transact=(delta:ResourceAmounts,reason:string,time=state.time)=>{
-  for(const [key,n] of Object.entries(delta))if(!resources.includes(key as ResourceKind)||!Number.isFinite(n))throw new Error('Invalid production transaction')
-  for(const [key,n] of Object.entries(delta))if((ledger.balances[key as ResourceKind]??0)+n<0)return false
-  for(const [key,n] of Object.entries(delta)){const k=key as ResourceKind;ledger.balances[k]=(ledger.balances[k]??0)+n;const totals=n>=0?ledger.inflows:ledger.outflows;totals[k]=(totals[k]??0)+Math.abs(n)}
+  for(const key in delta){const n=delta[key as ResourceKind]!;if(!resourceSet.has(key)||!Number.isFinite(n))throw new Error('Invalid production transaction')}
+  for(const key in delta){const n=delta[key as ResourceKind]!;if((ledger.balances[key as ResourceKind]??0)+n<0)return false}
+  for(const key in delta){const k=key as ResourceKind,n=delta[k]!;ledger.balances[k]=(ledger.balances[k]??0)+n;const totals=n>=0?ledger.inflows:ledger.outflows;totals[k]=(totals[k]??0)+Math.abs(n)}
   const id=`${++serial}:${reason}`;ledger.entries.push({reason:id,delta:{...delta}});ledger.appliedReasons.push(id);record(reason,{delta},time);return true
  }
- const completedTotals=()=>({exp:[...manufactures.values()].reduce((n,m)=>n+(m.completedByProduct.exp??0)*1000,0),gold:[...manufactures.values()].reduce((n,m)=>n+(m.completedByProduct.gold??0),0),orderLmd:events.filter(e=>e.type==='order-completed').reduce((n,e)=>n+(e.order?.lmdReward??0),0)})
+ const completedTotals=()=>{
+  let exp=0,gold=0
+  for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;exp+=(m.completedByProduct.exp??0)*1000;gold+=m.completedByProduct.gold??0}
+  return {exp,gold,orderLmd:completedOrderLmd}
+ }
  let openingCompleted={exp:0,gold:0,orderLmd:0}
  let openingManufactured=new Map<string,Record<string,number>>()
  const completedSample=()=>{const total=completedTotals();return {exp:total.exp-openingCompleted.exp,gold:total.gold-openingCompleted.gold,orderLmd:total.orderLmd-openingCompleted.orderLmd}}
@@ -118,35 +135,90 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   }
  }
  const collect=(roomId?:string,includeTrade=true,includeManufacture=true,orderLimit=Infinity)=>{
-  for(const m of manufactures.values())if(includeManufacture&&(roomId===undefined||roomId===m.roomId)&&m.state.pendingItems){const n=m.state.pendingItems*(m.state.formula.product==='exp'?1000:1);transact({[m.state.formula.product]:n},`collect-manufacture:${m.roomId}`);m.collectedItems+=m.state.pendingItems;m.state=collectManufacturing(m.state).state}
-  for(const t of trades.values())if(includeTrade&&(roomId===undefined||roomId===t.roomId)){let count=0;while(t.pending.length&&count++<orderLimit){const o=t.pending[0]!,delta={gold:unlimitedMaterials?0:-o.goldCost,fragment:unlimitedMaterials?0:-o.fragmentCost,lmd:o.lmdReward,orundum:o.orundumReward};if(!transact(delta,`collect-order:${o.id}`))break;materialsConsumed.gold=(materialsConsumed.gold??0)+o.goldCost;materialsConsumed.fragment=(materialsConsumed.fragment??0)+o.fragmentCost;t.pending.shift();t.collectedOrders++;record('order-collected',{roomId:t.roomId,orderId:o.id,order:o})}}
+  if(includeManufacture)for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;if((roomId===undefined||roomId===m.roomId)&&m.state.pendingItems){const n=m.state.pendingItems*(m.state.formula.product==='exp'?1000:1);transact({[m.state.formula.product]:n},`collect-manufacture:${m.roomId}`);m.collectedItems+=m.state.pendingItems;m.state=collectManufacturing(m.state).state}}
+  if(includeTrade)for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(roomId===undefined||roomId===t.roomId){let count=0;while(t.pending.length&&count++<orderLimit){const o=t.pending[0]!,delta={gold:unlimitedMaterials?0:-o.goldCost,fragment:unlimitedMaterials?0:-o.fragmentCost,lmd:o.lmdReward,orundum:o.orundumReward};if(!transact(delta,`collect-order:${o.id}`))break;materialsConsumed.gold=(materialsConsumed.gold??0)+o.goldCost;materialsConsumed.fragment=(materialsConsumed.fragment??0)+o.fragmentCost;t.pending.shift();t.collectedOrders++;record('order-collected',{roomId:t.roomId,orderId:o.id,order:o})}}}
  }
  const rng=(t:TradeRoom)=>{t.rng=(Math.imul(1664525,t.rng)+1013904223)>>>0;return t.rng/4294967296}
  const synchronize=(frame:ProductionFrame)=>{
-  observedFacilityTypes=Object.fromEntries(frame.config.rooms.map(room=>[room.id,room.type==='trading'?'trade':room.type]))
-  if(frame.config.facilities.recycle&&!recycle)recycle=createRecycleTimeline(frame.config.facilities.recycle)
-  for(const room of frame.config.rooms){
+  const rooms=frame.config.rooms
+  const recycleLevel=frame.config.facilities.recycle??0
+  const staticKey=frame.staticEvaluationKey
+  if(
+   synchronizedInitialized&&
+   staticKey!==undefined&&
+   staticKey===lastSyncedStaticKey&&
+   rooms===lastSyncedRooms&&
+   recycleLevel===lastSyncedRecycleLevel&&
+   !switchSettings.enable
+  ){
+   for(let i=0;i<manufactureList.length;i++){
+    const m=manufactureList[i]!
+    if(m.state.awaitingPayment){
+     const nextBlocked=m.state.storedWeight+m.state.formula.storageWeight>m.state.capacityWeight+EPS
+     if(m.state.blockedByStorage!==nextBlocked)m.state=updateManufacturingCapacity(m.state,m.state.capacityWeight)
+    }
+   }
+   return
+  }
+  if(rooms!==lastObservedRooms){
+   lastObservedRooms=rooms
+   const types:Record<string,string>={}
+   for(let i=0;i<rooms.length;i++){const room=rooms[i]!;types[room.id]=room.type==='trading'?'trade':room.type}
+   observedFacilityTypes=types
+  }
+  if(recycleLevel&&!recycle)recycle=createRecycleTimeline(recycleLevel)
+  if(staticKey!==undefined){
+   if(staticKey!==cachedStaticCapKey){cachedStaticCapKey=staticKey;cachedStaticManuBonus.clear();cachedStaticTradeCap.clear()}
+  }
+  let capacities=staticKey===undefined?capacityByEvaluation.get(frame.evaluations):undefined
+  let tradeCapacities=staticKey===undefined?tradeCapacityByEvaluation.get(frame.evaluations):undefined
+  for(let i=0;i<rooms.length;i++){
+   const room=rooms[i]!
    const evaluation=frame.evaluations[room.id]!
    if(room.type==='manufacture'){
     let m=manufactures.get(room.id)
     if(!m){const formula:ManufacturingFormulaId=room.product==='exp'?'exp-medium':room.product==='fragment'?(options.fragmentFormulaByRoom?.[room.id]??(schedule.sourceWorkspace.compatibility.facilityMetadata?.[room.id]?.rawProduct==='orirock_device'?'fragment-device':'fragment-orirock')):'gold'
      if(room.level<MANUFACTURING_FORMULAS[formula].requiredRoomLevel){unsupported('MANUFACTURE_FORMULA_LEVEL',`${room.id}：所选配方不满足设施等级，未计产出`);continue}
-     m={completedByProduct:{},roomId:room.id,state:startManufacturing({formula,capacityWeight:0,paymentAuthorized:false}),blockedHours:0,blockedMaterialHours:0,collectedItems:0};manufactures.set(room.id,m)}
-    // The same efficiency snapshot has stable staffing and capacity-relevant mood boundaries.
-    let capacities=capacityByEvaluation.get(frame.evaluations)
-    if(!capacities){capacities=new Map();capacityByEvaluation.set(frame.evaluations,capacities)}
-    const moodBand=room.operatorIds.map(id=>Number((frame.morale.get(id)??24)<12)).join('')
-    let cached=capacities.get(room.id)
-    if(!cached||cached.moodBand!==moodBand){cached={moodBand,bonus:evaluateManufacturingCapacity(room,frame.config,frame.active,frame.morale)};capacities.set(room.id,cached)}
-    const bonus=cached.bonus
-    const capacity=[24,36,54][room.level-1]!+bonus
-    m.state=updateManufacturingCapacity(m.state,Math.max(0,capacity))
+     m={completedByProduct:{},roomId:room.id,state:startManufacturing({formula,capacityWeight:0,paymentAuthorized:false}),blockedHours:0,blockedMaterialHours:0,collectedItems:0};manufactures.set(room.id,m);manufactureList.push(m);actualProductsDirty=true}
+    let bonus:number
+    if(staticKey!==undefined){
+     const cachedBonus=cachedStaticManuBonus.get(room.id)
+     if(cachedBonus!==undefined){bonus=cachedBonus}
+     else{bonus=evaluateManufacturingCapacity(room,frame.config,frame.active,frame.morale,frame.globalContext);cachedStaticManuBonus.set(room.id,bonus)}
+    }else{
+     // The same efficiency snapshot has stable staffing and capacity-relevant mood boundaries.
+     if(!capacities){capacities=new Map();capacityByEvaluation.set(frame.evaluations,capacities)}
+     let moodBand=0
+     for(let j=0;j<room.operatorIds.length;j++){if((frame.morale.get(room.operatorIds[j]!)??24)<12)moodBand|=1<<j}
+     let cached=capacities.get(room.id)
+     if(!cached||cached.moodBand!==moodBand){cached={moodBand,bonus:evaluateManufacturingCapacity(room,frame.config,frame.active,frame.morale,frame.globalContext)};capacities.set(room.id,cached)}
+     bonus=cached.bonus
+    }
+    const nextCapacity=Math.max(0,[24,36,54][room.level-1]!+bonus)
+    const nextBlocked=m.state.awaitingPayment?m.state.storedWeight+m.state.formula.storageWeight>nextCapacity+EPS:m.state.blockedByStorage
+    if(m.state.capacityWeight!==nextCapacity||m.state.blockedByStorage!==nextBlocked){
+     m.state=updateManufacturingCapacity(m.state,nextCapacity)
+    }
    }else if(room.type==='trading'){
     let t=trades.get(room.id)
-    if(!t){let hash=seed;for(const c of room.id)hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;t={product:room.strategy==='orundum'?'orundum':'lmd',roomId:room.id,active:null,pending:[],completedOrders:0,collectedOrders:0,blockedHours:0,limit:0,disabled:false,rng:hash};trades.set(room.id,t)}
-    const capacity=evaluateTradeOrderCapacity(room,frame.config,frame.active,evaluation);t.limit=capacity.limit
+    if(!t){let hash=seed;for(const c of room.id)hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;t={product:room.strategy==='orundum'?'orundum':'lmd',roomId:room.id,active:null,pending:[],completedOrders:0,collectedOrders:0,blockedHours:0,limit:0,disabled:false,rng:hash};trades.set(room.id,t);tradeList.push(t);actualProductsDirty=true}
+    let capacity:ReturnType<typeof evaluateTradeOrderCapacity>|undefined
+    if(staticKey!==undefined){
+     capacity=cachedStaticTradeCap.get(room.id)
+     if(!capacity){capacity=evaluateTradeOrderCapacity(room,frame.config,frame.active,evaluation);cachedStaticTradeCap.set(room.id,capacity)}
+    }else{
+     if(!tradeCapacities){tradeCapacities=new Map();tradeCapacityByEvaluation.set(frame.evaluations,tradeCapacities)}
+     capacity=tradeCapacities.get(room.id)
+     if(!capacity){capacity=evaluateTradeOrderCapacity(room,frame.config,frame.active,evaluation);tradeCapacities.set(room.id,capacity)}
+    }
+    t.limit=capacity.limit
     if(capacity.limit===null)unsupported('UNQUANTIFIED_ORDER_CAPACITY',`${room.id}：${capacity.unquantified.join('；')}，停止新单获取`)
    }
+  }
+  if(staticKey!==undefined){
+   synchronizedInitialized=true;lastSyncedStaticKey=staticKey;lastSyncedRooms=rooms;lastSyncedRecycleLevel=recycleLevel
+  }else{
+   synchronizedInitialized=false;lastSyncedStaticKey=-1
   }
  }
  const switchProduct=(m:ManufactureRoom,target:string,direct=false)=>{
@@ -158,6 +230,7 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   const previous=m.state
   m.state={...startManufacturing({formula,capacityWeight:previous.capacityWeight,paymentAuthorized:false}),lifetimeItems:previous.lifetimeItems,lifetimeBatches:previous.lifetimeBatches}
   delete m.pendingSwitch
+  actualProductsDirty=true
   record('product-switched',{roomId:m.roomId,fromProduct,toProduct:target})
  }
  const synchronizeProducts=(frame:ProductionFrame)=>{
@@ -195,13 +268,22 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    if(target===t.product)continue
    const room=frame.config.rooms.find(r=>r.id===t.roomId)!
    if(!['lmd','orundum'].includes(target)||room.level<3){reject(t.roomId,target,'贸易订单类型切换需要三级设施及有效订单类型');continue}
-   const previous=t.product;t.product=target
+   const previous=t.product;t.product=target;actualProductsDirty=true
    record('product-switched',{roomId:t.roomId,fromProduct:previous,toProduct:target})
   }
  }
- const actualProducts=()=>Object.fromEntries([...manufactures.values()].map(m=>[m.roomId,manufacturingProductId(m.state.formula.id)]).concat([...trades.values()].map(t=>[t.roomId,t.product])))
+ const actualProducts=()=>{
+  if(actualProductsDirty){
+   const next:Record<string,string>={}
+   for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;next[m.roomId]=manufacturingProductId(m.state.formula.id)}
+   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;next[t.roomId]=t.product}
+   cachedActualProducts=next
+   actualProductsDirty=false
+  }
+  return cachedActualProducts
+ }
  const finish=(frame:ProductionFrame)=>{
-  for(const t of trades.values())if(t.active&&t.active.remainingBaseMinutes<=EPS){
+  for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(t.active&&t.active.remainingBaseMinutes<=EPS){
    const a=t.active,c=capture(frame,t.roomId)
    if(a.base.mode==='gold'){
     const policy=(state.config.runOrderPolicies??schedule.runOrderPolicies).find(p=>p.roomId===t.roomId)
@@ -217,13 +299,13 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    // Workload-changing modes are explicit acquisition-start snapshots; later staffing cannot reroll them.
    c.pepe=a.base.mode==='pepe';c.closure=a.base.mode==='closure'
    const snapshot=finishOrder({...a,remainingBaseMinutes:0},c,state.time)
-   t.pending.push(snapshot);t.completedOrders++;t.active=null
+   t.pending.push(snapshot);t.completedOrders++;t.active=null;completedOrderLmd+=snapshot.lmdReward
    record('order-completed',{roomId:t.roomId,orderId:a.id,order:snapshot})
-  }
+  }}
  }
  const openWork=(frame:ProductionFrame)=>{
-  for(const m of manufactures.values())fund(m)
-  for(const t of trades.values())if(!t.active&&!t.disabled&&t.limit!==null&&t.pending.length<t.limit){
+  for(let i=0;i<manufactureList.length;i++)fund(manufactureList[i]!)
+  for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(!t.active&&!t.disabled&&t.limit!==null&&t.pending.length<t.limit){
    const room=frame.config.rooms.find(r=>r.id===t.roomId)!,c=capture(frame,t.roomId)
    if(t.product!=='orundum'){
     const policy=(state.config.runOrderPolicies??schedule.runOrderPolicies).find(p=>p.roomId===t.roomId)
@@ -236,9 +318,16 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    if(orderMode==='pepe'&&target==='trading')diagnostic('PEPE_DRONE_UNVERIFIED',`${t.roomId}：佩佩订单无人机加速未核实；保留无人机库存，不计加速`)
    try{const base=selectBaseOrder(getOrderDistribution(room.level,frame.evaluations[t.roomId]!.quality,orderMode),rng(t));t.active=startOrder({id:`${t.roomId}:${t.completedOrders+1}`,startedAt:state.time,base});record('order-started',{roomId:t.roomId,orderId:t.active.id})}
    catch(error){t.disabled=true;unsupported('ORDER_DISTRIBUTION_UNSUPPORTED',`${t.roomId}：${String(error)}`)}
-  }
+  }}
  }
- const chargeRate=(f:ProductionFrame)=>Math.max(0,1+f.config.rooms.filter(r=>r.type==='power').reduce((n,r)=>n+(f.evaluations[r.id]!.efficiencyPercent-100)/100,0))/6
+ const chargeRate=(f:ProductionFrame)=>{
+  let bonus=0
+  for(let i=0;i<f.config.rooms.length;i++){
+   const r=f.config.rooms[i]!
+   if(r.type==='power')bonus+=(f.evaluations[r.id]!.efficiencyPercent-100)/100
+  }
+  return Math.max(0,1+bonus)/6
+ }
  let nextDailyClear=24
   const spendSurplus=()=>{
    if(nativeScheduler)return
@@ -284,17 +373,55 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    }
   }
   const settle=(getFrame:()=>ProductionFrame)=>{
-   let frame=getFrame();synchronize(frame);synchronizeProducts(frame);finish(frame)
+   let frame:ProductionFrame
+   if(nativeScheduler&&!switchSettings.enable&&synchronizedInitialized){
+    frame=getFrame()
+    if(
+     frame.staticEvaluationKey!==undefined&&
+     frame.staticEvaluationKey===lastSyncedStaticKey&&
+     frame.config.rooms===lastSyncedRooms&&
+     (frame.config.facilities.recycle??0)===lastSyncedRecycleLevel
+    ){
+     let needWork=false
+     for(let i=0;i<manufactureList.length;i++){
+      const ms=manufactureList[i]!.state
+      if(ms.awaitingPayment&&(!ms.blockedByStorage||ms.storedWeight+ms.formula.storageWeight<=ms.capacityWeight+EPS)){
+       needWork=true;break
+      }
+     }
+     if(!needWork){
+      for(let i=0;i<tradeList.length;i++){
+       const t=tradeList[i]!
+       if((t.active&&t.active.remainingBaseMinutes<=EPS)||(!t.active&&!t.disabled&&t.limit!==null&&t.pending.length<t.limit)){
+        needWork=true;break
+       }
+      }
+     }
+     if(!needWork){
+      if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
+      if(!opening&&state.time>=warmupHours-EPS)markObservation()
+      return
+     }
+    }
+   }else{
+    frame=getFrame()
+   }
+   synchronize(frame);synchronizeProducts(frame);finish(frame)
+   let collectedAny=false
    if(!nativeScheduler&&(interval===0||state.time>=nextCollection-EPS)){
+    const beforeCollect=serial
     collect();const collected=recycle?.collect()??0;if(collected)record('recycle-collected',{roomId:'recycle',amount:collected})
     if(interval>0)nextCollection=(Math.floor((state.time+EPS)/interval)+1)*interval
+    collectedAny=serial!==beforeCollect
    }
-   frame=getFrame();synchronize(frame);synchronizeProducts(frame);openWork(frame)
+   if(switchSettings.enable||collectedAny){frame=getFrame();synchronize(frame);synchronizeProducts(frame)}
+   openWork(frame)
    while(true){
     const beforeSpending=serial
     spendSurplus()
     if(serial===beforeSpending)break
-    finish(getFrame());collect(undefined,!nativeScheduler);openWork(getFrame())
+    const updated=getFrame()
+    finish(updated);collect(undefined,!nativeScheduler);openWork(updated)
    }
    if(state.time>=nextDailyClear-EPS){
     nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
@@ -303,40 +430,97 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   }
   const nextStep=(maximum:number,getFrame:(offset:number)=>ProductionFrame)=>{
    let dt=Math.min(maximum,nativeScheduler?Infinity:nextCollection-state.time)
-   for(const m of manufactures.values())if(m.pendingSwitch){
+   if(switchSettings.enable)for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;if(m.pendingSwitch){
     if(m.pendingSwitch.readyAt!==undefined)dt=Math.min(dt,Math.max(0,m.pendingSwitch.readyAt-state.time))
     else if(!m.pendingSwitch.accelerated)dt=Math.min(dt,1/60)
-   }
+   }}
    const zero=getFrame(0)
    if(recycle)dt=Math.min(dt,recycle.nextEventHours(evaluateRecycleEfficiency(zero.config,{activeIds:zero.active}).efficiencyPercent))
    // Capped charging is an event; smaller numerical steps must not change spending policy.
-   const targetTrade=(options.droneRoomId||options.droneTradingRoomId)?trades.get((options.droneRoomId||options.droneTradingRoomId)!):[...trades.values()][0]
-   const rate=chargeRate(zero),canSpend=target==='trading'?(targetTrade?.active!==null&&targetTrade?.active!==undefined):(target!=='none'&&[...manufactures.values()].some(m=>(options.droneRoomId?m.roomId===options.droneRoomId:m.state.formula.product===target)&&nextManufacturingEvent(m.state)!==null))
    if(!nativeScheduler&&target!=='none'){
+    const targetTrade=(options.droneRoomId||options.droneTradingRoomId)?trades.get((options.droneRoomId||options.droneTradingRoomId)!):tradeList[0]
+    const rate=chargeRate(zero)
+    let canSpend=false
+    if(target==='trading')canSpend=targetTrade?.active!==null&&targetTrade?.active!==undefined
+    else{
+     for(let i=0;i<manufactureList.length;i++){
+      const m=manufactureList[i]!
+      if((options.droneRoomId?m.roomId===options.droneRoomId:m.state.formula.product===target)&&nextManufacturingEvent(m.state)!==null){canSpend=true;break}
+     }
+    }
     if(canSpend&&rate>0&&drones.stock<drones.capacity-EPS)dt=Math.min(dt,(drones.capacity-drones.stock)/rate/60)
     if(nextDailyClear>state.time+EPS)dt=Math.min(dt,nextDailyClear-state.time)
    }
-   const crosses=(h:number)=>{const f=getFrame(h/2)
-    for(const m of manufactures.values()){const n=nextManufacturingEvent(m.state);if(n!==null&&h*60*f.evaluations[m.roomId]!.efficiencyPercent/100>=n)return true}
-    for(const t of trades.values())if(t.active){const factor=t.active.base.efficiencyAffected?f.evaluations[t.roomId]!.efficiencyPercent/100:1
-     let distance=t.active.remainingBaseMinutes
-     if(h*60*factor>=Math.max(0,distance))return true
+   if(dt>0){
+    const half=getFrame(dt/2)
+    let variableManufactures:ManufactureRoom[]|undefined
+    let variableTrades:TradeRoom[]|undefined
+    for(let i=0;i<manufactureList.length;i++){
+     const m=manufactureList[i]!
+     const n=nextManufacturingEvent(m.state)
+     if(n===null)continue
+     const halfEval=half.evaluations[m.roomId]!
+     if(halfEval===zero.evaluations[m.roomId]){
+      const eff=halfEval.efficiencyPercent
+      if(n<=0){(variableManufactures??=[]).push(m)}
+      else if(eff>0&&dt*60*eff/100>=n){
+       let exact=n/(60*eff/100)
+       if(exact*60*eff/100<n)exact=Math.min(dt,exact*(1+2*Number.EPSILON))
+       if(exact<dt)dt=exact
+      }
+     }else{(variableManufactures??=[]).push(m)}
     }
-    return false
+    for(let i=0;i<tradeList.length;i++){
+     const t=tradeList[i]!
+     if(!t.active)continue
+     const distance=Math.max(0,t.active.remainingBaseMinutes)
+     const halfEval=half.evaluations[t.roomId]!
+     if(!t.active.base.efficiencyAffected||halfEval===zero.evaluations[t.roomId]){
+      const factor=t.active.base.efficiencyAffected?halfEval.efficiencyPercent/100:1
+      if(distance<=0){(variableTrades??=[]).push(t)}
+      else if(factor>0&&dt*60*factor>=distance){
+       let exact=distance/(60*factor)
+       if(exact*60*factor<distance)exact=Math.min(dt,exact*(1+2*Number.EPSILON))
+       if(exact<dt)dt=exact
+      }
+     }else{(variableTrades??=[]).push(t)}
+    }
+    if(variableManufactures||variableTrades){
+     const crosses=(h:number)=>{
+      const f=getFrame(h/2)
+      if(variableManufactures){
+       for(let i=0;i<variableManufactures.length;i++){
+        const m=variableManufactures[i]!,n=nextManufacturingEvent(m.state)
+        if(n!==null&&h*60*f.evaluations[m.roomId]!.efficiencyPercent/100>=n)return true
+       }
+      }
+      if(variableTrades){
+       for(let i=0;i<variableTrades.length;i++){
+        const t=variableTrades[i]!
+        if(t.active){
+         const factor=t.active.base.efficiencyAffected?f.evaluations[t.roomId]!.efficiencyPercent/100:1
+         if(h*60*factor>=Math.max(0,t.active.remainingBaseMinutes))return true
+        }
+       }
+      }
+      return false
+     }
+     if(crosses(dt)){let lo=0,hi=dt;for(let n=0;n<48;n++){const mid=(lo+hi)/2;if(crosses(mid))hi=mid;else lo=mid}dt=hi}
+    }
    }
-   if(crosses(dt)){let lo=0,hi=dt;for(let n=0;n<48;n++){const mid=(lo+hi)/2;if(crosses(mid))hi=mid;else lo=mid}dt=hi}
    return dt
   }
   const advance=(hours:number,frame:ProductionFrame)=>{
    if(recycle)recycle.advance(hours,evaluateRecycleEfficiency(frame.config,{activeIds:frame.active}).efficiencyPercent)
    const previous=drones;drones=generateDrones(drones,hours*60,chargeRate(frame));const accepted=drones.stock-previous.stock
    if(accepted>0)transact({drone:accepted},'drone-generated',state.time+hours)
-   for(const m of manufactures.values()){
+   for(let i=0;i<manufactureList.length;i++){
+    const m=manufactureList[i]!
     if(m.state.blockedByStorage)m.blockedHours+=hours
     else if(m.state.awaitingPayment)m.blockedMaterialHours+=hours
     advanceManufacture(m,hours*60*frame.evaluations[m.roomId]!.efficiencyPercent/100)
    }
-   for(const t of trades.values())if(t.active)t.active=advanceOrder(t.active,{elapsedMinutes:hours*60,efficiency:frame.evaluations[t.roomId]!.efficiencyPercent/100}).order;else if(!t.disabled)t.blockedHours+=hours
+   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(t.active)t.active=advanceOrder(t.active,{elapsedMinutes:hours*60,efficiency:frame.evaluations[t.roomId]!.efficiencyPercent/100}).order;else if(!t.disabled)t.blockedHours+=hours}
   }
   const report=():ProductionReport=>({success:valid,ledger,sample:{completed:completedSample(),opening:opening??{...ledger.balances},closing:{...ledger.balances},inflows:difference(ledger.inflows,openingIn),outflows:difference(ledger.outflows,openingOut),net:difference(ledger.balances,opening??ledger.balances)},materialsConsumed:{...materialsConsumed},drones,events,
    ...(recycle?{recycle:recycle.report()}:{}),

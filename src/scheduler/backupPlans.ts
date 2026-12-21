@@ -156,15 +156,45 @@ export function backupParticipants(workspace: RosterWorkspace): string[] {
   const participants = new Set<string>(); parsePlans(workspace, participants); return [...participants]
 }
 
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
+function configCacheKey(conditions: readonly boolean[], groupId: string): string {
+  let bits = ''
+  for (let i = 0; i < conditions.length; i++) bits += conditions[i] ? '1' : '0'
+  return bits + '\0' + groupId
+}
+function buildExhaustRoomContext(compiled: CompiledSchedule): Record<string, readonly unknown[]> {
+  const out: Record<string, readonly unknown[]> = {}
+  const facilities = compiled.sourceWorkspace.mainPlan.facilities
+  for (const room in facilities) {
+    const facility = facilities[room as MowerRoomId]!
+    out[room] = [facility.type, facility.product]
+  }
+  return out
+}
+function sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const al = a?.length ?? 0, bl = b?.length ?? 0
+  if (al !== bl) return false
+  for (let i = 0; i < al; i++) if (a![i] !== b![i]) return false
+  return true
+}
+function sameGroupBindings(a: readonly unknown[] | undefined, b: readonly unknown[] | undefined): boolean {
+  const al = a?.length ?? 0, bl = b?.length ?? 0
+  if (al !== bl) return false
+  if (al === 0) return true
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
 /** Keeps planned roles separate from physical occupancy; no morale/production reset. */
 export function createBackupPlanController(base: CompiledSchedule, state: RuntimeState, options: { virtualRunners?: boolean; canUseFiammetta?: (id: string) => boolean } = {}) {
-  base = structuredClone(base)
-  const recoveryBeds = new Map(compiledScheduleToRuntimeConfig(base).beds.map(bed => [bed.id,bed]))
+  if (base.sourceWorkspace.compatibility.backupPlans.length > 0) base = structuredClone(base)
+  let recoveryBedsCache: Map<string, RuntimeState['config']['beds'][number]> | undefined
+  const getRecoveryBeds = () => recoveryBedsCache ??= new Map(compiledScheduleToRuntimeConfig(base).beds.map(bed => [bed.id, bed]))
   const diagnostics: BackupDiagnostic[] = []
   const participants = new Set<string>(), plans = parsePlans(base.sourceWorkspace, participants, diagnostics)
   if(plans.some(plan=>plan.usesMajorMaintenance)&&base.assumptions.majorMaintenanceStartHours===undefined)diagnostics.push({code:'MOWER_MAINTENANCE_ASSUMPTION',message:'未提供维护时间，本次模拟没有停服窗口'})
   if(plans.some(plan=>plan.usesMasteryPlan))diagnostics.push({code:'MOWER_MASTERY_PLAN_ASSUMPTION',message:'本次模拟固定为无未完成的训练计划且未在训练，不模拟训练进度或计划完成时刻'})
   const groups = readBackupGroups(base.sourceWorkspace).filter(group=>group.id!=='default').map(group=>{const names=new Set<string>(),compiled=compileBackupExpression(group.trigger,names);names.forEach(name=>participants.add(name));return {...group,...compiled,conditionNames:[...names]}})
+  const isNoopBackup = plans.length === 0 && groups.length === 0
   let activeGroup = 'default'
   const maintenancePlans = (groupId:string) => plans.map(plan=>({...plan,usesMajorMaintenance:plan.ownMajorMaintenance || plan.maintenanceGroups.includes(groupId)}))
   // Native evaluate_expression catches execution errors at the complete condition
@@ -180,7 +210,7 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
   function selectionFor(currentState:RuntimeState,groupId:string,current:boolean[]){
     return selectBackupPlans(plans,groups.filter(group=>conditionResult(group.evaluate,group.name,currentState)).map(group=>group.id),index=>conditionResult(plans[index]!.condition,plans[index]!.name,currentState),groupId,current)
   }
-  const observedPlans = [...plans,...groups.map(group=>({...group,condition:group.evaluate}))].filter(plan=>plan.usesInventory||plan.usesFacilityProduct||plan.usesFacilityObservation)
+  const observedPlans = isNoopBackup ? [] : [...plans,...groups.map(group=>({...group,condition:group.evaluate}))].filter(plan=>plan.usesInventory||plan.usesFacilityProduct||plan.usesFacilityObservation)
   let observedConditions: string | undefined
   const observationSignature = () => JSON.stringify(observedPlans.map(plan=>conditionResult(plan.condition,plan.name,state)))
   const observationBlocked = () => {
@@ -199,12 +229,14 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
   }
   const displaced = new Set<string>()
   let effective = base
-  const alphaConfigs=new Map<string,{compiled:CompiledSchedule;config:RuntimeState['config']}>()
+  const alphaConfigs=new Map<string,{compiled:CompiledSchedule;config:RuntimeState['config'];exhaustRoomContext:Record<string,readonly unknown[]>}>()
+  let baseExhaustRoomContext:Record<string,readonly unknown[]>|undefined
+  const getBaseExhaustRoomContext = () => baseExhaustRoomContext ??= buildExhaustRoomContext(base)
   // Keep the caller's compiled base constraints (including an intentionally empty
   // recovery pool) when a preview refreshes the unchanged base plan.
-  if(!plans.length)alphaConfigs.set(JSON.stringify([active,'default']),{compiled:base,config:state.config})
+  if(!plans.length)alphaConfigs.set(configCacheKey(active,'default'),{compiled:base,config:state.config,exhaustRoomContext:getBaseExhaustRoomContext()})
   function alphaConfiguration(conditions:boolean[],groupId=activeGroup){
-    const key=JSON.stringify([conditions,groupId]),cached=alphaConfigs.get(key);if(cached)return cached
+    const key=configCacheKey(conditions,groupId),cached=alphaConfigs.get(key);if(cached)return cached
     const workspace=structuredClone(base.sourceWorkspace);workspace.compatibility.backupPlans=[]
     let dormOrder=typeof base.rawConf.dorm_order==='string'?base.rawConf.dorm_order:base.assumptions.dormOrder??''
     conditions.forEach((enabled,i)=>{
@@ -238,31 +270,41 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
     const primaries=config.positions.map(p=>p.primary);if(new Set(primaries).size!==primaries.length)fail('副表生效组合重复主班')
     normalizeMowerRecoveryBeds(config)
     for(const bed of config.beds)bed.managedRecovery=true
-    const snapshot={compiled,config};alphaConfigs.set(key,snapshot);return snapshot
+    const snapshot={compiled,config,exhaustRoomContext:buildExhaustRoomContext(compiled)};alphaConfigs.set(key,snapshot);return snapshot
   }
+  const hasMajorMaintenanceTime = base.assumptions.majorMaintenanceStartHours !== undefined
+  const hasConditionWake = !isNoopBackup && [...plans,...groups].some(plan=>plan.usesCurrentMood||plan.usesMajorMaintenance&&hasMajorMaintenanceTime)
+  const hasIdleConditionWake = !isNoopBackup && hasMajorMaintenanceTime && [...plans,...groups].some(plan=>plan.usesMajorMaintenance)
+  const majorMaintenanceLimitMicros = hasIdleConditionWake ? base.assumptions.majorMaintenanceStartHours! * 3_600_000_000 : -Infinity
   const alphaModel:MowerShiftModel={
     count:plans.length,
-    exhaustRoomContext(data){const {compiled}=alphaConfiguration(data.planConditions,data.backupGroup);return Object.fromEntries(Object.entries(compiled.sourceWorkspace.mainPlan.facilities).map(([room,facility])=>[room,[facility.type,facility.product]]))},
-    observationNames:[...new Set([...plans,...groups].flatMap(plan=>plan.conditionNames))],
-    conditionObservationNames:plans.map(plan=>plan.conditionWaitable&&groups.every(group=>group.observedOperatorDependenciesOnly)?[...new Set([...plan.conditionNames,...groups.flatMap(group=>group.conditionNames)])]:[]),
+    exhaustRoomContext:isNoopBackup ? (()=>getBaseExhaustRoomContext()) : (data=>alphaConfiguration(data.planConditions,data.backupGroup).exhaustRoomContext),
+    observationNames:isNoopBackup ? [] : [...new Set([...plans,...groups].flatMap(plan=>plan.conditionNames))],
+    conditionObservationNames:isNoopBackup ? [] : plans.map(plan=>plan.conditionWaitable&&groups.every(group=>group.observedOperatorDependenciesOnly)?[...new Set([...plan.conditionNames,...groups.flatMap(group=>group.conditionNames)])]:[]),
     explicitTasks:plans.map(plan=>plan.task),
     groupTasks:plans.some(plan=>plan.groupTasks.length)?plans.map(plan=>plan.groupTasks):undefined,
-    explicitSlots:(original,conditions)=>new Set(plans.flatMap((plan,i)=>!original[i]&&conditions[i]?Object.entries(plan.task).flatMap(([room,row])=>row.flatMap((name,index)=>name!=='Current'?[alphaPosition(room,index)]:[])):[])),
+    explicitSlots:plans.length ? ((original,conditions)=>new Set(plans.flatMap((plan,i)=>!original[i]&&conditions[i]?Object.entries(plan.task).flatMap(([room,row])=>row.flatMap((name,index)=>name!=='Current'?[alphaPosition(room,index)]:[])):[]))) : (()=>EMPTY_STRING_SET),
     // This preserves the source's one-second observation capability; it does
     // not claim exact roots for arbitrary imported comparison expressions.
-    nextConditionWakeMicros:data=>[...plans,...groups].some(plan=>plan.usesCurrentMood||plan.usesMajorMaintenance&&base.assumptions.majorMaintenanceStartHours!==undefined)?data.nowMicros+1_000_000:undefined,
-    nextIdleConditionWakeMicros:data=>[...plans,...groups].some(plan=>plan.usesMajorMaintenance)&&base.assumptions.majorMaintenanceStartHours!==undefined&&data.nowMicros<=base.assumptions.majorMaintenanceStartHours*3_600_000_000?data.nowMicros+1_000_000:undefined,
-    select(data){return selectionFor({...state,time:data.nowMicros/3_600_000_000,mowerSource:{...getMowerSourceRuntime(state),data}},data.backupGroup,data.planConditions)},
-    evaluate(data){return alphaModel.select!(data).conditions},
-    swap(data,conditions,groupId){const {config}=alphaConfiguration(conditions,groupId??data.backupGroup);const next=makeMowerSchedulingData({...state,config,morale:{...state.morale},initialMorale:{...state.initialMorale}},{data});next.planConditions=[...conditions];next.backupGroup=groupId??data.backupGroup;validateMowerGroupTasks(next);return next},
+    nextConditionWakeMicros:hasConditionWake ? (data=>data.nowMicros+1_000_000) : (()=>undefined),
+    nextIdleConditionWakeMicros:hasIdleConditionWake ? (data=>data.nowMicros<=majorMaintenanceLimitMicros?data.nowMicros+1_000_000:undefined) : (()=>undefined),
+    select:isNoopBackup ? (()=>({groupId:'default',conditions:[]})) : (data=>selectionFor({...state,time:data.nowMicros/3_600_000_000,mowerSource:{...getMowerSourceRuntime(state),data}},data.backupGroup,data.planConditions)),
+    evaluate:isNoopBackup ? (()=>[]) : (data=>alphaModel.select!(data).conditions),
+    swap(data,conditions,groupId){
+      if(isNoopBackup&&conditions.length===0&&(groupId===undefined||groupId===data.backupGroup))return data
+      const {config}=alphaConfiguration(conditions,groupId??data.backupGroup)
+      const next=makeMowerSchedulingData({...state,config,morale:{...state.morale},initialMorale:{...state.initialMorale}},{data})
+      next.planConditions=[...conditions];next.backupGroup=groupId??data.backupGroup;validateMowerGroupTasks(next);return next
+    },
     transition(previous,next,original,conditions,recovery=previous,pendingTasks){
+      if(isNoopBackup&&previous===next&&recovery===previous)return {}
       const transition:Record<string,string[]>={},groupPositions=new Set<string>(),replacementPositions:[string,number][]=[],restored=new Set<string>(),joiningResting=new Set<string>()
       const protectedTraining=new Set([...previous.busyRestingNames,...next.busyRestingNames])
       plans.forEach((p,i)=>{if(original[i]&&!conditions[i])for(const [room,names] of Object.entries(p.task))names.forEach((name,index)=>{if(name!=='Current')restored.add(alphaPosition(room,index))})})
       for(const [room,names] of Object.entries(next.plan))names.forEach((name,index)=>{
         if(room.startsWith('dorm')&&name==='Free')return
         const oldName=previous.plan[room]?.[index],old=previous.operators[oldName??''],op=next.operators[name]
-        if(oldName===name&&old?.group===op?.group&&JSON.stringify(old?.replacement??[])===JSON.stringify(op?.replacement??[])&&JSON.stringify(old?.groupBindings??[])===JSON.stringify(op?.groupBindings??[])&&!(restored.has(alphaPosition(room,index))&&op&&(!op.currentRoom||op.isResting())))return
+        if(oldName===name&&old?.group===op?.group&&sameStringArray(old?.replacement,op?.replacement)&&sameGroupBindings(old?.groupBindings,op?.groupBindings)&&!(restored.has(alphaPosition(room,index))&&op&&(!op.currentRoom||op.isResting())))return
         if(op&&mowerPrimaryJoinsRestingGroup(previous,next,op,protectedTraining)){replacementPositions.push([room,index]);joiningResting.add(name);return}
         const previousOwner=previous.operators[name]
         if(op&&previousOwner?.isHigh()&&(oldName===name||!op.currentRoom||op.isResting())&&(oldName===name||!room.startsWith('dorm'))&&(next.currentOperator(room,index)||op.currentRoom||op.timeStampMicros!==undefined)&&previousOwner.group===op.group&&previousOwner.room===op.room&&JSON.stringify(previousOwner.groupBindings.map(b=>b.group))===JSON.stringify(op.groupBindings.map(b=>b.group))){replacementPositions.push([room,index]);return}
@@ -359,6 +401,7 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
     if (new Set(ids).size !== ids.length) fail('任务造成重复占岗')
   }
   function evaluate(timing: BackupTiming): boolean {
+    if (isNoopBackup && (!state.mowerSource || state.mowerSource.data.backupGroup === 'default')) return false
     // Only real phase evaluations consume the observation edge; alpha previews are speculative.
     if(observedPlans.length){if(observationBlocked())return false;observedConditions=observationSignature()}
     if(state.config.mowerAlpha)return evaluateAlpha(timing)
@@ -403,6 +446,7 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
     config.mowerSingleRecoverySkillNames = state.config.mowerSingleRecoverySkillNames
     // Default alpha init_and_validate(update=True) keeps the original recovery pool.
     // Newly exposed Free slots remain real idle positions, without a group timer.
+    const recoveryBeds = getRecoveryBeds()
     for (const bed of config.beds) {
       const original = recoveryBeds.get(bed.id)
       bed.managedRecovery = Boolean(original)

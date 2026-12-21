@@ -12,27 +12,101 @@ import {MowerTask,MOWER_TASK_TYPES as T,type MowerTaskPlan,type MowerTaskQueue} 
 import {simplifyMowerAlphaDormFill} from './mowerAlphaTaskProtection'
 import type {MowerTaskSchedulingOptions} from './mowerTaskScheduling'
 export {mowerDormCandidateMood,mowerSchedulingMoodObservation} from './mowerDormMood'
-export function mowerAlphaDormCandidates(data:MowerSchedulingData,excluded=new Set<string>(),currentResidents=new Set<string>()){
+function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded=new Set<string>(),currentResidents=new Set<string>(),recoveringOnly=false){
  // Candidate state is fixed during this synchronous pass; rebuild keys on every call.
- const referenced=new Set(Object.values(data.operators).flatMap(op=>op.nativeName==='菲亚梅塔'?[]:[...op.replacement,...op.groupBindings.flatMap(binding=>binding.replacement)])),tiers=new Map<string,number>()
- const tier=(name:string):number=>{let value=tiers.get(name);if(value===undefined){value=alphaRestingTier(data,name,referenced);tiers.set(name,value)}return value}
+ const tiers=new Map<string,number>()
+ const tier=(name:string):number=>{let value=tiers.get(name);if(value===undefined){value=alphaRestingTier(data,name);tiers.set(name,value)}return value}
  const support=data.currentOperator('train',0)?.name
- const eligible=Object.values(data.operators).filter(op=>!excluded.has(op.name)&&!data.busyRestingNames.has(op.name)&&op.name!==support&&(!op.isHigh()||data.isStandby(op.name))&&(!op.currentRoom||currentResidents.has(op.name)&&op.isResting())&&!data.restMoodComplete(op.name)&&tier(op.name)!==7)
- const recovering:string[]=[],full:string[]=[],unknown:string[]=[]
- for(const op of eligible){
-  const mood=mowerDormCandidateMood(data,op.name)
-  if(!hasRestingMood(op,data.nowMicros)){if(mood!==undefined&&mood<op.upperLimit||!op.isHigh()&&!op.restMoodLimit)unknown.push(op.name)}
-  else if(!data.idleRestChecked(op.name)&&mood!==undefined&&mood<op.upperLimit)recovering.push(op.name)
-  else if(!op.isHigh()&&!op.restMoodLimit)full.push(op.name)
+ const recovering:string[]=[],full:string[]=[],specialUnknown:string[]=[]
+ const opList=data.operatorList(),nowMicros=data.nowMicros,busy=data.busyRestingNames
+ for(let i=0;i<opList.length;i++){
+  const op=opList[i]!,name=op.name
+  if(excluded.has(name)||busy.has(name)||name===support)continue
+  if(op.isHigh()&&!data.isStandby(name))continue
+  if(op.currentRoom&&!(currentResidents.has(name)&&op.isResting()))continue
+  if(data.restMoodComplete(name)||tier(name)===7)continue
+  const mood=mowerDormCandidateMood(data,name)
+  if(!hasRestingMood(op,nowMicros)){
+   if(mood!==undefined&&mood<op.upperLimit||!recoveringOnly&&!op.isHigh()&&!op.restMoodLimit)specialUnknown.push(name)
+  }else if(!data.idleRestChecked(name)&&mood!==undefined&&mood<op.upperLimit){
+   recovering.push(name)
+  }else if(!recoveringOnly&&!op.isHigh()&&!op.restMoodLimit){
+   full.push(name)
+  }
  }
- unknown.push(...data.unregisteredIdleNames.filter(n=>!data.operators[n]&&!excluded.has(n)&&!data.freeBlacklist.includes(n)&&!data.busyRestingNames.has(n)))
  const estimates=new Map<string,[number,number,number]>(),recoveryKeys=new Map<string,[number,number]>()
  const estimateKey=(name:string):[number,number,number]=>{let key=estimates.get(name);if(!key){key=[Number(alphaFullDynamicCandidate(data,name)),mowerDormCandidateMood(data,name)??24,tier(name)];estimates.set(name,key)}return key}
  const recoveryKey=(name:string):[number,number]=>{let key=recoveryKeys.get(name);if(!key){key=[tier(name),(mowerDormCandidateMood(data,name)??24)-(data.operators[name]?.upperLimit??24)];recoveryKeys.set(name,key)}return key}
  const compare=(a:string,b:string)=>{const x=estimateKey(a),y=estimateKey(b);return x[0]-y[0]||x[1]-y[1]||x[2]-y[2]}
- recovering.sort((a,b)=>compareAlphaKeys(recoveryKey(a),recoveryKey(b)));full.sort(compare);unknown.sort(compare)
- const filling=[...recovering,...full,...unknown].sort(compare),searchUnknown=unknown.filter(n=>(mowerDormCandidateMood(data,n)??0)<24)
- return {recovering,full,unknown:searchUnknown,estimatedRecovering:searchUnknown.filter(n=>{const mood=mowerDormCandidateMood(data,n);return mood!==undefined&&mood<(data.operators[n]?.upperLimit??24)}),filling}
+ if(recovering.length>1)recovering.sort((a,b)=>compareAlphaKeys(recoveryKey(a),recoveryKey(b)))
+ if(recoveringOnly){
+  if(specialUnknown.length>1)specialUnknown.sort(compare)
+  return {recovering,full,unknown:specialUnknown,estimatedRecovering:specialUnknown,filling:full}
+ }
+ const defaultUnknown:string[]=[]
+ let hasFullInDefault=false
+ const unregistered=data.unregisteredIdleNames,ops=data.operators,hasEstimates=data.dormMoodEstimates.size>0
+ for(let i=0;i<unregistered.length;i++){
+  const n=unregistered[i]!
+  if(ops[n]||excluded.has(n)||busy.has(n)||data.isFreeBlacklisted(n))continue
+  const mood=hasEstimates&&data.dormMoodEstimates.has(n)?mowerDormCandidateMood(data,n):undefined
+  const t=data.isRestingPriority(n)?0:data.isStandbyListed(n)?4:data.hasReferencedReplacement(n)?(data.isPriorityReplacement(n)?3:5):6
+  if((mood===undefined||mood===24)&&t===6){
+   defaultUnknown.push(n)
+   if(mood===24)hasFullInDefault=true
+  }else{
+   tiers.set(n,t)
+   specialUnknown.push(n)
+  }
+ }
+ if(full.length>1)full.sort(compare)
+ if(specialUnknown.length>1)specialUnknown.sort(compare)
+ const splitIndex=(sorted:string[]):number=>{
+  for(let i=0;i<sorted.length;i++){
+   const k=estimateKey(sorted[i]!)
+   if(k[0]>0||k[1]>24||k[1]===24&&k[2]>6)return i
+  }
+  return sorted.length
+ }
+ const specialFilling=[...recovering,...full,...specialUnknown]
+ if(specialFilling.length>1)specialFilling.sort(compare)
+ let filling:string[]
+ if(!defaultUnknown.length){
+  filling=specialFilling
+ }else{
+  const idx=splitIndex(specialFilling)
+  filling=idx===specialFilling.length?[...specialFilling,...defaultUnknown]:[...specialFilling.slice(0,idx),...defaultUnknown,...specialFilling.slice(idx)]
+ }
+ const searchUnknown:string[]=[],estimatedRecovering:string[]=[]
+ const uSplit=defaultUnknown.length?splitIndex(specialUnknown):specialUnknown.length
+ for(let i=0;i<uSplit;i++){
+  const n=specialUnknown[i]!,mood=mowerDormCandidateMood(data,n)
+  if((mood??0)<24){
+   searchUnknown.push(n)
+   if(mood!==undefined&&mood<(ops[n]?.upperLimit??24))estimatedRecovering.push(n)
+  }
+ }
+ if(defaultUnknown.length){
+  if(!hasFullInDefault){
+   for(let i=0;i<defaultUnknown.length;i++)searchUnknown.push(defaultUnknown[i]!)
+  }else{
+   for(let i=0;i<defaultUnknown.length;i++){
+    const n=defaultUnknown[i]!
+    if((mowerDormCandidateMood(data,n)??0)<24)searchUnknown.push(n)
+   }
+  }
+ }
+ for(let i=uSplit;i<specialUnknown.length;i++){
+  const n=specialUnknown[i]!,mood=mowerDormCandidateMood(data,n)
+  if((mood??0)<24){
+   searchUnknown.push(n)
+   if(mood!==undefined&&mood<(ops[n]?.upperLimit??24))estimatedRecovering.push(n)
+  }
+ }
+ return {recovering,full,unknown:searchUnknown,estimatedRecovering,filling}
+}
+export function mowerAlphaDormCandidates(data:MowerSchedulingData,excluded=new Set<string>(),currentResidents=new Set<string>()){
+ return mowerAlphaDormCandidatesInternal(data,excluded,currentResidents,false)
 }
 export function mowerDormTaskReservations(data:MowerSchedulingData,pending:MowerTask[]){
  const retained=mowerRetainedTaskReservations(data,pending),names=retained.names,slots=new Set([...retained.slots].filter(position=>position.slice(0,position.lastIndexOf('\0')).startsWith('dorm')))
@@ -60,13 +134,25 @@ export function mowerDormTaskReservations(data:MowerSchedulingData,pending:Mower
 function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolean){
  const reserved=mowerDormTaskReservations(data,pending),vacancies=new Set(data.dorms.filter(b=>!b.name&&!reserved.slots.has(alphaPosition(...b.position))&&data.effectiveFreeSlot(b)&&!data.currentOperator(...b.position)).map(b=>alphaPosition(...b.position)))
  const plan:MowerTaskPlan={},residents:string[]=[]
- const priorityOnly=emptyOnly&&!vacancies.size,c=mowerAlphaDormCandidates(data,reserved.names)
- const recovering=[...new Set([...c.recovering,...c.estimatedRecovering.filter(name=>data.operators[name])])]
-  .filter(name=>!priorityOnly||alphaRestingTier(data,name)<=3)
-  .sort((a,b)=>compareAlphaKeys([alphaRestingTier(data,a),(mowerDormCandidateMood(data,a)??24)-data.operators[a]!.upperLimit],[alphaRestingTier(data,b),(mowerDormCandidateMood(data,b)??24)-data.operators[b]!.upperLimit]))
- const recoveryNames=new Set(recovering),full=c.filling.filter(n=>!c.recovering.includes(n)&&!c.unknown.includes(n)),unknown=!!c.unknown.length&&!priorityOnly
+ const priorityOnly=emptyOnly&&!vacancies.size,c=mowerAlphaDormCandidatesInternal(data,reserved.names,undefined,priorityOnly)
+ const recoveringOrigSet=new Set(c.recovering)
+ const recoveringSet=new Set<string>(c.recovering)
+ for(let i=0;i<c.estimatedRecovering.length;i++){const name=c.estimatedRecovering[i]!;if(data.operators[name])recoveringSet.add(name)}
+ const recovering:string[]=[]
+ const recKeys=new Map<string,[number,number]>()
+ for(const name of recoveringSet){
+  const t=alphaRestingTier(data,name)
+  if(priorityOnly&&t>3)continue
+  recovering.push(name)
+  recKeys.set(name,[t,(mowerDormCandidateMood(data,name)??24)-data.operators[name]!.upperLimit])
+ }
+ if(recovering.length>1)recovering.sort((a,b)=>compareAlphaKeys(recKeys.get(a)!,recKeys.get(b)!))
  if(priorityOnly&&!recovering.length)return {plan,residents,vacancies}
  if(!recovering.length&&!c.filling.length)return {plan,residents,vacancies}
+ const recoveryNames=new Set(recovering)
+ const unknownSet=priorityOnly?undefined:new Set(c.unknown)
+ const full=priorityOnly?[]:c.filling.filter(n=>!recoveringOrigSet.has(n)&&!unknownSet!.has(n))
+ const unknown=!!c.unknown.length&&!priorityOnly
  const beds=orderMowerAlphaDormIndices(data).map(index=>data.dorms[index]!).sort((a,b)=>Number(!alphaFullDormFiller(data,a.name))-Number(!alphaFullDormFiller(data,b.name)))
  for(const bed of beds){
   if(plan[bed.position[0]]?.[bed.position[1]]!==undefined&&plan[bed.position[0]]![bed.position[1]]!=='Current')continue
@@ -76,7 +162,7 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
   else {
    if(!occupant||occupant.currentRoom!==bed.position[0]||occupant.currentIndex!==bed.position[1]||data.freeRoomExcluded(occupant.name))continue
    incoming=recovering.find(name=>{
-    return (c.recovering.includes(name)||alphaRestingTier(data,name)<=3||alphaFullDormFiller(data,occupant!.name))
+    return (recoveringOrigSet.has(name)||alphaRestingTier(data,name)<=3||alphaFullDormFiller(data,occupant!.name))
      &&alphaBedTakeoverAllowed(data,name,occupant!.name)
      &&alphaSlotTakable(data,bed,name,undefined,plan)
    })

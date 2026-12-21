@@ -3,8 +3,8 @@ import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
 import { MOWER_OUTPUT_ROOM_IDS, type MowerRoomId, type MowerSlot, type RosterWorkspace } from '../domain/roster'
 import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
 import { isOrdinaryReplacementCandidate as ordinary } from '../scheduler/scheduleAdapter'
-import { physicalBackupOperatorIds } from './combinationModel'
-import { preservesFormedCombinations } from './combinationIntegrity'
+import { cloneWorkspace, physicalBackupOperatorIds } from './combinationModel'
+import { formedCombinationSignatures, preservesFormedCombinationsFrom } from './combinationIntegrity'
 import { isWarmupOperatorInFacility } from './generatedWarmupPolicy'
 import { generateProductionShiftAlternatives } from './jointBackupMainAlternatives'
 import { productionTeamHourlyOutput, productionWorkspaceHourlyScore } from './productionSingletons'
@@ -23,10 +23,49 @@ export interface ContextualCrewOptions {
 }
 
 const fingerprint = (workspace: RosterWorkspace): string => {
-  const ordered = (value: unknown): unknown => Array.isArray(value) ? value.map(ordered)
-    : value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value)
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, child]) => [key, ordered(child)])) : value
-  return JSON.stringify(ordered(JSON.parse(JSON.stringify(workspace))))
+  const active = new Set<object>()
+  const serialize = (value: unknown): string | undefined => {
+    if (value === null) return 'null'
+    const type = typeof value
+    if (type === 'string') return JSON.stringify(value)
+    if (type === 'number') return Number.isFinite(value) ? String(value) : 'null'
+    if (type === 'boolean') return value ? 'true' : 'false'
+    if (type === 'bigint') throw new TypeError('Do not know how to serialize a BigInt')
+    if (type !== 'object') return undefined
+    const obj = value as Record<string, unknown>
+    if (typeof obj.toJSON === 'function') return serialize((obj as { toJSON: () => unknown }).toJSON())
+    if (active.has(obj)) throw new TypeError('Converting circular structure to JSON')
+    active.add(obj)
+    try {
+      if (Array.isArray(obj)) {
+        let out = '['
+        for (let i = 0; i < obj.length; i++) {
+          if (i > 0) out += ','
+          const item = serialize(obj[i])
+          out += item === undefined ? 'null' : item
+        }
+        return out + ']'
+      }
+      const keys = Object.keys(obj)
+      if (keys.length > 1) keys.sort()
+      let out = '{'
+      let first = true
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!
+        const serialized = serialize(obj[key])
+        if (serialized === undefined) continue
+        if (!first) out += ','
+        first = false
+        out += JSON.stringify(key) + ':' + serialized
+      }
+      return out + '}'
+    } finally {
+      active.delete(obj)
+    }
+  }
+  const result = serialize(workspace)
+  if (result === undefined) throw new TypeError('Workspace is not JSON-serializable')
+  return result
 }
 const references = (position: MowerSlot): string[] => [
   ...(position.occupant.kind === 'operator' ? [position.occupant.operatorId] : []),
@@ -41,17 +80,24 @@ const physical = (workspace: RosterWorkspace, roomId: MowerRoomId, position: Mow
 
 /** Preserve the first ordinary reference's place and every nonordinary reference verbatim. */
 function install(workspace: RosterWorkspace, roomId: MowerRoomId, primary: readonly string[], relief?: readonly string[]): void {
-  workspace.mainPlan.facilities[roomId].slots.slice(0, 3).forEach((position, index) => {
+  const slots = workspace.mainPlan.facilities[roomId].slots
+  for (let index = 0; index < 3 && index < slots.length; index++) {
+    const position = slots[index]!
     position.occupant = { kind: 'operator', operatorId: primary[index]! }
     let installed = false
-    position.replacements = position.replacements.flatMap(ref => {
-      if (!ordinary(ref, 'manufacture')) return [ref]
-      if (installed || !relief) return []
-      installed = true
-      return [relief[index]!]
-    })
-    if (relief && !installed) position.replacements.push(relief[index]!)
-  })
+    const nextReps: string[] = []
+    for (let r = 0; r < position.replacements.length; r++) {
+      const ref = position.replacements[r]!
+      if (!ordinary(ref, 'manufacture')) {
+        nextReps.push(ref)
+      } else if (!installed && relief) {
+        installed = true
+        nextReps.push(relief[index]!)
+      }
+    }
+    if (relief && !installed) nextReps.push(relief[index]!)
+    position.replacements = nextReps
+  }
 }
 
 /**
@@ -128,10 +174,10 @@ export function generateContextualCrewCandidates(
         .flatMap(other => other.slots.flatMap((position, index) => position.occupant.kind === 'operator' && !special.has(id(position.occupant.operatorId)) ? [{ roomId: other.roomId, index }] : [])).slice(0, OBSERVER_LIMIT)
       const cache = new Map<string, Projection | undefined>()
       const project = (crew: readonly string[], observer?: Observer): Projection | undefined => {
-        const key = JSON.stringify([crew, observer?.roomId, observer?.index])
+        const key = `${crew[0]}|${crew[1]}|${crew[2]}|${observer ? `${observer.roomId}:${observer.index}` : ''}`
         if (cache.has(key)) return cache.get(key)
         if (staticCalls + 2 > STATIC_CALL_LIMIT) return undefined
-        const probe = structuredClone(base)
+        const probe = cloneWorkspace(base)
         install(probe, roomId, crew)
         if (observer) probe.mainPlan.facilities[observer.roomId].slots[observer.index]!.occupant = { kind: 'empty' }
         staticCalls += 2
@@ -149,32 +195,41 @@ export function generateContextualCrewCandidates(
       // alternative must not be mistaken for target-room reversibility.
       const validationLocks = new Set([...lockedPositions, ...Object.values(base.mainPlan.facilities).filter(other => other.roomId !== roomId)
         .flatMap(other => other.slots.map((_, index) => `${other.roomId}_${index}`))])
+      const beforeSignatures = formedCombinationSignatures(base, inventory)
       for (const best of ranked) {
         const sensitivity = observers.flatMap(observer => {
           const value = project(best.crew, observer)
           return value ? [{ observer, change: Math.abs(best.value.output - value.output), total: Math.abs(best.value.score - value.score) }] : []
         }).sort((a, b) => b.change - a.change || b.total - a.total)
         const context = sensitivity[0]?.change ? sensitivity[0].observer : undefined
-        const disjoint = rank(crews.filter(crew => crew.every(actor => !best.crew.includes(actor))).flatMap(crew => {
-          const value = project(crew, context); return value ? [{ crew, value }] : []
-        }))
+        const b0 = best.crew[0]!, b1 = best.crew[1]!, b2 = best.crew[2]!
+        const disjointRows: { crew: string[]; value: Projection }[] = []
+        for (let c = 0; c < crews.length; c++) {
+          const crew = crews[c]!
+          const c0 = crew[0]!, c1 = crew[1]!, c2 = crew[2]!
+          if (c0 === b0 || c0 === b1 || c0 === b2 || c1 === b0 || c1 === b1 || c1 === b2 || c2 === b0 || c2 === b1 || c2 === b2) continue
+          const value = project(crew, context)
+          if (value) disjointRows.push({ crew, value })
+        }
+        const disjoint = rank(disjointRows)
         for (const backup of disjoint) {
-          const proposal = structuredClone(base)
+          const proposal = cloneWorkspace(base)
           install(proposal, roomId, best.crew, backup.crew)
-          if (!preservesFormedCombinations(base, proposal, inventory)) { report('CONTEXTUAL_CREW_CORE_REQUIRED', '整队重分配不能丢失原有完整组合。'); continue }
+          if (!preservesFormedCombinationsFrom(beforeSignatures, proposal, inventory)) { report('CONTEXTUAL_CREW_CORE_REQUIRED', '整队重分配不能丢失原有完整组合。'); continue }
           const first = { id: `${source.id}:contextual-crew:${roomId}:on`, workspace: proposal }
           const gateOptions = { ...options, lockedPositions: validationLocks, maxCandidates: 1 }
           const reverse = generateProductionShiftAlternatives([first], inventory, gateOptions)
           const second = reverse.candidates[0]
-          if (!second || !preservesFormedCombinations(base, second.workspace, inventory)) {
+          if (!second || !preservesFormedCombinationsFrom(beforeSignatures, second.workspace, inventory)) {
             report('CONTEXTUAL_CREW_MODE_REJECTED', reverse.diagnostics.map(issue => issue.message).join('；') || '反向模式不能保留原有完整组合。'); continue
           }
           const forward = generateProductionShiftAlternatives([second], inventory, gateOptions)
-          if (!forward.candidates.some(candidate => fingerprint(candidate.workspace) === fingerprint(proposal))) {
+          const proposalFp = fingerprint(proposal)
+          if (!forward.candidates.some(candidate => fingerprint(candidate.workspace) === proposalFp)) {
             report('CONTEXTUAL_CREW_MODE_REJECTED', forward.diagnostics.map(issue => issue.message).join('；') || '正向模式未通过完整可逆校验。'); continue
           }
           for (const [index, candidate] of [first, second].entries()) {
-            const key = fingerprint(candidate.workspace)
+            const key = index === 0 ? proposalFp : fingerprint(candidate.workspace)
             if (!seen.has(key) && result.candidates.length < limit) {
               seen.add(key)
               result.candidates.push({ id: `${source.id}:contextual-crew:${roomId}:${index === 0 ? 'on' : 'off'}`, workspace: candidate.workspace })
