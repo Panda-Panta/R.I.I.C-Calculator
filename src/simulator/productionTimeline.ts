@@ -109,6 +109,19 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   for(const key in delta){const k=key as ResourceKind,n=delta[k]!;ledger.balances[k]=(ledger.balances[k]??0)+n;const totals=n>=0?ledger.inflows:ledger.outflows;totals[k]=(totals[k]??0)+Math.abs(n)}
   const id=`${++serial}:${reason}`;ledger.entries.push({reason:id,delta:{...delta}});ledger.appliedReasons.push(id);record(reason,{delta},time);return true
  }
+ const transactSingle=(k:ResourceKind,n:number,reason:string,time=state.time)=>{
+  if(!Number.isFinite(n))throw new Error('Invalid production transaction')
+  const bal=(ledger.balances[k]??0)+n
+  if(bal<0)return false
+  ledger.balances[k]=bal
+  const totals=n>=0?ledger.inflows:ledger.outflows
+  totals[k]=(totals[k]??0)+(n>=0?n:-n)
+  const id=`${++serial}:${reason}`
+  ledger.entries.push({reason:id,delta:{[k]:n}})
+  ledger.appliedReasons.push(id)
+  events.push({time,type:reason,delta:{[k]:n}})
+  return true
+ }
  const completedTotals=()=>{
   let exp=0,gold=0
   for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;exp+=(m.completedByProduct.exp??0)*1000;gold+=m.completedByProduct.gold??0}
@@ -128,8 +141,12 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
  const fund=(m:ManufactureRoom)=>{
   if(m.pendingSwitch&&m.state.awaitingPayment)return
   if(!m.state.awaitingPayment||m.state.storedWeight+m.state.formula.storageWeight>m.state.capacityWeight+EPS)return
+  if(m.state.formula.costs.length===0){
+   m.state=authorizeManufacturingBatch(m.state,true).state
+   return
+  }
   const delta=cost(m.state)
-  if(!Object.keys(delta).length||unlimitedMaterials||transact(delta,`manufacture-start:${m.roomId}`)){
+  if(unlimitedMaterials||transact(delta,`manufacture-start:${m.roomId}`)){
    for(const [key,value] of Object.entries(delta)){const k=key as ResourceKind;materialsConsumed[k]=(materialsConsumed[k]??0)-value}
    m.state=authorizeManufacturingBatch(m.state,true).state
   }
@@ -322,9 +339,10 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
  }
  const chargeRate=(f:ProductionFrame)=>{
   let bonus=0
-  for(let i=0;i<f.config.rooms.length;i++){
-   const r=f.config.rooms[i]!
-   if(r.type==='power')bonus+=(f.evaluations[r.id]!.efficiencyPercent-100)/100
+  const rooms=f.config.rooms,evals=f.evaluations
+  for(let i=0;i<rooms.length;i++){
+   const r=rooms[i]!
+   if(r.type==='power')bonus+=(evals[r.id]!.efficiencyPercent-100)/100
   }
   return Math.max(0,1+bonus)/6
  }
@@ -372,36 +390,42 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     if(!budget)break
    }
   }
-  const settle=(getFrame:()=>ProductionFrame)=>{
+  const hasPendingWork=():boolean=>{
+   for(let i=0;i<manufactureList.length;i++){
+    const ms=manufactureList[i]!.state
+    if(ms.awaitingPayment&&(!ms.blockedByStorage||ms.storedWeight+ms.formula.storageWeight<=ms.capacityWeight+EPS)){
+     return true
+    }
+   }
+   for(let i=0;i<tradeList.length;i++){
+    const t=tradeList[i]!
+    if((t.active&&t.active.remainingBaseMinutes<=EPS)||(!t.active&&!t.disabled&&t.limit!==null&&t.pending.length<t.limit)){
+     return true
+    }
+   }
+   return false
+  }
+  const settle=(getFrame:()=>ProductionFrame,isStaticUnchanged?:(staticKey:number,rooms:AppConfig['rooms']|undefined,recycleLevel:number)=>boolean)=>{
    let frame:ProductionFrame
    if(nativeScheduler&&!switchSettings.enable&&synchronizedInitialized){
+    if(isStaticUnchanged!==undefined&&isStaticUnchanged(lastSyncedStaticKey,lastSyncedRooms,lastSyncedRecycleLevel)){
+     if(!hasPendingWork()){
+      if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
+      if(!opening&&state.time>=warmupHours-EPS)markObservation()
+      return
+     }
+    }
     frame=getFrame()
     if(
      frame.staticEvaluationKey!==undefined&&
      frame.staticEvaluationKey===lastSyncedStaticKey&&
      frame.config.rooms===lastSyncedRooms&&
-     (frame.config.facilities.recycle??0)===lastSyncedRecycleLevel
+     (frame.config.facilities.recycle??0)===lastSyncedRecycleLevel&&
+     !hasPendingWork()
     ){
-     let needWork=false
-     for(let i=0;i<manufactureList.length;i++){
-      const ms=manufactureList[i]!.state
-      if(ms.awaitingPayment&&(!ms.blockedByStorage||ms.storedWeight+ms.formula.storageWeight<=ms.capacityWeight+EPS)){
-       needWork=true;break
-      }
-     }
-     if(!needWork){
-      for(let i=0;i<tradeList.length;i++){
-       const t=tradeList[i]!
-       if((t.active&&t.active.remainingBaseMinutes<=EPS)||(!t.active&&!t.disabled&&t.limit!==null&&t.pending.length<t.limit)){
-        needWork=true;break
-       }
-      }
-     }
-     if(!needWork){
-      if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
-      if(!opening&&state.time>=warmupHours-EPS)markObservation()
-      return
-     }
+     if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
+     if(!opening&&state.time>=warmupHours-EPS)markObservation()
+     return
     }
    }else{
     frame=getFrame()
@@ -452,15 +476,17 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     if(nextDailyClear>state.time+EPS)dt=Math.min(dt,nextDailyClear-state.time)
    }
    if(dt>0){
-    const half=getFrame(dt/2)
+    const dtInitial=dt
+    const half=getFrame(dtInitial/2)
+    const zeroEvals=zero.evaluations,halfEvals=half.evaluations,sameEvals=zeroEvals===halfEvals
     let variableManufactures:ManufactureRoom[]|undefined
     let variableTrades:TradeRoom[]|undefined
     for(let i=0;i<manufactureList.length;i++){
      const m=manufactureList[i]!
      const n=nextManufacturingEvent(m.state)
      if(n===null)continue
-     const halfEval=half.evaluations[m.roomId]!
-     if(halfEval===zero.evaluations[m.roomId]){
+     const halfEval=halfEvals[m.roomId]!
+     if(sameEvals||halfEval===zeroEvals[m.roomId]){
       const eff=halfEval.efficiencyPercent
       if(n<=0){(variableManufactures??=[]).push(m)}
       else if(eff>0&&dt*60*eff/100>=n){
@@ -474,8 +500,8 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
      const t=tradeList[i]!
      if(!t.active)continue
      const distance=Math.max(0,t.active.remainingBaseMinutes)
-     const halfEval=half.evaluations[t.roomId]!
-     if(!t.active.base.efficiencyAffected||halfEval===zero.evaluations[t.roomId]){
+     const halfEval=halfEvals[t.roomId]!
+     if(!t.active.base.efficiencyAffected||sameEvals||halfEval===zeroEvals[t.roomId]){
       const factor=t.active.base.efficiencyAffected?halfEval.efficiencyPercent/100:1
       if(distance<=0){(variableTrades??=[]).push(t)}
       else if(factor>0&&dt*60*factor>=distance){
@@ -486,41 +512,92 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
      }else{(variableTrades??=[]).push(t)}
     }
     if(variableManufactures||variableTrades){
-     const crosses=(h:number)=>{
-      const f=getFrame(h/2)
-      if(variableManufactures){
-       for(let i=0;i<variableManufactures.length;i++){
-        const m=variableManufactures[i]!,n=nextManufacturingEvent(m.state)
-        if(n!==null&&h*60*f.evaluations[m.roomId]!.efficiencyPercent/100>=n)return true
+     let fallbackManufactures:ManufactureRoom[]|undefined
+     let fallbackTrades:TradeRoom[]|undefined
+     const solveQuadratic=(roomId:string,distance:number,eff0:number,effHalf:number):number|null=>{
+      if(distance<=0)return null
+      if(dt===dtInitial&&dt*60*effHalf/100<distance)return -1
+      if(effHalf<eff0||(eff0<=0&&effHalf<=eff0))return null
+      const slope=(effHalf-eff0)/dtInitial
+      const target=distance*100/60
+      const h=slope===0?target/eff0:(2*target)/(eff0+Math.sqrt(eff0*eff0+4*slope*target))
+      if(!Number.isFinite(h)||h<=0)return null
+      const roomCrosses=(x:number)=>x*60*getFrame(x/2).evaluations[roomId]!.efficiencyPercent/100>=distance
+      const tol=Math.max(Number.EPSILON*dt*8,1e-14)
+      if(h<=dt+tol){
+       let hi=Math.min(dt,h)
+       let ok=roomCrosses(hi)
+       if(!ok&&hi<dt){
+        hi=Math.min(dt,h+Math.max(Number.EPSILON*h*8,1e-14))
+        ok=roomCrosses(hi)
        }
+       if(ok){
+        const lo=Math.max(0,hi-Math.max(hi*1e-12,1e-13))
+        if(!roomCrosses(lo))return hi
+       }
+       return hi===dt&&!ok?-1:null
       }
-      if(variableTrades){
-       for(let i=0;i<variableTrades.length;i++){
-        const t=variableTrades[i]!
-        if(t.active){
-         const factor=t.active.base.efficiencyAffected?f.evaluations[t.roomId]!.efficiencyPercent/100:1
-         if(h*60*factor>=Math.max(0,t.active.remainingBaseMinutes))return true
+      return roomCrosses(dt)?null:-1
+     }
+     if(variableManufactures){
+      for(let i=0;i<variableManufactures.length;i++){
+       const m=variableManufactures[i]!,n=nextManufacturingEvent(m.state)
+       if(n===null)continue
+       const solved=solveQuadratic(m.roomId,n,zero.evaluations[m.roomId]!.efficiencyPercent,half.evaluations[m.roomId]!.efficiencyPercent)
+       if(solved===null){(fallbackManufactures??=[]).push(m)}
+       else if(solved>=0&&solved<dt){dt=solved}
+      }
+     }
+     if(variableTrades){
+      for(let i=0;i<variableTrades.length;i++){
+       const t=variableTrades[i]!
+       if(!t.active)continue
+       const distance=Math.max(0,t.active.remainingBaseMinutes)
+       if(!t.active.base.efficiencyAffected){(fallbackTrades??=[]).push(t);continue}
+       const solved=solveQuadratic(t.roomId,distance,zero.evaluations[t.roomId]!.efficiencyPercent,half.evaluations[t.roomId]!.efficiencyPercent)
+       if(solved===null){(fallbackTrades??=[]).push(t)}
+       else if(solved>=0&&solved<dt){dt=solved}
+      }
+     }
+     if(fallbackManufactures||fallbackTrades){
+      const crosses=(h:number)=>{
+       const f=getFrame(h/2)
+       if(fallbackManufactures){
+        for(let i=0;i<fallbackManufactures.length;i++){
+         const m=fallbackManufactures[i]!,n=nextManufacturingEvent(m.state)
+         if(n!==null&&h*60*f.evaluations[m.roomId]!.efficiencyPercent/100>=n)return true
         }
        }
+       if(fallbackTrades){
+        for(let i=0;i<fallbackTrades.length;i++){
+         const t=fallbackTrades[i]!
+         if(t.active){
+          const factor=t.active.base.efficiencyAffected?f.evaluations[t.roomId]!.efficiencyPercent/100:1
+          if(h*60*factor>=Math.max(0,t.active.remainingBaseMinutes))return true
+         }
+        }
+       }
+       return false
       }
-      return false
+      if(crosses(dt)){let lo=0,hi=dt;for(let n=0;n<48;n++){const mid=(lo+hi)/2;if(crosses(mid))hi=mid;else lo=mid}dt=hi}
      }
-     if(crosses(dt)){let lo=0,hi=dt;for(let n=0;n<48;n++){const mid=(lo+hi)/2;if(crosses(mid))hi=mid;else lo=mid}dt=hi}
     }
    }
    return dt
   }
   const advance=(hours:number,frame:ProductionFrame)=>{
    if(recycle)recycle.advance(hours,evaluateRecycleEfficiency(frame.config,{activeIds:frame.active}).efficiencyPercent)
-   const previous=drones;drones=generateDrones(drones,hours*60,chargeRate(frame));const accepted=drones.stock-previous.stock
-   if(accepted>0)transact({drone:accepted},'drone-generated',state.time+hours)
+   const minutes=hours*60
+   const evals=frame.evaluations
+   const previous=drones;drones=generateDrones(drones,minutes,chargeRate(frame));const accepted=drones.stock-previous.stock
+   if(accepted>0)transactSingle('drone',accepted,'drone-generated',state.time+hours)
    for(let i=0;i<manufactureList.length;i++){
     const m=manufactureList[i]!
     if(m.state.blockedByStorage)m.blockedHours+=hours
     else if(m.state.awaitingPayment)m.blockedMaterialHours+=hours
-    advanceManufacture(m,hours*60*frame.evaluations[m.roomId]!.efficiencyPercent/100)
+    advanceManufacture(m,minutes*evals[m.roomId]!.efficiencyPercent/100)
    }
-   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(t.active)t.active=advanceOrder(t.active,{elapsedMinutes:hours*60,efficiency:frame.evaluations[t.roomId]!.efficiencyPercent/100}).order;else if(!t.disabled)t.blockedHours+=hours}
+   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(t.active)t.active=advanceOrder(t.active,{elapsedMinutes:minutes,efficiency:evals[t.roomId]!.efficiencyPercent/100}).order;else if(!t.disabled)t.blockedHours+=hours}
   }
   const report=():ProductionReport=>({success:valid,ledger,sample:{completed:completedSample(),opening:opening??{...ledger.balances},closing:{...ledger.balances},inflows:difference(ledger.inflows,openingIn),outflows:difference(ledger.outflows,openingOut),net:difference(ledger.balances,opening??ledger.balances)},materialsConsumed:{...materialsConsumed},drones,events,
    ...(recycle?{recycle:recycle.report()}:{}),

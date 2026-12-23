@@ -1,7 +1,7 @@
 import { operatorFor, hasOperatorSkill } from '../../domain/operatorContext'
 import type { AppConfig } from '../../domain/types'
 import { matchesRiicIdentity } from '../../domain/riicIdentity'
-import { buildRiicGlobalContext } from '../globalContext'
+import { buildRiicGlobalContext, type RiicGlobalContext } from '../globalContext'
 import { isSupportOperatorWorking } from './conditions'
 import { receptionClueProviderBonus, receptionMonsterCuisine } from './receptionClueProviders'
 
@@ -26,6 +26,7 @@ export function receptionClueEfficiency(
   config: AppConfig,
   phases: ReadonlyMap<string, number>,
   tenure: ReadonlyMap<string, number> = new Map(),
+  preparedGlobal?: RiicGlobalContext,
 ): number {
   const ids = config.facilityOperatorIds.reception
   if (!config.facilities.reception || !ids.length) return 0
@@ -35,7 +36,7 @@ export function receptionClueEfficiency(
     5 +
     2 * config.facilities.reception +
     (ambience >= 4000 ? 15 : ambience >= 3000 ? 10 : ambience >= 2000 ? 5 : 0)
-  let global: ReturnType<typeof buildRiicGlobalContext> | undefined
+  let global: RiicGlobalContext | undefined = preparedGlobal
   const resources = () => (global ??= buildRiicGlobalContext(config))
   bonus += receptionClueProviderBonus(config, resources)
   const controlWorking = (id: string) =>

@@ -252,9 +252,118 @@ export function mowerResting(data:MowerSchedulingData,queue:MowerTaskQueue,optio
  return resting(data,queue,options,false)
 }
 function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean):MowerTaskPlan {
- const planOptions:MowerRestingOptions={...options,dormAdmissions:new Map(),tasks:queue.tasks}
  if(data.policy.experimentalDormLogic)throw new Error('Experimental ordinary resting requires its source port')
  const isAlpha=data.alpha,now=data.nowMicros,ops=data.operatorList()
+ if(isAlpha){
+  const highOps:MowerOperatorState[]=[],highMoods:(number|undefined)[]=[]
+  const hasActiveMastery=!!options.hasActiveMastery,policy=data.policy
+  let anyCandidate=false
+  for(let i=0;i<ops.length;i++){
+   const op=ops[i]!
+   if(op.room.startsWith('dorm')||!op.isHigh())continue
+   if(op.group&&data.canStandby(op))continue
+   const mood=mowerDormCandidateMood(data,op.name)
+   highOps.push(op)
+   highMoods.push(mood)
+   if(!anyCandidate&&mood!==undefined&&!op.workaholic&&!op.isResting()&&!op.exhaustRequire&&op.currentRoom!=='factory'&&op.room!=='factory'&&!(hasActiveMastery&&(op.room==='train'||op.currentRoom==='train'))){
+    if(!(op.customMoodLimit?mood>=op.upperLimit:op.upperLimit-mood<2)){
+     const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)+op.lowerLimit
+     if(mood<=(op.customMoodLimit?threshold:Math.floor(threshold)))anyCandidate=true
+    }
+   }
+  }
+  if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
+  if(!anyCandidate)return {}
+  const moods=new Map<string,number|undefined>()
+  for(let i=0;i<highOps.length;i++)moods.set(highOps[i]!.name,highMoods[i])
+  if(highOps.length>1)highOps.sort((a,b)=>{
+   const ma=moods.get(a.name),mb=moods.get(b.name)
+   return (ma===undefined?1:0)-(mb===undefined?1:0)||((ma??0)-a.lowerLimit)-((mb??0)-b.lowerLimit)
+  })
+  const planOptions:MowerRestingOptions={...options,dormAdmissions:new Map(),tasks:queue.tasks}
+  const current=mowerActiveHighRestingCount(data)
+  let effective=0
+  const dorms=data.dorms
+  for(let i=0;i<dorms.length;i++)if(data.effectiveFreeSlot(dorms[i]!))effective++
+  const ideal=mowerAverageMood(data)>policy.restingThreshold*policy.rescueThreshold?Math.min(4,effective):effective
+  const ordinaryRequests:string[]=[],replacements:string[]=[],plan:MowerTaskPlan={},attempted=new Set<string>()
+  let highDone=false,availHigh=-1
+  const exhaustGroups=mowerExhaustGroups(data)
+  const returningSet=options.returning,hasReturning=!!returningSet?.size
+  const returningGroupsSet=options.returningGroups,hasReturningGroups=!!returningGroupsSet?.size
+  let returningMemberGroups:Set<string>|undefined
+  if(hasReturning){
+   const dOps=data.operators
+   for(const n of returningSet!){
+    const g=dOps[n]?.group
+    if(g)(returningMemberGroups??=new Set()).add(g)
+   }
+  }
+  const reservedProd=data.reservedProductReplacements,gDorms=data.groupDorms,dPlan=data.plan,dOps=data.operators
+  for(let i=0;i<highOps.length;i++){
+   const op=highOps[i]!
+   const mood=moods.get(op.name)
+   if(mood===undefined||reservedProd.has(op.name)||(hasReturning&&returningSet!.has(op.name))||(hasReturningGroups&&returningGroupsSet!.has(op.group))||(returningMemberGroups&&op.group&&returningMemberGroups.has(op.group))||replacements.includes(op.name))continue
+   const tier=alphaRestingTier(data,op.name)
+   if(tier===7)continue
+   const canRestBasics=!(op.workaholic||op.isResting()||op.exhaustRequire||op.currentRoom==='factory'||op.room==='factory'||(hasActiveMastery&&(op.room==='train'||op.currentRoom==='train'))||(op.customMoodLimit?mood>=op.upperLimit:op.upperLimit-mood<2))
+   let thresholdPassed=false
+   if(canRestBasics){
+    const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)+op.lowerLimit
+    thresholdPassed=mood<=(op.customMoodLimit?threshold:Math.floor(threshold))
+   }
+   if(!op.workshop){
+    if(highDone){
+     if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+     let hasException=false
+     if(op.group){
+      for(let j=0;j<dorms.length;j++){const b=dorms[j]!;if(b.autoFree&&dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group===op.group){hasException=true;break}}
+      if(!hasException)for(let j=0;j<gDorms.length;j++){const b=gDorms[j]!;if(dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group===op.group){hasException=true;break}}
+     }
+     if(!hasException&&mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size>0)hasException=true
+     if(!hasException&&tier<=2){
+      for(let j=0;j<dorms.length;j++){
+       const b=dorms[j]!
+       if(b.name&&alphaRestingTier(data,b.name)>tier&&alphaSlotTakable(data,b,op.name)){hasException=true;break}
+      }
+     }
+     if(!hasException)continue
+    }else if(current+replacements.length>=ideal&&(availHigh>=0?availHigh:(availHigh=mowerAvailableFree(data)))===0){
+     let hasException=false
+     if(op.group){
+      for(let j=0;j<dorms.length;j++){const b=dorms[j]!;if(b.autoFree&&dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group===op.group){hasException=true;break}}
+      if(!hasException)for(let j=0;j<gDorms.length;j++){const b=gDorms[j]!;if(dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group===op.group){hasException=true;break}}
+     }
+     if(!hasException&&mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size>0)hasException=true
+     if(!hasException&&tier<=2){
+      for(let j=0;j<dorms.length;j++){
+       const b=dorms[j]!
+       if(b.name&&alphaRestingTier(data,b.name)>tier&&alphaSlotTakable(data,b,op.name)){hasException=true;break}
+      }
+     }
+     if(!hasException){highDone=true;continue}
+     if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+    }else{
+     if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+    }
+   }else{
+    if(mowerAvailableFree(data,'low')===0)break
+    if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+   }
+   if(op.group&&exhaustGroups.has(op.group))continue
+   if(op.group){if(attempted.has(op.group))continue;attempted.add(op.group)}
+   const members=op.group?data.shiftGroupMembers(op.group):[op.name]
+   if(!mowerGetRestingPlan(data,members.slice(),replacements,plan,planOptions)){
+    options.onBlocked?.(members)
+    if(!queue.tasks.some(task=>task.type===T.EXHAUST_OFF&&members.some(name=>task.metadata.split(',').includes(name)))){
+     const task=new MowerTask({type:T.EXHAUST_OFF,metadata:members.join(',')});task.ordinaryCoordination=true;task.coordinationRequestNames=members.slice();task.timeMicros=now;queue.tasks.push(task)
+    }
+   }else{availHigh=-1;ordinaryRequests.push(op.name)}
+  }
+  if(hasOwnKeys(plan)){const task=new MowerTask({plan,type:T.SHIFT_OFF});task.ordinaryCoordination=ordinaryRequests.length>0;task.coordinationRequestNames=ordinaryRequests;task.timeMicros=now;queue.tasks.push(task)}
+  return plan
+ }
+ const planOptions:MowerRestingOptions={...options,dormAdmissions:new Map(),tasks:queue.tasks}
  const moods=new Map<string,number|undefined>()
  const highTotal:MowerOperatorState[]=[],lowTotal:MowerOperatorState[]=[]
  for(let i=0;i<ops.length;i++){
@@ -262,27 +371,20 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
   if(op.room.startsWith('dorm'))continue
   if(op.isHigh()){
    if(op.group&&data.canStandby(op))continue
-   moods.set(op.name,isAlpha?mowerDormCandidateMood(data,op.name):op.currentMood(now))
+   moods.set(op.name,op.currentMood(now))
    highTotal.push(op)
-  }else if(!isAlpha&&!op.currentRoom&&!op.room){
+  }else if(!op.currentRoom&&!op.room){
    if(op.group&&data.canStandby(op))continue
    moods.set(op.name,op.currentMood(now))
    lowTotal.push(op)
   }
  }
- if(isAlpha){
-  if(highTotal.length>1)highTotal.sort((a,b)=>{
-   const ma=moods.get(a.name),mb=moods.get(b.name)
-   return (ma===undefined?1:0)-(mb===undefined?1:0)||((ma??0)-a.lowerLimit)-((mb??0)-b.lowerLimit)
-  })
- }else{
-  const cmp=(a:MowerOperatorState,b:MowerOperatorState)=>{
-   const ma=moods.get(a.name)!,mb=moods.get(b.name)!
-   return (ma-a.lowerLimit)-(mb-b.lowerLimit)||(ma-mb)
-  }
-  if(highTotal.length>1)highTotal.sort(cmp)
-  if(lowTotal.length>1)lowTotal.sort(cmp)
+ const cmp=(a:MowerOperatorState,b:MowerOperatorState)=>{
+  const ma=moods.get(a.name)!,mb=moods.get(b.name)!
+  return (ma-a.lowerLimit)-(mb-b.lowerLimit)||(ma-mb)
  }
+ if(highTotal.length>1)highTotal.sort(cmp)
+ if(lowTotal.length>1)lowTotal.sort(cmp)
  if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
  const current=mowerActiveHighRestingCount(data)
  let effective=0
@@ -290,57 +392,27 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
  const ideal=mowerAverageMood(data)>data.policy.restingThreshold*data.policy.rescueThreshold?Math.min(4,effective):effective
  const ordinaryRequests:string[]=[],replacements:string[]=[],plan:MowerTaskPlan={},used=new Set<number>(),attempted=new Set<string>();let highDone=false
  const exhaustGroups=mowerExhaustGroups(data)
- const hasReturning=!!options.returning?.size,hasReturningGroups=!!options.returningGroups?.size
  const ordered=lowTotal.length?[...highTotal,...lowTotal]:highTotal
  for(let i=0;i<ordered.length;i++){
   const op=ordered[i]!
   const mood=moods.get(op.name)
-  let tier=0
-  if(isAlpha){
-   if(mood===undefined||data.reservedProductReplacements.has(op.name)||(hasReturning&&options.returning!.has(op.name))||(hasReturningGroups&&options.returningGroups!.has(op.group))||(hasReturning&&op.group&&data.group(op.group).some(n=>options.returning!.has(n)))||replacements.includes(op.name))continue
-   tier=alphaRestingTier(data,op.name)
-   if(tier===7)continue
-  }
   if(op.isHigh()&&!op.workshop){
-   if(isAlpha){
-    if(highDone||(current+replacements.length>=ideal&&mowerAvailableFree(data)===0)){
-     let hasException=false
-     if(op.group){
-      const dorms=data.dorms,gDorms=data.groupDorms,dPlan=data.plan,dOps=data.operators
-      for(let j=0;j<dorms.length;j++){const b=dorms[j]!;if(b.autoFree&&dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group===op.group){hasException=true;break}}
-      if(!hasException)for(let j=0;j<gDorms.length;j++){const b=gDorms[j]!;if(dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group===op.group){hasException=true;break}}
-     }
-     if(!hasException&&mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size>0)hasException=true
-     if(!hasException&&tier<=2){
-      const dorms=data.dorms
-      for(let j=0;j<dorms.length;j++){
-       const b=dorms[j]!
-       if(b.name&&alphaRestingTier(data,b.name)>tier&&alphaSlotTakable(data,b,op.name)){hasException=true;break}
-      }
-     }
-     if(!hasException){highDone=true;continue}
-    }
-   }else{
-    if(highDone){
-     if(!mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size)continue
-    }else if(current+replacements.length>=ideal){
-     if(!mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size&&mowerAvailableFree(data)===0){highDone=true;continue}
-    }
+   if(highDone){
+    if(!mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size)continue
+   }else if(current+replacements.length>=ideal){
+    if(!mowerStandbyCandidates(data,op.group?data.group(op.group):[op.name]).size&&mowerAvailableFree(data)===0){highDone=true;continue}
    }
   }else if(mowerAvailableFree(data,'low')===0)break
   if(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)||op.workaholic||op.isResting()||data.isStandby(op.name)||op.currentRoom==='factory'||op.room==='factory'||options.hasActiveMastery&&(op.room==='train'||op.currentRoom==='train'))continue
-  if((isAlpha?op.customMoodLimit:op.restMoodLimit)?mood!>=op.upperLimit:op.upperLimit-mood!<2)continue
+  if(op.restMoodLimit?mood!>=op.upperLimit:op.upperLimit-mood!<2)continue
   const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,data.policy)+op.lowerLimit
-  if(op.exhaustRequire||mood!>(isAlpha&&op.customMoodLimit?threshold:Math.floor(threshold)))continue
+  if(op.exhaustRequire||mood!>Math.floor(threshold))continue
   if(!op.isHigh()){mowerAssignDorm(data,op.name,used);continue}
   if(op.group&&exhaustGroups.has(op.group))continue
-  if((isAlpha||data.adjustForRunOrders===false)&&op.group){if(attempted.has(op.group))continue;attempted.add(op.group)}
+  if(data.adjustForRunOrders===false&&op.group){if(attempted.has(op.group))continue;attempted.add(op.group)}
   const members=op.group?data.shiftGroupMembers(op.group):[op.name]
   if(!mowerGetRestingPlan(data,members.slice(),replacements,plan,planOptions)){
    options.onBlocked?.(members)
-   if(isAlpha&&!queue.tasks.some(task=>task.type===T.EXHAUST_OFF&&members.some(name=>task.metadata.split(',').includes(name)))){
-    const task=new MowerTask({type:T.EXHAUST_OFF,metadata:members.join(',')});task.ordinaryCoordination=true;task.coordinationRequestNames=members.slice();task.timeMicros=now;queue.tasks.push(task)
-   }
   }else ordinaryRequests.push(op.name)
  }
  if(hasOwnKeys(plan)){const task=new MowerTask({plan,type:T.SHIFT_OFF});task.ordinaryCoordination=ordinaryRequests.length>0;task.coordinationRequestNames=ordinaryRequests;task.timeMicros=now;queue.tasks.push(task)}
@@ -348,34 +420,46 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
 }
 export function mowerTryReorder(data:MowerSchedulingData,newPlan:MowerTaskPlan):MowerTaskPlan|undefined {
  if(data.alpha){
-  if(hasOwnKeys(newPlan)){
+  const hasNewPlan=hasOwnKeys(newPlan)
+  let active:Set<string>|undefined,inactive:Set<string>|undefined
+  if(hasNewPlan){
    const assigned=new Set<string>()
    for(const room in newPlan){const row=newPlan[room]!;for(let i=0;i<row.length;i++)assigned.add(row[i]!)}
    for(let i=0;i<data.dorms.length;i++){const bed=data.dorms[i]!;if(assigned.has(bed.name))bed.reset()}
-  }
-  const transitions=mowerArrangementGroupTransitions(data,newPlan)
-  let active:Set<string>|undefined,inactive:Set<string>|undefined
-  for(const group in transitions){
-   if(transitions[group])(active??=new Set()).add(group)
-   else (inactive??=new Set()).add(group)
-  }
-  const effectiveBeds:MowerDormState[]=[]
-  const destinations=new Set<string>()
-  for(let i=0;i<data.dorms.length;i++){
-   const bed=data.dorms[i]!
-   if(bed.name&&data.effectiveFreeSlot(bed,inactive,active)){
-    effectiveBeds.push(bed)
-    destinations.add(bed.position[0]+'\0'+bed.position[1])
+   const transitions=mowerArrangementGroupTransitions(data,newPlan)
+   for(const group in transitions){
+    if(transitions[group])(active??=new Set()).add(group)
+    else (inactive??=new Set()).add(group)
    }
+  }
+  const dorms=data.dorms,dOps=data.operators
+  let anyMoved=false
+  for(let i=0;i<dorms.length;i++){
+   const bed=dorms[i]!
+   if(!bed.name||!data.effectiveFreeSlot(bed,inactive,active))continue
+   const op=dOps[bed.name]!
+   if(op.currentRoom!==bed.position[0]||op.currentIndex!==bed.position[1]){anyMoved=true;break}
   }
   const result:MowerTaskPlan={}
-  for(let i=0;i<effectiveBeds.length;i++){
-   const bed=effectiveBeds[i]!,op=data.operators[bed.name]!,[room,index]=bed.position
-   if(op.currentRoom!==room||op.currentIndex!==index){
-    (result[room]??=Array(data.plan[room]!.length).fill('Current'))[index]=bed.name
-    if(data.dynamicDormPosition(op.currentRoom,op.currentIndex)&&!destinations.has(op.currentRoom+'\0'+op.currentIndex))(result[op.currentRoom]??=Array(data.plan[op.currentRoom]!.length).fill('Current'))[op.currentIndex]='Free'
+  if(anyMoved){
+   const effectiveBeds:MowerDormState[]=[]
+   const destinations=new Set<string>()
+   for(let i=0;i<dorms.length;i++){
+    const bed=dorms[i]!
+    if(bed.name&&data.effectiveFreeSlot(bed,inactive,active)){
+     effectiveBeds.push(bed)
+     destinations.add(bed.position[0]+'\0'+bed.position[1])
+    }
+   }
+   for(let i=0;i<effectiveBeds.length;i++){
+    const bed=effectiveBeds[i]!,op=dOps[bed.name]!,[room,index]=bed.position
+    if(op.currentRoom!==room||op.currentIndex!==index){
+     (result[room]??=Array(data.plan[room]!.length).fill('Current'))[index]=bed.name
+     if(data.dynamicDormPosition(op.currentRoom,op.currentIndex)&&!destinations.has(op.currentRoom+'\0'+op.currentIndex))(result[op.currentRoom]??=Array(data.plan[op.currentRoom]!.length).fill('Current'))[op.currentIndex]='Free'
+    }
    }
   }
+  if(!anyMoved&&!hasNewPlan)return result
   return alphaPrioritizeRecovery(data,result,newPlan)
  }
  if(data.policy.experimentalDormLogic)throw new Error('Experimental recovery prioritization requires its source port')
@@ -408,8 +492,20 @@ export function planMowerOrdinary(data:MowerSchedulingData,queue:MowerTaskQueue,
  let plan:MowerTaskPlan={}
  try {
   if(queue.find({type:T.SHIFT_OFF}))return undefined
+  let restoresBefore=0
+  if(data.alpha){
+   const tasks=queue.tasks
+   for(let i=0;i<tasks.length;i++)if(tasks[i]!.preferredReplacementRestore)restoresBefore++
+  }
   planMowerMetadata(data,queue,options.dependencyReturn)
-  plan=resting(data,queue,options,!data.alpha)
+  let metadataPrepared=true
+  if(data.alpha){
+   let restoresAfter=0
+   const tasks=queue.tasks
+   for(let i=0;i<tasks.length;i++)if(tasks[i]!.preferredReplacementRestore)restoresAfter++
+   if(restoresAfter>restoresBefore)metadataPrepared=false
+  }
+  plan=resting(data,queue,options,metadataPrepared)
  }catch(error){
   // Native plan_solver catches every Exception here except MowerExit, then reorders.
   if(error instanceof MowerExitError)throw error

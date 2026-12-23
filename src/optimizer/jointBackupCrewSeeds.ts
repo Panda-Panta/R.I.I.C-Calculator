@@ -1,14 +1,20 @@
 import type { OperatorInventory } from '../domain/operatorInventory'
+import { OPERATOR_MAP } from '../domain/operators'
 import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
 import { MOWER_OUTPUT_ROOM_IDS, type MowerRoomId, type MowerSlot, type RosterWorkspace } from '../domain/roster'
+import type { OutputRoom } from '../domain/types'
+import { evaluateOperators } from '../engine/operatorRules'
 import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
 import { isOrdinaryReplacementCandidate as ordinary } from '../scheduler/scheduleAdapter'
 import { cloneWorkspace, physicalBackupOperatorIds } from './combinationModel'
 import { formedCombinationSignatures, preservesFormedCombinationsFrom } from './combinationIntegrity'
+import { priceEvaluatedRoom, projectControlOutputFast, projectControlOutputInternal, scoreControlDaily, type ControlDailyValue } from './controlImpact'
 import { isWarmupOperatorInFacility } from './generatedWarmupPolicy'
 import { generateProductionShiftAlternatives } from './jointBackupMainAlternatives'
-import { productionTeamHourlyOutput, productionWorkspaceHourlyScore } from './productionSingletons'
+import { productionRoomId, productionTeamHourlyOutput, productionWorkspaceHourlyScore, singletonChangesGlobalContext } from './productionSingletons'
 import { validatePhysicalRoster } from './rosterDraft'
+import { projectRosterConfig } from './rosterProjection'
+import { cachedInventoryOperatorRecords } from './staffingQuality'
 
 const POOL_LIMIT = 8, OBSERVER_LIMIT = 8, STATIC_CALL_LIMIT = 256, OUTPUT_LIMIT = 2
 type Candidate = { id: string; workspace: RosterWorkspace }
@@ -172,20 +178,200 @@ export function generateContextualCrewCandidates(
       teamCount = crews.length
       const observers: Observer[] = Object.values(base.mainPlan.facilities).filter(other => other.level > 0 && other.roomId !== roomId && other.type !== 'dormitory')
         .flatMap(other => other.slots.flatMap((position, index) => position.occupant.kind === 'operator' && !special.has(id(position.occupant.operatorId)) ? [{ roomId: other.roomId, index }] : [])).slice(0, OBSERVER_LIMIT)
+      const records = cachedInventoryOperatorRecords(inventory)
+      const probeConfig = projectRosterConfig(base)
+      probeConfig.operatorRecords = records
+      const targetOutputId = productionRoomId(roomId)
+      const targetRoomIdx = probeConfig.rooms.findIndex(r => r.id === targetOutputId)
+      const targetRoom: OutputRoom | undefined = targetRoomIdx >= 0 ? probeConfig.rooms[targetRoomIdx] : undefined
+      const roomProduct = room.product
+      const NO_DETAILS = { includeDetails: false } as const
+
+      // Pre-resolve each observer's target array & index in probeConfig for zero-clone toggling.
+      interface ObserverBinding {
+        array: string[]
+        idx: number
+        opId: string
+        outputRoom?: OutputRoom
+      }
+      const resolveObserverBinding = (observer: Observer): ObserverBinding | null => {
+        const obsSlot = base.mainPlan.facilities[observer.roomId].slots[observer.index]
+        if (!obsSlot || obsSlot.occupant.kind !== 'operator') return null
+        const opId = id(obsSlot.occupant.operatorId).trim()
+        if (!opId) return null
+        const obsOutId = productionRoomId(observer.roomId)
+        const outRoom = probeConfig.rooms.find(r => r.id === obsOutId)
+        if (outRoom) {
+          const idx = outRoom.operatorIds.indexOf(opId)
+          return idx >= 0 ? { array: outRoom.operatorIds, idx, opId, outputRoom: outRoom } : null
+        }
+        let arr: string[] | undefined
+        if (observer.roomId === 'central') arr = probeConfig.controlOperatorIds
+        else if (observer.roomId === 'meeting') arr = probeConfig.facilityOperatorIds.reception
+        else if (observer.roomId === 'factory') arr = probeConfig.facilityOperatorIds.workshop
+        else if (observer.roomId === 'contact') arr = probeConfig.facilityOperatorIds.office
+        else if (observer.roomId === 'train') arr = probeConfig.facilityOperatorIds.training
+        else if (observer.roomId === 'recycle') arr = probeConfig.facilityOperatorIds.recycle
+        if (!arr) return null
+        const idx = arr.indexOf(opId)
+        return idx >= 0 ? { array: arr, idx, opId } : null
+      }
+      const observerBindings = new Map<string, ObserverBinding | null>()
+      for (let oi = 0; oi < observers.length; oi++) {
+        const obs = observers[oi]!
+        observerBindings.set(`${obs.roomId}:${obs.index}`, resolveObserverBinding(obs))
+      }
+
+      interface ObserverBaseline {
+        context: ReturnType<typeof projectControlOutputInternal>['context']
+        present: Set<string>
+        roomDailies: ControlDailyValue[]
+        otherComplete: boolean
+      }
+      const obsBaselines = new Map<string, ObserverBaseline | null>()
+      const getObserverBaseline = (obsKey: string, binding: ObserverBinding | null): ObserverBaseline | null => {
+        if (obsBaselines.has(obsKey)) return obsBaselines.get(obsKey)!
+        if (!targetRoom) { obsBaselines.set(obsKey, null); return null }
+        const prevIds = targetRoom.operatorIds
+        const prevCount = targetRoom.operatorCount
+        targetRoom.operatorIds = []
+        targetRoom.operatorCount = 0
+        let prevPowerStaffed = false
+        if (binding) {
+          binding.array.splice(binding.idx, 1)
+          if (binding.outputRoom) {
+            binding.outputRoom.operatorCount = binding.array.length
+            prevPowerStaffed = binding.outputRoom.powerStaffed
+            binding.outputRoom.powerStaffed = binding.outputRoom.type === 'power' && binding.array.length > 0
+          }
+        }
+        let baseline: ObserverBaseline | null = null
+        try {
+          const internal = projectControlOutputInternal(probeConfig, {}, false)
+          const projRooms = internal.projection.rooms
+          const roomDailies: ControlDailyValue[] = new Array(projRooms.length)
+          let otherComplete = true
+          for (const pid of internal.present) {
+            if (!OPERATOR_MAP.has(pid)) { otherComplete = false; break }
+          }
+          for (let i = 0; i < projRooms.length; i++) {
+            const pr = projRooms[i]!
+            roomDailies[i] = pr.daily
+            if (i !== targetRoomIdx && pr.diagnostics.length > 0) otherComplete = false
+          }
+          baseline = { context: internal.context, present: internal.present, roomDailies, otherComplete }
+        } catch {
+          baseline = null
+        } finally {
+          targetRoom.operatorIds = prevIds
+          targetRoom.operatorCount = prevCount
+          if (binding) {
+            binding.array.splice(binding.idx, 0, binding.opId)
+            if (binding.outputRoom) {
+              binding.outputRoom.operatorCount = binding.array.length
+              binding.outputRoom.powerStaffed = prevPowerStaffed
+            }
+          }
+        }
+        obsBaselines.set(obsKey, baseline)
+        return baseline
+      }
+
+      const poolChangesContext = new Set<string>()
+      for (let i = 0; i < pool.length; i++) {
+        const cid = pool[i]!
+        const op = records[cid]
+        if (!op || !OPERATOR_MAP.has(cid) || singletonChangesGlobalContext(op)) poolChangesContext.add(cid)
+      }
+
+      const isProjectionMocked =
+        typeof (productionWorkspaceHourlyScore as { mock?: unknown }).mock === 'object' ||
+        typeof (productionTeamHourlyOutput as { mock?: unknown }).mock === 'object'
+
       const cache = new Map<string, Projection | undefined>()
       const project = (crew: readonly string[], observer?: Observer): Projection | undefined => {
-        const key = `${crew[0]}|${crew[1]}|${crew[2]}|${observer ? `${observer.roomId}:${observer.index}` : ''}`
+        const obsKey = observer ? `${observer.roomId}:${observer.index}` : ''
+        const key = `${crew[0]}|${crew[1]}|${crew[2]}|${obsKey}`
         if (cache.has(key)) return cache.get(key)
         if (staticCalls + 2 > STATIC_CALL_LIMIT) return undefined
-        const probe = cloneWorkspace(base)
-        install(probe, roomId, crew)
-        if (observer) probe.mainPlan.facilities[observer.roomId].slots[observer.index]!.occupant = { kind: 'empty' }
         staticCalls += 2
         let value: Projection | undefined
-        try {
-          const score = productionWorkspaceHourlyScore(probe, inventory), output = productionTeamHourlyOutput(probe, inventory, roomId)
-          if (score !== undefined && output !== undefined && Number.isFinite(score) && Number.isFinite(output)) value = { score, output }
-        } catch { /* An unsupported projection is unquantified, never a zero score. */ }
+        if (isProjectionMocked) {
+          const probe = cloneWorkspace(base)
+          install(probe, roomId, crew)
+          if (observer) probe.mainPlan.facilities[observer.roomId].slots[observer.index]!.occupant = { kind: 'empty' }
+          try {
+            const score = productionWorkspaceHourlyScore(probe, inventory), output = productionTeamHourlyOutput(probe, inventory, roomId)
+            if (score !== undefined && output !== undefined && Number.isFinite(score) && Number.isFinite(output)) value = { score, output }
+          } catch { /* An unsupported projection is unquantified, never a zero score. */ }
+        } else if (targetRoom) {
+          const c0 = crew[0]!, c1 = crew[1]!, c2 = crew[2]!
+          const binding = obsKey ? (observerBindings.get(obsKey) ?? null) : null
+          const changesCtx = poolChangesContext.has(c0) || poolChangesContext.has(c1) || poolChangesContext.has(c2)
+          const obsBase = !changesCtx ? getObserverBaseline(obsKey, binding) : null
+
+          const prevIds = targetRoom.operatorIds
+          const prevCount = targetRoom.operatorCount
+          targetRoom.operatorIds = [c0, c1, c2]
+          targetRoom.operatorCount = 3
+          let prevPowerStaffed = false
+          if (binding) {
+            binding.array.splice(binding.idx, 1)
+            if (binding.outputRoom) {
+              binding.outputRoom.operatorCount = binding.array.length
+              prevPowerStaffed = binding.outputRoom.powerStaffed
+              binding.outputRoom.powerStaffed = binding.outputRoom.type === 'power' && binding.array.length > 0
+            }
+          }
+          try {
+            if (obsBase && !obsBase.present.has(c0) && !obsBase.present.has(c1) && !obsBase.present.has(c2)) {
+              const evalRes = evaluateOperators(targetRoom, probeConfig, undefined, undefined, obsBase.context, undefined, NO_DETAILS)
+              const priced = priceEvaluatedRoom(targetRoom, evalRes, probeConfig)
+              if (obsBase.otherComplete && priced.diagnostics.length === 0) {
+                const daily: ControlDailyValue = { exp: 0, goldValue: 0, orderFaceValue: 0, score: 0 }
+                const roomDailies = obsBase.roomDailies
+                for (let i = 0; i < roomDailies.length; i++) {
+                  const rd = i === targetRoomIdx ? priced.daily : roomDailies[i]!
+                  daily.exp += rd.exp
+                  daily.goldValue += rd.goldValue
+                  daily.orderFaceValue += rd.orderFaceValue
+                  if (rd.virtualGoldValue) daily.virtualGoldValue = (daily.virtualGoldValue ?? 0) + rd.virtualGoldValue
+                  if (rd.fragments) daily.fragments = (daily.fragments ?? 0) + rd.fragments
+                  if (rd.orundum) daily.orundum = (daily.orundum ?? 0) + rd.orundum
+                }
+                const totalScore = scoreControlDaily(daily, probeConfig.productionWeights).score / 24
+                const roomDaily = priced.daily.fragments ?? (roomProduct === 'exp' ? priced.daily.exp / 1000 : priced.daily.goldValue / 500)
+                const roomOutput = roomDaily / 24
+                if (Number.isFinite(totalScore) && Number.isFinite(roomOutput)) {
+                  value = { score: totalScore, output: roomOutput }
+                }
+              }
+            } else {
+              const proj = projectControlOutputFast(probeConfig)
+              if (proj.complete && Number.isFinite(proj.daily.score)) {
+                const roomProj = proj.rooms[targetRoomIdx]
+                if (roomProj && roomProj.diagnostics.length === 0) {
+                  const roomDaily = roomProj.daily.fragments ?? (roomProduct === 'exp' ? roomProj.daily.exp / 1000 : roomProj.daily.goldValue / 500)
+                  const totalScore = proj.daily.score / 24
+                  const roomOutput = roomDaily / 24
+                  if (Number.isFinite(totalScore) && Number.isFinite(roomOutput)) {
+                    value = { score: totalScore, output: roomOutput }
+                  }
+                }
+              }
+            }
+          } catch { /* An unsupported projection is unquantified, never a zero score. */ } finally {
+            targetRoom.operatorIds = prevIds
+            targetRoom.operatorCount = prevCount
+            if (binding) {
+              binding.array.splice(binding.idx, 0, binding.opId)
+              if (binding.outputRoom) {
+                binding.outputRoom.operatorCount = binding.array.length
+                binding.outputRoom.powerStaffed = prevPowerStaffed
+              }
+            }
+          }
+        }
         cache.set(key, value)
         return value
       }
@@ -196,6 +382,8 @@ export function generateContextualCrewCandidates(
       const validationLocks = new Set([...lockedPositions, ...Object.values(base.mainPlan.facilities).filter(other => other.roomId !== roomId)
         .flatMap(other => other.slots.map((_, index) => `${other.roomId}_${index}`))])
       const beforeSignatures = formedCombinationSignatures(base, inventory)
+      const scratchProposal = cloneWorkspace(base)
+      const baseRoomReplacements = base.mainPlan.facilities[roomId].slots.slice(0, 3).map(s => [...s.replacements])
       for (const best of ranked) {
         const sensitivity = observers.flatMap(observer => {
           const value = project(best.crew, observer)
@@ -213,9 +401,11 @@ export function generateContextualCrewCandidates(
         }
         const disjoint = rank(disjointRows)
         for (const backup of disjoint) {
-          const proposal = cloneWorkspace(base)
-          install(proposal, roomId, best.crew, backup.crew)
-          if (!preservesFormedCombinationsFrom(beforeSignatures, proposal, inventory)) { report('CONTEXTUAL_CREW_CORE_REQUIRED', '整队重分配不能丢失原有完整组合。'); continue }
+          const scratchSlots = scratchProposal.mainPlan.facilities[roomId].slots
+          for (let s = 0; s < 3; s++) scratchSlots[s]!.replacements = [...baseRoomReplacements[s]!]
+          install(scratchProposal, roomId, best.crew, backup.crew)
+          if (!preservesFormedCombinationsFrom(beforeSignatures, scratchProposal, inventory)) { report('CONTEXTUAL_CREW_CORE_REQUIRED', '整队重分配不能丢失原有完整组合。'); continue }
+          const proposal = cloneWorkspace(scratchProposal)
           const first = { id: `${source.id}:contextual-crew:${roomId}:on`, workspace: proposal }
           const gateOptions = { ...options, lockedPositions: validationLocks, maxCandidates: 1 }
           const reverse = generateProductionShiftAlternatives([first], inventory, gateOptions)

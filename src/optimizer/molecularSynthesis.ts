@@ -6,7 +6,7 @@ import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifier
 import { compileOperatorInventory, type OperatorInventory, type OwnedOperatorInput } from '../domain/operatorInventory'
 import { isOrdinaryReplacementCandidate, isShiftRunOperator } from '../scheduler/scheduleAdapter'
 import { ATOMIC_UNITS, type AtomicMember, type AtomicUnit, type AtomicUnitConfPolicy } from './riicAtomicUnits'
-import { assignBackups, validatePhysicalRoster } from './rosterDraft'
+import { assignBackups, operatorsForSkillRoom, validatePhysicalRoster } from './rosterDraft'
 import { applySmartDormitoryPolicy } from '../scheduler/smartDormitoryPolicy'
 import { runScheduleSimulationBridge } from '../workbench/scheduleSimulationBridge'
 import { scoreSimulationProduction } from '../simulator/productionScore'
@@ -14,7 +14,7 @@ import { normalizeProductionWeights } from '../domain/productionWeights'
 import { rankStaffingCandidates } from './staffingQuality'
 import { buildSingletonFallback } from './singletonFallback'
 import { applySingletonWorkPolicy } from './productionSingletons'
-import { availableCoreVariants, facilityCapacity, type CombinationPool, type CombinationVariant } from './combinationModel'
+import { availableCoreVariants, cloneWorkspace, facilityCapacity, type CombinationPool, type CombinationVariant } from './combinationModel'
 import { buildCombinationPool } from './combinationEvaluation'
 import { allocateCombinationSkeleton, appliedMainCombinations, completeShiftScores, hasCompleteRestrictedProduction } from './combinationAllocation'
 import { recoveryGroupCapacityIssues } from './recoveryGroupCapacity'
@@ -55,61 +55,134 @@ const skillTypes: Record<string, string> = {
   contact: 'HIRE', meeting: 'MEETING', factory: 'WORKSHOP', train: 'TRAINING', recycle: 'RECYCLE',
 }
 
+const PREFERRED_NON_CORE_IDS = new Map<string, readonly string[]>(
+  ATOMIC_UNITS.map(u => [u.id, (u.preferredNonCoreMembers ?? []).map(resolveId)]),
+)
+
+function collectAllocationAlternatives(
+  base: RosterWorkspace,
+  variants: readonly CombinationVariant[],
+  definitionId: string,
+): CombinationVariant[] {
+  const seen = new Set<string>()
+  const preferredIds = PREFERRED_NON_CORE_IDS.get(definitionId) ?? []
+  const facilities = base.mainPlan.facilities
+  const result: CombinationVariant[] = []
+  for (let vi = 0; vi < variants.length; vi++) {
+    const variant = variants[vi]!
+    if (!hasCompleteRestrictedProduction(base, variant)) continue
+    const counts = new Map<MowerRoomId, number>()
+    let dormCount = 0
+    const placements = variant.placements
+    for (let i = 0; i < placements.length; i++) {
+      const roomId = placements[i]!.roomId
+      const rType = facilities[roomId].type
+      if (rType === 'manufacture' || rType === 'trading') {
+        counts.set(roomId, (counts.get(roomId) ?? 0) + 1)
+      } else if (rType === 'dormitory') {
+        dormCount++
+      }
+    }
+    const fpParts: string[] = []
+    for (const [roomId, count] of counts) {
+      const room = facilities[roomId]
+      fpParts.push(`${room.type},${room.product ?? ''},${room.level},${count}`)
+    }
+    if (fpParts.length > 1) fpParts.sort()
+    const coreSorted = variant.coreOperatorIds.length > 1 ? [...variant.coreOperatorIds].sort().join(',') : (variant.coreOperatorIds[0] ?? '')
+    let prefSig = ''
+    if (preferredIds.length > 0 && variant.optionalOperatorIds.length > 0) {
+      for (let i = 0; i < preferredIds.length; i++) {
+        const pid = preferredIds[i]!
+        if (variant.optionalOperatorIds.includes(pid)) {
+          if (prefSig.length > 0) prefSig += ','
+          prefSig += pid
+        }
+      }
+    }
+    const signature = `${fpParts.join(';')}|${coreSorted}|${prefSig}|${dormCount}`
+    if (seen.has(signature)) continue
+    seen.add(signature)
+    result.push(variant)
+  }
+  return result
+}
+
 /** Retry different production footprints in measured order when the best footprint cannot be completed. */
 export function combinationAllocationAlternatives(base: RosterWorkspace, pool: CombinationPool, definitionId: string): CombinationVariant[] {
-  const seen = new Set<string>()
-  return pool.values.filter(v => v.status === 'evaluated' && v.variant.definitionId === definitionId && hasCompleteRestrictedProduction(base, v.variant)).flatMap(value => {
-    const counts = new Map<string, number>()
-    for (const p of value.variant.placements) {
-      const room = base.mainPlan.facilities[p.roomId]
-      if (room.type === 'manufacture' || room.type === 'trading') counts.set(p.roomId, (counts.get(p.roomId) ?? 0) + 1)
-    }
-    const footprint = [...counts].map(([roomId, count]) => {
-      const room = base.mainPlan.facilities[roomId as MowerRoomId]
-      return [room.type, room.product, room.level, count]
-    }).sort()
-    const preferred = ATOMIC_UNITS.find(u => u.id === definitionId)?.preferredNonCoreMembers ?? []
-    const signature = JSON.stringify([footprint, [...value.variant.coreOperatorIds].sort(),
-      preferred.filter(n => value.variant.optionalOperatorIds.includes(resolveId(n))),
-      value.variant.placements.filter(p => base.mainPlan.facilities[p.roomId].type === 'dormitory').length])
-    if (seen.has(signature)) return []
-    seen.add(signature)
-    return [value.variant]
-  })
+  const familyVariants: CombinationVariant[] = []
+  for (let i = 0; i < pool.values.length; i++) {
+    const v = pool.values[i]!
+    if (v.status === 'evaluated' && v.variant.definitionId === definitionId) familyVariants.push(v.variant)
+  }
+  return collectAllocationAlternatives(base, familyVariants, definitionId)
 }
 function finishSkeleton(source: RosterWorkspace, entries: readonly OwnedOperatorInput[], inventory: OperatorInventory, options: SynthesisOptions): RosterWorkspace | null {
-  const ws = structuredClone(source)
+  const ws = cloneWorkspace(source)
   const locked = options.lockedPositions ?? new Set<string>()
-  const reserved = () => new Set([...options.lockedOperators ?? [], ...Object.values(ws.mainPlan.facilities).flatMap(room =>
-    room.slots.flatMap(slot => [...(slot.occupant.kind === 'operator' ? [resolveId(slot.occupant.operatorId)] : []), ...slot.replacements.map(resolveId)]))])
+  const excludedLocked = [...options.lockedOperators ?? []]
+  const facilities = ws.mainPlan.facilities
+  const buildReserved = () => {
+    const used = new Set<string>()
+    for (let i = 0; i < excludedLocked.length; i++) used.add(excludedLocked[i]!)
+    for (const roomKey in facilities) {
+      const slots = facilities[roomKey as MowerRoomId].slots
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i]!
+        if (slot.occupant.kind === 'operator') used.add(resolveId(slot.occupant.operatorId))
+        for (let r = 0; r < slot.replacements.length; r++) used.add(resolveId(slot.replacements[r]!))
+      }
+    }
+    return used
+  }
+  let reservedSet = buildReserved()
   const candidates = (roomId: MowerRoomId) => {
-    const room = ws.mainPlan.facilities[roomId], used = reserved()
-    return inventory.operators.filter(o => !used.has(o.charId) && !isShiftRunOperator(o.charId) && o.name !== '菲亚梅塔' &&
-      (room.type !== 'trading' || o.name !== '佩佩') && o.skills.some(s => s.roomType === skillTypes[room.type])).map(o => o.charId)
+    const room = facilities[roomId]
+    const skillType = skillTypes[room.type]
+    const sourceOps = skillType ? operatorsForSkillRoom(inventory, skillType) : []
+    const isTrading = room.type === 'trading'
+    const out: string[] = []
+    for (let i = 0; i < sourceOps.length; i++) {
+      const o = sourceOps[i]!
+      if (reservedSet.has(o.charId) || isShiftRunOperator(o.charId) || o.name === '菲亚梅塔') continue
+      if (isTrading && o.name === '佩佩') continue
+      out.push(o.charId)
+    }
+    return out
   }
   // Both combination shifts are reserved before independent staffing consumes actors.
-  const mandatoryRooms = Object.values(ws.mainPlan.facilities).filter(r => r.level > 0 && ['manufacture', 'trading', 'central', 'power'].includes(r.type))
+  const mandatoryRooms = Object.values(facilities).filter(r => r.level > 0 && ['manufacture', 'trading', 'central', 'power'].includes(r.type))
   for (const room of mandatoryRooms) for (const [slotIndex, slot] of room.slots.entries()) {
     if (slot.occupant.kind === 'operator' || locked.has(`${room.roomId}:${slotIndex}`)) continue
     if (slot.occupant.kind === 'current') return null
     const best = rankStaffingCandidates(ws, inventory, { roomId: room.roomId, slotIndex }, candidates(room.roomId), 'main')[0]
     if (!best) return null
     slot.occupant = { kind: 'operator', operatorId: best }
+    reservedSet.add(resolveId(best))
     if (!options.requireWarmupExhaustion) applySingletonWorkPolicy(ws, room.roomId, slotIndex)
   }
-  const missingBackups = () => Object.values(ws.mainPlan.facilities).filter(r => r.level > 0 && r.type !== 'dormitory')
-    .flatMap(room => room.slots.flatMap((slot, slotIndex) => {
-      if (slot.occupant.kind !== 'operator' || locked.has(`${room.roomId}:${slotIndex}`) ||
-        ws.mainPlan.conf.workaholic.some(ref => resolveId(ref) === resolveId(slot.occupant.kind === 'operator' ? slot.occupant.operatorId : '')) ||
-        slot.replacements.some(ref => isOrdinaryReplacementCandidate(ref, room.type))) return []
-      return [{ roomId: room.roomId, slotIndex, operatorId: resolveId(slot.occupant.operatorId) }]
-    }))
+  const missingBackups = () => {
+    const workaholicSet = new Set(ws.mainPlan.conf.workaholic.map(resolveId))
+    const list: { roomId: MowerRoomId; slotIndex: number; operatorId: string }[] = []
+    for (const room of Object.values(facilities)) {
+      if (room.level <= 0 || room.type === 'dormitory') continue
+      for (let slotIndex = 0; slotIndex < room.slots.length; slotIndex++) {
+        const slot = room.slots[slotIndex]!
+        if (slot.occupant.kind !== 'operator' || locked.has(`${room.roomId}:${slotIndex}`)) continue
+        const opId = resolveId(slot.occupant.operatorId)
+        if (workaholicSet.has(opId) || slot.replacements.some(ref => isOrdinaryReplacementCandidate(ref, room.type))) continue
+        list.push({ roomId: room.roomId, slotIndex, operatorId: opId })
+      }
+    }
+    return list
+  }
   const completeBackups = () => !assignBackups(ws, inventory, missingBackups(), {
-    excludedOperatorIds: [...options.lockedOperators ?? []], requireWarmupExhaustion: options.requireWarmupExhaustion,
+    excludedOperatorIds: excludedLocked, requireWarmupExhaustion: options.requireWarmupExhaustion,
   }).missingReplacementIds.length
   if (!completeBackups()) return null
+  reservedSet = buildReserved()
   // Auxiliary stations consume only resources left after both productive shifts.
-  for (const room of Object.values(ws.mainPlan.facilities)) {
+  for (const room of Object.values(facilities)) {
     if (!room.level || !['meeting', 'contact', 'factory', 'train', 'recycle'].includes(room.type)) continue
     for (const [slotIndex, slot] of room.slots.entries()) {
       if (!['empty', 'free'].includes(slot.occupant.kind) || locked.has(`${room.roomId}:${slotIndex}`)) continue
@@ -117,22 +190,31 @@ function finishSkeleton(source: RosterWorkspace, entries: readonly OwnedOperator
       if (pool.length < (room.type === 'recycle' ? 1 : 2)) continue
       const best = rankStaffingCandidates(ws, inventory, { roomId: room.roomId, slotIndex }, pool, 'main')[0]
       if (!best) continue
-      const before = structuredClone(slot)
+      const before = {
+        ...slot,
+        occupant: { ...slot.occupant },
+        replacements: [...slot.replacements],
+      }
       slot.occupant = { kind: 'operator', operatorId: best }
       const assigned = assignBackups(ws, inventory, [{ roomId: room.roomId, slotIndex, operatorId: best }], {
-        excludedOperatorIds: [...options.lockedOperators ?? []], requireWarmupExhaustion: options.requireWarmupExhaustion,
+        excludedOperatorIds: excludedLocked, requireWarmupExhaustion: options.requireWarmupExhaustion,
       })
-      if (assigned.missingReplacementIds.length) Object.assign(slot, before)
+      if (assigned.missingReplacementIds.length) {
+        Object.assign(slot, before)
+      } else {
+        reservedSet.add(resolveId(best))
+        for (let r = 0; r < slot.replacements.length; r++) reservedSet.add(resolveId(slot.replacements[r]!))
+      }
     }
   }
-  for (const room of Object.values(ws.mainPlan.facilities)) if (room.type === 'dormitory' && room.level) {
+  for (const room of Object.values(facilities)) if (room.type === 'dormitory' && room.level) {
     room.slots.forEach((slot, index) => {
       if (slot.occupant.kind === 'empty' && !locked.has(`${room.roomId}:${index}`)) slot.occupant = { kind: 'free' }
     })
   }
-  const beforeDorms = structuredClone(ws)
+  const beforeDorms = locked.size > 0 ? cloneWorkspace(ws) : null
   applySmartDormitoryPolicy(ws, { entries: [...entries], candidateOperatorIds: entries.map(e => e.operator), lockedPositions: locked })
-  if ([...locked].some(key => {
+  if (beforeDorms && [...locked].some(key => {
     const [room, index] = key.split(':')
     return JSON.stringify(ws.mainPlan.facilities[room as MowerRoomId].slots[Number(index)]) !== JSON.stringify(beforeDorms.mainPlan.facilities[room as MowerRoomId].slots[Number(index)])
   })) Object.assign(ws, beforeDorms)
@@ -208,7 +290,16 @@ export function generateMolecularCandidates(base: RosterWorkspace, entries: read
     warmupInventory: options.requireWarmupExhaustion ? inventory : undefined }
   const count = Math.max(1, Math.min(20, Math.floor(options.branchCount ?? 6)))
   const candidates: MolecularCandidate[] = [], seen = new Set<string>(), skeletons = new Set<string>()
-  const families = [...new Set(pool.values.filter(v => v.status === 'evaluated').map(v => v.variant.definitionId))]
+  const byFamily = new Map<string, CombinationVariant[]>()
+  for (let i = 0; i < pool.values.length; i++) {
+    const v = pool.values[i]!
+    if (v.status !== 'evaluated') continue
+    const defId = v.variant.definitionId
+    let list = byFamily.get(defId)
+    if (!list) { list = []; byFamily.set(defId, list) }
+    list.push(v.variant)
+  }
+  const families = [...byFamily.keys()]
   // Existing stationary-presence systems can keep real recovery providers in
   // dorms. Finish one such footprint before the free construction, rather than
   // leaving every recovery alternative behind a successful auxiliary footprint.
@@ -217,7 +308,7 @@ export function generateMolecularCandidates(base: RosterWorkspace, entries: read
     ATOMIC_UNITS.some(unit => unit.id === value.variant.definitionId && unit.stationaryAuxiliaryPresence) &&
     hasDormitoryRecoveryPresence(base, inventory, value.variant))?.variant
   const seeds: Array<Array<CombinationVariant | undefined>> = [recoveryPresence ? [recoveryPresence] : [undefined],
-    ...(recoveryPresence ? [[undefined]] : []), ...families.map(id => combinationAllocationAlternatives(base, pool, id))]
+    ...(recoveryPresence ? [[undefined]] : []), ...families.map(id => collectAllocationAlternatives(base, byFamily.get(id)!, id))]
   type Start = MolecularRankingFeatures & { workspace: RosterWorkspace; alternatives: Array<CombinationVariant | undefined> }
   const starts: Start[] = []
   for (const [branch, alternatives] of seeds.entries()) {

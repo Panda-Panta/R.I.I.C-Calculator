@@ -1,22 +1,101 @@
-import type { OperatorInventory } from '../domain/operatorInventory'
+import type { OperatorInventory, OwnedOperator } from '../domain/operatorInventory'
+import type { OperatorSkill } from '../domain/operators'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
 import { facilityCapacity } from '../domain/facilities'
 import type { MowerFacilityType, MowerRoomId, RosterWorkspace } from '../domain/roster'
 import { isWarmupSkill } from '../engine/timeDependentSkills'
 import { isOrdinaryReplacementCandidate } from '../scheduler/scheduleAdapter'
 
-const skillFacilities: Partial<Record<MowerFacilityType, string>> = {
-  manufacture: 'MANUFACTURE', trading: 'TRADING', power: 'POWER', central: 'CONTROL',
-  meeting: 'MEETING', factory: 'WORKSHOP', contact: 'HIRE', train: 'TRAINING',
-  dormitory: 'DORMITORY', recycle: 'RECYCLE',
+const facilityBySkillRoom: Record<string, MowerFacilityType> = {
+  MANUFACTURE: 'manufacture', TRADING: 'trading', POWER: 'power', CONTROL: 'central',
+  MEETING: 'meeting', WORKSHOP: 'factory', HIRE: 'contact', TRAINING: 'train',
+  DORMITORY: 'dormitory', RECYCLE: 'recycle',
+}
+
+interface WarmupInventoryCache {
+  opsRef: readonly OwnedOperator[]
+  len: number
+  firstOp?: OwnedOperator
+  firstSkills?: readonly OperatorSkill[]
+  firstSkillLen: number
+  midOp?: OwnedOperator
+  midSkills?: readonly OperatorSkill[]
+  midSkillLen: number
+  lastOp?: OwnedOperator
+  lastSkills?: readonly OperatorSkill[]
+  lastSkillLen: number
+  byFacility: Partial<Record<MowerFacilityType, Set<string>>>
+}
+
+const warmupCache = new WeakMap<OperatorInventory, WarmupInventoryCache>()
+
+function getWarmupCache(inventory: OperatorInventory): WarmupInventoryCache {
+  const ops = inventory.operators
+  const len = ops.length
+  const firstOp = len > 0 ? ops[0] : undefined
+  const midOp = len > 2 ? ops[len >> 1] : undefined
+  const lastOp = len > 0 ? ops[len - 1] : undefined
+  const cached = warmupCache.get(inventory)
+  if (
+    cached &&
+    cached.opsRef === ops &&
+    cached.len === len &&
+    cached.firstOp === firstOp &&
+    cached.firstSkills === firstOp?.skills &&
+    cached.firstSkillLen === (firstOp?.skills.length ?? 0) &&
+    cached.midOp === midOp &&
+    cached.midSkills === midOp?.skills &&
+    cached.midSkillLen === (midOp?.skills.length ?? 0) &&
+    cached.lastOp === lastOp &&
+    cached.lastSkills === lastOp?.skills &&
+    cached.lastSkillLen === (lastOp?.skills.length ?? 0)
+  ) {
+    return cached
+  }
+  const byFacility: Partial<Record<MowerFacilityType, Set<string>>> = {}
+  const seen = new Set<string>()
+  for (let i = 0; i < len; i++) {
+    const op = ops[i]!
+    if (seen.has(op.charId)) continue
+    seen.add(op.charId)
+    const skills = op.skills
+    for (let s = 0; s < skills.length; s++) {
+      const skill = skills[s]!
+      if (!isWarmupSkill(skill.buffId)) continue
+      const fac = facilityBySkillRoom[skill.roomType]
+      if (!fac) continue
+      let set = byFacility[fac]
+      if (!set) {
+        set = new Set<string>()
+        byFacility[fac] = set
+      }
+      set.add(op.charId)
+    }
+  }
+  const entry: WarmupInventoryCache = {
+    opsRef: ops,
+    len,
+    firstOp,
+    firstSkills: firstOp?.skills,
+    firstSkillLen: firstOp?.skills.length ?? 0,
+    midOp,
+    midSkills: midOp?.skills,
+    midSkillLen: midOp?.skills.length ?? 0,
+    lastOp,
+    lastSkills: lastOp?.skills,
+    lastSkillLen: lastOp?.skills.length ?? 0,
+    byFacility,
+  }
+  warmupCache.set(inventory, entry)
+  return entry
 }
 
 /** Only this inventory's unlocked skills in the actual working facility count. */
 export function isWarmupOperatorInFacility(operatorId: string, facilityType: MowerFacilityType, inventory: OperatorInventory): boolean {
   if (!inventory.valid) return false
-  const id = resolveId(operatorId)
-  const operator = inventory.operators.find(operator => operator.charId === id)
-  return Boolean(operator?.skills.some(skill => skill.roomType === skillFacilities[facilityType] && isWarmupSkill(skill.buffId)))
+  const set = getWarmupCache(inventory).byFacility[facilityType]
+  if (set === undefined) return false
+  return set.has(resolveId(operatorId))
 }
 
 export interface WarmupPolicyPosition {

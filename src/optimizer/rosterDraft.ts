@@ -1,6 +1,6 @@
 import { mainPlanOnly } from './mainPlanOnly'
 import {OPERATOR_MAP} from '../domain/operators'
-import {compileOperatorInventory,type OwnedOperatorInput,type OperatorInventory} from '../domain/operatorInventory'
+import {compileOperatorInventory,type OwnedOperator,type OwnedOperatorInput,type OperatorInventory} from '../domain/operatorInventory'
 import {compileRosterSchedule} from '../scheduler/compileRosterSchedule'
 import {isOrdinaryReplacementCandidate} from '../scheduler/scheduleAdapter'
 import {MOWER_ROOM_IDS,MOWER_OUTPUT_ROOM_IDS,type MowerFacilityType,type MowerProduct,type MowerRoomId,type RosterWorkspace} from '../domain/roster'
@@ -195,6 +195,66 @@ const ROOM_SKILL_TYPES = new Map<string, string>(Object.entries(CANDIDATE_FACILI
 ROOM_SKILL_TYPES.set('factory', 'WORKSHOP')
 ROOM_SKILL_TYPES.set('recycle', 'RECYCLE')
 
+interface SkillRoomIndex {
+  opsRef: readonly OwnedOperator[]
+  len: number
+  firstOp?: OwnedOperator
+  firstSkills?: readonly unknown[]
+  firstSkillLen: number
+  midOp?: OwnedOperator
+  lastOp?: OwnedOperator
+  byRoomType: Map<string, OwnedOperator[]>
+}
+
+const skillRoomIndexCache = new WeakMap<OperatorInventory, SkillRoomIndex>()
+
+/** Pre-index owned operators by skill roomType for fast candidate filtering. */
+export function operatorsForSkillRoom(inventory: OperatorInventory, skillRoomType: string): readonly OwnedOperator[] {
+  const ops = inventory.operators
+  const len = ops.length
+  const firstOp = len > 0 ? ops[0] : undefined
+  const midOp = len > 2 ? ops[len >> 1] : undefined
+  const lastOp = len > 0 ? ops[len - 1] : undefined
+  let cached = skillRoomIndexCache.get(inventory)
+  if (
+    !cached ||
+    cached.opsRef !== ops ||
+    cached.len !== len ||
+    cached.firstOp !== firstOp ||
+    cached.firstSkills !== firstOp?.skills ||
+    cached.firstSkillLen !== (firstOp?.skills.length ?? 0) ||
+    cached.midOp !== midOp ||
+    cached.lastOp !== lastOp
+  ) {
+    const byRoomType = new Map<string, OwnedOperator[]>()
+    for (let i = 0; i < len; i++) {
+      const op = ops[i]!
+      const skills = op.skills
+      for (let s = 0; s < skills.length; s++) {
+        const rt = skills[s]!.roomType
+        let list = byRoomType.get(rt)
+        if (!list) {
+          list = []
+          byRoomType.set(rt, list)
+        }
+        if (list[list.length - 1] !== op) list.push(op)
+      }
+    }
+    cached = {
+      opsRef: ops,
+      len,
+      firstOp,
+      firstSkills: firstOp?.skills,
+      firstSkillLen: firstOp?.skills.length ?? 0,
+      midOp,
+      lastOp,
+      byRoomType,
+    }
+    skillRoomIndexCache.set(inventory, cached)
+  }
+  return cached.byRoomType.get(skillRoomType) ?? []
+}
+
 function buildReservedCounts(draft: RosterWorkspace): Map<string, number> {
   const counts = new Map<string, number>()
   const facilities = draft.mainPlan.facilities
@@ -221,9 +281,25 @@ function adjustReservedCount(counts: Map<string, number>, opId: string, delta: n
   else counts.set(opId, next)
 }
 
+function countFreeDormBeds(facilities: RosterWorkspace['mainPlan']['facilities']): number {
+  let freeBeds = 0
+  for (const roomKey in facilities) {
+    const r = facilities[roomKey as MowerRoomId]
+    if (r.type !== 'dormitory') continue
+    const slots = r.slots
+    for (let i = 0; i < slots.length; i++) {
+      if (slots[i]!.occupant.kind === 'free') freeBeds++
+    }
+  }
+  return freeBeds
+}
+
 export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,added:{roomId:MowerRoomId;slotIndex:number;operatorId:string}[],options:{excludedOperatorIds?:readonly string[];requireWarmupExhaustion?:boolean}={}):RosterDraftResult['restResources']{
- const reserved = new Set<string>()
  const facilities = draft.mainPlan.facilities
+ if (added.length === 0) {
+  return { freeBeds: countFreeDormBeds(facilities), minimumFreeBedsForNewGroup: 0, missingReplacementIds: [] }
+ }
+ const reserved = new Set<string>()
  for (const roomKey in facilities) {
   const slots = facilities[roomKey as MowerRoomId].slots
   for (let i = 0; i < slots.length; i++) {
@@ -252,53 +328,86 @@ export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,
   const room = facilities[p.roomId]
   return !room.slots[p.slotIndex]!.replacements.some(id => isOrdinaryReplacementCandidate(id, room.type))
  })
- const ops = inventory.operators
- const pools = positions.map(p => {
-  const room = facilities[p.roomId]
-  const skillType = ROOM_SKILL_TYPES.get(room.type)
-  const isRecycle = room.type === 'recycle'
-  const candidateIds: string[] = []
-  for (let i = 0; i < ops.length; i++) {
-   const o = ops[i]!
-   if (reserved.has(o.charId) || o.name === '菲亚梅塔') continue
-   if (!isOrdinaryReplacementCandidate(o.charId, room.type)) continue
-   if (options.requireWarmupExhaustion && isWarmupOperatorInFacility(o.charId, room.type, inventory)) continue
-   if (!isRecycle && !o.skills.some(s => s.roomType === skillType)) continue
-   candidateIds.push(o.charId)
+ if (positions.length > 0) {
+  const candidatesByRoomType = new Map<MowerFacilityType, string[]>()
+  const getCandidateIds = (roomType: MowerFacilityType): string[] => {
+   let cached = candidatesByRoomType.get(roomType)
+   if (cached !== undefined) return cached
+   const isRecycle = roomType === 'recycle'
+   const skillType = ROOM_SKILL_TYPES.get(roomType)
+   const sourceOps = isRecycle ? inventory.operators : (skillType ? operatorsForSkillRoom(inventory, skillType) : [])
+   cached = []
+   for (let i = 0; i < sourceOps.length; i++) {
+    const o = sourceOps[i]!
+    if (reserved.has(o.charId) || o.name === '菲亚梅塔') continue
+    if (!isOrdinaryReplacementCandidate(o.charId, roomType)) continue
+    if (options.requireWarmupExhaustion && isWarmupOperatorInFacility(o.charId, roomType, inventory)) continue
+    cached.push(o.charId)
+   }
+   candidatesByRoomType.set(roomType, cached)
+   return cached
   }
-  // Any ordinary relief worker supplies the recycling staff bonus; a second RECYCLE skill is not required.
-  return rankStaffingCandidates(draft, inventory, p, candidateIds, 'backup', { completingReliefTeam: true, allowNeutral: isRecycle })
- })
- // Bipartite augmentation avoids consuming a scarce multi-facility backup greedily.
- const owner = new Map<string, number>()
- function match(index: number, seen: Set<string>): boolean {
-  for (const id of pools[index]!) {
-   if (seen.has(id)) continue
-   seen.add(id)
-   const previous = owner.get(id)
-   if (previous === undefined || match(previous, seen)) { owner.set(id, index); return true }
+  // Same-room grouped slots with identical non-resting predecessor counts share identical assignment contexts & rankings.
+  const sameGroupRankCache = new Map<string, string[]>()
+  const pools = positions.map(p => {
+   const room = facilities[p.roomId]
+   const isRecycle = room.type === 'recycle'
+   let cacheKey: string | undefined
+   const g = room.slots[p.slotIndex]!.groupId?.trim()
+   if (g) {
+    let nonRestingPredecessors = 0
+    for (let s = 0; s < p.slotIndex; s++) {
+     const slot = room.slots[s]!
+     const isSameEmptyGroupMember =
+      slot.groupId?.trim() === g &&
+      !(slot.occupant.kind === 'operator' && permanent.has(resolveId(slot.occupant.operatorId))) &&
+      !slot.replacements.some(ref => isOrdinaryReplacementCandidate(ref, room.type))
+     if (!isSameEmptyGroupMember) nonRestingPredecessors++
+    }
+    cacheKey = `${p.roomId}|${g}|${nonRestingPredecessors}`
+    const hit = sameGroupRankCache.get(cacheKey)
+    if (hit !== undefined) return hit
+   }
+   const candidateIds = getCandidateIds(room.type)
+   // Any ordinary relief worker supplies the recycling staff bonus; a second RECYCLE skill is not required.
+   const ranked = rankStaffingCandidates(draft, inventory, p, candidateIds, 'backup', { completingReliefTeam: true, allowNeutral: isRecycle })
+   if (cacheKey !== undefined) sameGroupRankCache.set(cacheKey, ranked)
+   return ranked
+  })
+  // Bipartite augmentation avoids consuming a scarce multi-facility backup greedily.
+  const owner = new Map<string, number>()
+  function match(index: number, seen: Set<string>): boolean {
+   for (const id of pools[index]!) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    const previous = owner.get(id)
+    if (previous === undefined || match(previous, seen)) { owner.set(id, index); return true }
+   }
+   return false
   }
-  return false
+  positions.forEach((_, i) => match(i, new Set()))
+  const matched = new Map([...owner].map(([id, index]) => [index, id]))
+  for (const id of matched.values()) reserved.add(id)
+  positions.forEach((p, i) => {
+   const id = matched.get(i)
+   if (id) {
+    const room = facilities[p.roomId], slot = room.slots[p.slotIndex]!
+    slot.replacements = [...slot.replacements.filter(ref => !isOrdinaryReplacementCandidate(ref, room.type)), id]
+   }
+  })
+  // Re-evaluate the complete relief teams after matching: a candidate can suppress its new peers.
+  // A single non-trading position was just assigned its exact top-ranked candidate with no peer changes.
+  if (!(positions.length === 1 && facilities[positions[0]!.roomId].type !== 'trading')) {
+   improveBackups(draft, inventory, positions, [...excluded], options)
+  }
  }
- positions.forEach((_, i) => match(i, new Set()))
- const matched = new Map([...owner].map(([id, index]) => [index, id]))
- for (const id of matched.values()) reserved.add(id)
- positions.forEach((p, i) => {
-  const id = matched.get(i)
-  if (id) {
-   const room = facilities[p.roomId], slot = room.slots[p.slotIndex]!
-   slot.replacements = [...slot.replacements.filter(ref => !isOrdinaryReplacementCandidate(ref, room.type)), id]
-  }
- })
  const groupSizes = new Map<string, number>()
  for (const p of ordinaryPositions) {
   const group = facilities[p.roomId].slots[p.slotIndex]!.groupId ?? `${p.roomId}:${p.slotIndex}`
   groupSizes.set(group, (groupSizes.get(group) ?? 0) + 1)
  }
- // Re-evaluate the complete relief teams after matching: a candidate can suppress its new peers.
- improveBackups(draft, inventory, positions, [...excluded], options)
  return {
-  freeBeds: Object.values(facilities).filter(r => r.type === 'dormitory').reduce((n, r) => n + r.slots.filter(s => s.occupant.kind === 'free').length, 0),
+  freeBeds: countFreeDormBeds(facilities),
   minimumFreeBedsForNewGroup: Math.max(0, ...groupSizes.values()),
   missingReplacementIds: ordinaryPositions.flatMap(p => {
    const room = facilities[p.roomId]
@@ -309,13 +418,17 @@ export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,
 
 /** Coordinate improvement over actual relief teams, preserving special candidates and locked positions. */
 export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory,positions:{roomId:MowerRoomId;slotIndex:number}[],excludedOperatorIds:readonly string[]=[],options:{requireWarmupExhaustion?:boolean}={}):void {
+ if (positions.length === 0) return
  const excluded = new Set(excludedOperatorIds.map(resolveId))
  const facilities = draft.mainPlan.facilities
- const ops = inventory.operators
  const reservedCounts = buildReservedCounts(draft)
+ let lastChangedPi = -1
  for (let pass = 0; pass < 2; pass++) {
   let changed = false
   for (let pi = 0; pi < positions.length; pi++) {
+   // In pass 1, once we return to the exact position that made the last change without any
+   // intervening modification, every remaining position would re-evaluate an identical state.
+   if (pass > 0 && !changed && pi >= lastChangedPi) break
    const p = positions[pi]!
    const room = facilities[p.roomId], slot = room.slots[p.slotIndex]!
    if (room.type === 'dormitory' || slot.occupant.kind !== 'operator') continue
@@ -327,13 +440,13 @@ export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory
    if (excluded.has(current)) continue
    const skillType = ROOM_SKILL_TYPES.get(room.type)
    const isRecycle = room.type === 'recycle'
+   const sourceOps = isRecycle ? inventory.operators : (skillType ? operatorsForSkillRoom(inventory, skillType) : [])
    const candidateIds: string[] = [current]
-   for (let i = 0; i < ops.length; i++) {
-    const o = ops[i]!
+   for (let i = 0; i < sourceOps.length; i++) {
+    const o = sourceOps[i]!
     if (excluded.has(o.charId) || reservedCounts.has(o.charId) || o.name === '菲亚梅塔') continue
     if (!isOrdinaryReplacementCandidate(o.charId, room.type)) continue
     if (options.requireWarmupExhaustion && isWarmupOperatorInFacility(o.charId, room.type, inventory)) continue
-    if (!isRecycle && !o.skills.some(s => s.roomType === skillType)) continue
     candidateIds.push(o.charId)
    }
    const best = rankStaffingCandidates(draft, inventory, p, candidateIds, 'backup', { allowNeutral: isRecycle })[0]
@@ -342,10 +455,12 @@ export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory
     adjustReservedCount(reservedCounts, current, -1)
     adjustReservedCount(reservedCounts, best, 1)
     changed = true
+    lastChangedPi = pi
    } else if (!best && room.type === 'trading') {
     slot.replacements.splice(index, 1)
     adjustReservedCount(reservedCounts, current, -1)
     changed = true
+    lastChangedPi = pi
    }
   }
   if (!changed) break

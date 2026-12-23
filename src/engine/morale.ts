@@ -85,6 +85,28 @@ interface ParsedMoraleSkill {
 
 const parsedMoraleSkillCache = new WeakMap<OperatorSkill, ParsedMoraleSkill>()
 
+interface CompiledMoraleSkill {
+  skill: OperatorSkill
+  roomTypeCode: number
+  parsed: ParsedMoraleSkill
+}
+
+const EMPTY_COMPILED_MORALE_SKILLS: readonly CompiledMoraleSkill[] = []
+const compiledMoraleSkillsCache = new WeakMap<OperatorRecord, readonly CompiledMoraleSkill[]>()
+
+function skillRoomTypeToCode(roomType: string): number {
+  switch (roomType) {
+    case 'CONTROL': return 0
+    case 'MANUFACTURE': return 1
+    case 'TRADING': return 2
+    case 'POWER': return 3
+    case 'HIRE': return 4
+    case 'MEETING': return 5
+    case 'RECYCLE': return 6
+    default: return -1
+  }
+}
+
 function getParsedMoraleSkill(skill: OperatorSkill): ParsedMoraleSkill {
   let cached = parsedMoraleSkillCache.get(skill)
   if (cached !== undefined) return cached
@@ -123,6 +145,35 @@ function getParsedMoraleSkill(skill: OperatorSkill): ParsedMoraleSkill {
   }
   parsedMoraleSkillCache.set(skill, cached)
   return cached
+}
+
+function getCompiledMoraleSkills(op: OperatorRecord): readonly CompiledMoraleSkill[] {
+  let cached = compiledMoraleSkillsCache.get(op)
+  if (cached !== undefined) return cached
+  const skills = op.skills
+  let list: CompiledMoraleSkill[] | null = null
+  for (let i = 0; i < skills.length; i++) {
+    const skill = skills[i]!
+    const roomTypeCode = skillRoomTypeToCode(skill.roomType)
+    if (roomTypeCode < 0) continue
+    const parsed = getParsedMoraleSkill(skill)
+    if (parsed.isCustomMood || parsed.mentionsDorm || parsed.consumptionDelta === null) continue
+    const entry: CompiledMoraleSkill = { skill, roomTypeCode, parsed }
+    if (list === null) list = [entry]
+    else list.push(entry)
+  }
+  cached = list ?? EMPTY_COMPILED_MORALE_SKILLS
+  compiledMoraleSkillsCache.set(op, cached)
+  return cached
+}
+
+function hasControlSkillOp(op: OperatorRecord, buffId: string): boolean {
+  const skills = op.skills
+  for (let i = 0; i < skills.length; i++) {
+    const s = skills[i]!
+    if (s.roomType === 'CONTROL' && s.buffId === buffId) return true
+  }
+  return false
 }
 
 function hasBuff(op: OperatorRecord, buffId: string): boolean {
@@ -737,6 +788,645 @@ function computeRates(
   return { rates, details }
 }
 
+// Reusable flat scratch buffers for details-free rate computation (synchronous, non-reentrant).
+const sOps: (OperatorRecord | undefined)[] = []
+const sOpIds: string[] = []
+const sRoomType: number[] = [] // 0=control, 1=manufacture, 2=trading, 3=power, 4=office, 5=reception, 6=recycle
+const sGroupStart: number[] = []
+const sGroupEnd: number[] = []
+const sRoom: (OutputRoom | undefined)[] = []
+const sRate: number[] = []
+const sReset: number[] = []
+const sHasWaaiFu: number[] = []
+
+const NO_DETAILS_OPT = { includeDetails: false } as const
+
+function computeRatesFast(
+  config: AppConfig,
+  externalActiveIds?: Set<string>,
+  externalMorale?: Map<string, number>,
+): Record<string, number> {
+  const records = config.operatorRecords
+  const operatorMorale = config.operatorMorale
+  const zeroIds = config.zeroMoraleOperatorIds
+  const zeroLen = zeroIds.length
+  const zeroMoraleSet = externalActiveIds === undefined && zeroLen > 4 ? new Set<string>(zeroIds) : null
+
+  let count = 0
+  let activeControlCount = 0
+
+  let amiyaIdx = -1
+  let lingIdx = -1
+  let chenIdx = -1
+  let kroos2Idx = -1
+  let lava2Idx = -1
+  let hbisc2Idx = -1
+  let ashIdx = -1
+  let blitzIdx = -1
+  let rfrostIdx = -1
+  let tachakIdx = -1
+  let gnosisIdx = -1
+  let pocaIdx = -1
+  let hmauIdx = -1
+  let varkisIdx = -1
+  let theresaIdx = -1
+  let chongyueIdx = -1
+  let sakikoIdx = -1
+  let mutsumiIdx = -1
+  let dolrisIdx = -1
+  let amorisIdx = -1
+  let tmorisIdx = -1
+  let gladiiaIdx = -1
+  let mlynarIdx = -1
+  let wisdelIdx = -1
+  let chimesIdx = -1
+  let shuIdx = -1
+
+  // Pass 1a: control center (always indices 0 .. activeControlCount - 1)
+  const controlIds = config.controlOperatorIds
+  if (controlIds.length > 0) {
+    for (let i = 0; i < controlIds.length; i++) {
+      const rawId = controlIds[i]!
+      const op = records !== undefined ? (records[rawId] ?? OPERATOR_MAP.get(rawId)) : OPERATOR_MAP.get(rawId)
+      if (op === undefined) continue
+      const id = op.charId
+      let isActive: boolean
+      if (externalActiveIds !== undefined) {
+        isActive = externalActiveIds.has(id)
+      } else {
+        const isZero = zeroLen > 0 && SUPPORT_OPERATOR_ID_SET.has(id) &&
+          (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+        if (isZero) {
+          isActive = false
+        } else {
+          const m = operatorMorale[id]
+          isActive = m === undefined || m > 0
+        }
+      }
+      if (!isActive) continue
+      const idx = count++
+      sOps[idx] = op
+      sOpIds[idx] = id
+      sRoomType[idx] = 0
+      sGroupStart[idx] = 0
+      sRoom[idx] = undefined
+      sHasWaaiFu[idx] = 0
+      if (amiyaIdx === -1 && op.name === '阿米娅') amiyaIdx = idx
+      switch (id) {
+        case 'char_2023_ling': if (lingIdx === -1) lingIdx = idx; break
+        case 'char_010_chen': if (chenIdx === -1) chenIdx = idx; break
+        case 'char_1021_kroos2': if (kroos2Idx === -1) kroos2Idx = idx; break
+        case 'char_1011_lava2': if (lava2Idx === -1) lava2Idx = idx; break
+        case 'char_1024_hbisc2': if (hbisc2Idx === -1) hbisc2Idx = idx; break
+        case 'char_456_ash': if (ashIdx === -1) ashIdx = idx; break
+        case 'char_457_blitz': if (blitzIdx === -1) blitzIdx = idx; break
+        case 'char_458_rfrost': if (rfrostIdx === -1) rfrostIdx = idx; break
+        case 'char_459_tachak': if (tachakIdx === -1) tachakIdx = idx; break
+        case 'char_206_gnosis': if (gnosisIdx === -1) gnosisIdx = idx; break
+        case 'char_197_poca': if (pocaIdx === -1) pocaIdx = idx; break
+        case 'char_226_hmau': if (hmauIdx === -1) hmauIdx = idx; break
+        case 'char_4166_varkis': if (varkisIdx === -1) varkisIdx = idx; break
+        case 'char_4134_cetsyr': if (theresaIdx === -1) theresaIdx = idx; break
+        case 'char_2024_chyue': if (chongyueIdx === -1) chongyueIdx = idx; break
+        case 'char_4182_oblvns': if (sakikoIdx === -1) sakikoIdx = idx; break
+        case 'char_4183_mortis': if (mutsumiIdx === -1) mutsumiIdx = idx; break
+        case 'char_4184_dolris': if (dolrisIdx === -1) dolrisIdx = idx; break
+        case 'char_4185_amoris': if (amorisIdx === -1) amorisIdx = idx; break
+        case 'char_4186_tmoris': if (tmorisIdx === -1) tmorisIdx = idx; break
+        case 'char_474_glady': if (gladiiaIdx === -1) gladiiaIdx = idx; break
+        case 'char_4064_mlynar': if (mlynarIdx === -1) mlynarIdx = idx; break
+        case 'char_1035_wisdel': if (wisdelIdx === -1) wisdelIdx = idx; break
+      }
+    }
+    activeControlCount = count
+    for (let i = 0; i < activeControlCount; i++) sGroupEnd[i] = activeControlCount
+  }
+
+  const controlBaseRate = 1 - activeControlCount * 0.05
+  for (let i = 0; i < activeControlCount; i++) sRate[i] = controlBaseRate
+
+  // Pass 1b: output rooms (manufacture=1, trading=2, power=3)
+  const rooms = config.rooms
+  for (let r = 0; r < rooms.length; r++) {
+    const room = rooms[r]!
+    const opIds = room.operatorIds
+    const opLen = opIds.length
+    if (opLen === 0) continue
+    const rt = room.type === 'manufacture' ? 1 : room.type === 'trading' ? 2 : 3
+    const baseRate = rt !== 3
+      ? controlBaseRate - (opLen >= 3 ? 0.1 : opLen >= 2 ? 0.05 : 0)
+      : controlBaseRate
+    const groupStart = count
+    let roomHasWaaiFu = 0
+    for (let j = 0; j < opLen; j++) {
+      const rawId = opIds[j]!
+      const op = records !== undefined ? (records[rawId] ?? OPERATOR_MAP.get(rawId)) : OPERATOR_MAP.get(rawId)
+      if (op === undefined) continue
+      const id = op.charId
+      let isActive: boolean
+      if (externalActiveIds !== undefined) {
+        isActive = externalActiveIds.has(id)
+      } else {
+        const isZero = zeroLen > 0 && SUPPORT_OPERATOR_ID_SET.has(id) &&
+          (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+        if (isZero) {
+          isActive = false
+        } else {
+          const m = operatorMorale[id]
+          isActive = m === undefined || m > 0
+        }
+      }
+      if (!isActive) continue
+      const idx = count++
+      sOps[idx] = op
+      sOpIds[idx] = id
+      sRoomType[idx] = rt
+      sGroupStart[idx] = groupStart
+      sRoom[idx] = room
+      sRate[idx] = baseRate
+      if (rt === 1) {
+        if (id === 'char_243_waaifu') roomHasWaaiFu = 1
+        else if (shuIdx === -1 && id === 'char_2025_shu') shuIdx = idx
+      } else if (rt === 2) {
+        if (chimesIdx === -1 && id === 'char_4083_chimes') chimesIdx = idx
+      }
+    }
+    for (let k = groupStart; k < count; k++) {
+      sGroupEnd[k] = count
+      sHasWaaiFu[k] = roomHasWaaiFu
+    }
+  }
+
+  // Pass 1c: office (4), reception (5), recycle (6)
+  const facilities = config.facilities
+  const facOps = config.facilityOperatorIds
+  if (facilities.office) {
+    const ids = facOps.office
+    if (ids !== undefined && ids.length > 0) {
+      const groupStart = count
+      for (let j = 0; j < ids.length; j++) {
+        const rawId = ids[j]!
+        const op = records !== undefined ? (records[rawId] ?? OPERATOR_MAP.get(rawId)) : OPERATOR_MAP.get(rawId)
+        if (op === undefined) continue
+        const id = op.charId
+        let isActive: boolean
+        if (externalActiveIds !== undefined) {
+          isActive = externalActiveIds.has(id)
+        } else {
+          const isZero = zeroLen > 0 && SUPPORT_OPERATOR_ID_SET.has(id) &&
+            (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+          if (isZero) {
+            isActive = false
+          } else {
+            const m = operatorMorale[id]
+            isActive = m === undefined || m > 0
+          }
+        }
+        if (!isActive) continue
+        const idx = count++
+        sOps[idx] = op
+        sOpIds[idx] = id
+        sRoomType[idx] = 4
+        sGroupStart[idx] = groupStart
+        sRoom[idx] = undefined
+        sRate[idx] = controlBaseRate
+        sHasWaaiFu[idx] = 0
+      }
+      for (let k = groupStart; k < count; k++) sGroupEnd[k] = count
+    }
+  }
+  if (facilities.reception) {
+    const ids = facOps.reception
+    if (ids !== undefined && ids.length > 0) {
+      const groupStart = count
+      for (let j = 0; j < ids.length; j++) {
+        const rawId = ids[j]!
+        const op = records !== undefined ? (records[rawId] ?? OPERATOR_MAP.get(rawId)) : OPERATOR_MAP.get(rawId)
+        if (op === undefined) continue
+        const id = op.charId
+        let isActive: boolean
+        if (externalActiveIds !== undefined) {
+          isActive = externalActiveIds.has(id)
+        } else {
+          const isZero = zeroLen > 0 && SUPPORT_OPERATOR_ID_SET.has(id) &&
+            (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+          if (isZero) {
+            isActive = false
+          } else {
+            const m = operatorMorale[id]
+            isActive = m === undefined || m > 0
+          }
+        }
+        if (!isActive) continue
+        const idx = count++
+        sOps[idx] = op
+        sOpIds[idx] = id
+        sRoomType[idx] = 5
+        sGroupStart[idx] = groupStart
+        sRoom[idx] = undefined
+        sRate[idx] = controlBaseRate
+        sHasWaaiFu[idx] = 0
+      }
+      for (let k = groupStart; k < count; k++) sGroupEnd[k] = count
+    }
+  }
+  if (facilities.recycle) {
+    const ids = facOps.recycle
+    if (ids !== undefined && ids.length > 0) {
+      const groupStart = count
+      for (let j = 0; j < ids.length; j++) {
+        const rawId = ids[j]!
+        const op = records !== undefined ? (records[rawId] ?? OPERATOR_MAP.get(rawId)) : OPERATOR_MAP.get(rawId)
+        if (op === undefined) continue
+        const id = op.charId
+        let isActive: boolean
+        if (externalActiveIds !== undefined) {
+          isActive = externalActiveIds.has(id)
+        } else {
+          const isZero = zeroLen > 0 &&
+            (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+          if (isZero) {
+            isActive = false
+          } else {
+            const m = operatorMorale[id]
+            isActive = m === undefined || m > 0
+          }
+        }
+        if (!isActive) continue
+        const idx = count++
+        sOps[idx] = op
+        sOpIds[idx] = id
+        sRoomType[idx] = 6
+        sGroupStart[idx] = groupStart
+        sRoom[idx] = undefined
+        sRate[idx] = controlBaseRate
+        sHasWaaiFu[idx] = 0
+      }
+      for (let k = groupStart; k < count; k++) sGroupEnd[k] = count
+    }
+  }
+
+  if (count === 0) return {}
+
+  const hasLingReset = lingIdx !== -1 && hasBuff(sOps[lingIdx]!, 'control_facCostReset[000]')
+  if (hasLingReset) {
+    for (let i = 0; i < activeControlCount; i++) {
+      sReset[i] = isFaction(sOps[i]!, 'sui') ? 1 : 0
+    }
+  }
+
+  let lazyActiveIds: Set<string> | undefined = externalActiveIds
+  const getActiveIds = (): Set<string> => {
+    if (lazyActiveIds === undefined) {
+      lazyActiveIds = new Set<string>()
+      for (let i = 0; i < count; i++) lazyActiveIds.add(sOpIds[i]!)
+    }
+    return lazyActiveIds
+  }
+
+  let lazyMorale: Map<string, number> | undefined = externalMorale
+  const getMorale = (): Map<string, number> => {
+    if (lazyMorale !== undefined) return lazyMorale
+    lazyMorale = new Map<string, number>()
+    const visit = (ids: readonly string[] | undefined, isRecycle: boolean) => {
+      if (ids === undefined) return
+      for (let i = 0; i < ids.length; i++) {
+        const rawId = ids[i]!
+        const op = records !== undefined ? (records[rawId] ?? OPERATOR_MAP.get(rawId)) : OPERATOR_MAP.get(rawId)
+        if (op === undefined) continue
+        const id = op.charId
+        const isZero = zeroLen > 0 &&
+          (isRecycle || SUPPORT_OPERATOR_ID_SET.has(id)) &&
+          (zeroMoraleSet !== null ? zeroMoraleSet.has(id) : zeroIds.includes(id))
+        const initial = isZero ? 0 : (operatorMorale[id] ?? 24)
+        lazyMorale!.set(id, initial <= 0 ? 0 : initial >= 24 ? 24 : initial)
+      }
+    }
+    visit(controlIds, false)
+    for (let r = 0; r < rooms.length; r++) visit(rooms[r]!.operatorIds, false)
+    if (facilities.office) visit(facOps.office, false)
+    if (facilities.reception) visit(facOps.reception, false)
+    if (facilities.recycle) visit(facOps.recycle, true)
+    return lazyMorale
+  }
+
+  let cachedEnthusiasm: number | null = null
+  const getEnthusiasm = (): number => {
+    if (cachedEnthusiasm !== null) return cachedEnthusiasm
+    let val = 0
+    if (tmorisIdx !== -1) val += 10
+    if (mutsumiIdx !== -1) val += 20
+    if (amorisIdx !== -1) val += 10
+    if (dolrisIdx !== -1) {
+      let builtDormCount = 0
+      const dorms = facilities.dormitories
+      for (let i = 0; i < dorms.length; i++) {
+        if (dorms[i]! > 0) builtDormCount++
+      }
+      val += Math.max(0, Math.min(builtDormCount * 5, config.dormitoryOccupantCount))
+    }
+    cachedEnthusiasm = val
+    return val
+  }
+
+  let cachedFireworks: number | null = null
+  const getFireworks = (): number => {
+    if (cachedFireworks !== null) return cachedFireworks
+    cachedFireworks = deriveWorldlyFireworks(config, getActiveIds(), getMorale())
+    return cachedFireworks
+  }
+
+  // Pass 2: generic morale skills
+  for (let i = 0; i < count; i++) {
+    const op = sOps[i]!
+    const compiled = getCompiledMoraleSkills(op)
+    const cLen = compiled.length
+    if (cLen === 0) continue
+    const rt = sRoomType[i]!
+    const gStart = sGroupStart[i]!
+    const gEnd = sGroupEnd[i]!
+    const sourceId = sOpIds[i]!
+    for (let j = 0; j < cLen; j++) {
+      const cs = compiled[j]!
+      if (cs.roomTypeCode !== rt) continue
+      const parsed = cs.parsed
+      if (parsed.isMeetSpdCostChar) {
+        const aIds = getActiveIds()
+        const activePeerIds: string[] = []
+        for (let k = gStart; k < gEnd; k++) {
+          const pid = sOpIds[k]!
+          if (isSupportOperatorWorking(config, pid, aIds)) activePeerIds.push(pid)
+        }
+        if (!supportSkillConditionMatches(cs.skill, sourceId, activePeerIds)) continue
+      }
+      if (parsed.requiresExpRecipe && sRoom[i]?.product !== 'exp') continue
+      if (parsed.isTexasPartner) {
+        const rOpIds = sRoom[i]?.operatorIds
+        let hasTexas = false
+        if (rOpIds !== undefined) {
+          for (let k = 0; k < rOpIds.length; k++) {
+            const rid = rOpIds[k]!
+            const peer = records !== undefined ? (records[rid] ?? OPERATOR_MAP.get(rid)) : OPERATOR_MAP.get(rid)
+            if (peer !== undefined && peer.name === '德克萨斯') {
+              hasTexas = true
+              break
+            }
+          }
+        }
+        if (!hasTexas) continue
+      } else if (parsed.sameRoomPartnerName !== null) {
+        const targetName = parsed.sameRoomPartnerName
+        let found = false
+        for (let k = gStart; k < gEnd; k++) {
+          if (sOps[k]!.name === targetName) { found = true; break }
+        }
+        if (!found) continue
+      } else if (parsed.controlTogetherPartnerName !== null) {
+        const targetName = parsed.controlTogetherPartnerName
+        let found = false
+        for (let k = gStart; k < gEnd; k++) {
+          if (sOps[k]!.name === targetName) { found = true; break }
+        }
+        if (!found) continue
+      }
+      const delta = parsed.consumptionDelta!
+      const scope = parsed.moodScope
+      if (delta > 0 && scope === 'self' && sHasWaaiFu[i] === 1) continue
+      if (scope === 'self') {
+        if (!hasLingReset || i >= activeControlCount || sReset[i] === 0) {
+          sRate[i]! += delta
+        }
+      } else {
+        for (let k = gStart; k < gEnd; k++) {
+          if (scope === 'others' && sOpIds[k] === sourceId) continue
+          if (!hasLingReset || k >= activeControlCount || sReset[k] === 0) {
+            sRate[k]! += delta
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 3: control center custom morale rules
+  if (activeControlCount > 0) {
+    const applyControlDelta = (delta: number) => {
+      if (!hasLingReset) {
+        for (let i = 0; i < activeControlCount; i++) sRate[i]! += delta
+      } else {
+        for (let i = 0; i < activeControlCount; i++) {
+          if (sReset[i] === 0) sRate[i]! += delta
+        }
+      }
+    }
+
+    if (chenIdx !== -1 && hasControlSkillOp(sOps[chenIdx]!, 'control_mp_cost&faction[000]')) {
+      let c = 0
+      for (let i = 0; i < activeControlCount; i++) if (isFaction(sOps[i]!, 'lgd')) c++
+      if (c > 0) applyControlDelta(-c * 0.05)
+    }
+    if (kroos2Idx !== -1 || lava2Idx !== -1 || hbisc2Idx !== -1) {
+      let alterCount = -1
+      const applyAlter = (idx: number) => {
+        if (idx === -1 || !hasControlSkillOp(sOps[idx]!, 'control_mp_cost&faction[900]')) return
+        if (alterCount === -1) {
+          alterCount = 0
+          for (let i = 0; i < activeControlCount; i++) if (isAlter(sOps[i]!)) alterCount++
+        }
+        if (alterCount > 0) applyControlDelta(-alterCount * 0.05)
+      }
+      applyAlter(kroos2Idx)
+      applyAlter(lava2Idx)
+      applyAlter(hbisc2Idx)
+    }
+    if (ashIdx !== -1 || blitzIdx !== -1 || rfrostIdx !== -1 || tachakIdx !== -1) {
+      let r6Count = -1
+      const applyR6 = (idx: number) => {
+        if (idx === -1 || !hasControlSkillOp(sOps[idx]!, 'control_mp_cost&faction[990]')) return
+        if (r6Count === -1) {
+          r6Count = 0
+          for (let i = 0; i < activeControlCount; i++) if (isFaction(sOps[i]!, 'rainbow')) r6Count++
+        }
+        if (r6Count > 0) applyControlDelta(-r6Count * 0.05)
+      }
+      applyR6(ashIdx)
+      applyR6(blitzIdx)
+      applyR6(rfrostIdx)
+      applyR6(tachakIdx)
+    }
+    if (gnosisIdx !== -1 && hasControlSkillOp(sOps[gnosisIdx]!, 'control_mp_cost&faction[030]')) {
+      let c = 0
+      for (let i = 0; i < activeControlCount; i++) if (isFaction(sOps[i]!, 'kjerag', 'karlan')) c++
+      if (c > 0) applyControlDelta(-c * 0.05)
+    }
+    if (pocaIdx !== -1 && hasControlSkillOp(sOps[pocaIdx]!, 'control_mp_cost&faction[020]')) {
+      let c = 0
+      for (let i = 0; i < activeControlCount; i++) if (isFaction(sOps[i]!, 'student')) c++
+      if (c > 0) applyControlDelta(-c * 0.05)
+    }
+    if (hmauIdx !== -1 && hasControlSkillOp(sOps[hmauIdx]!, 'control_mp_cost&faction2[000]')) {
+      let leeCount = 0
+      let leeMask = 0
+      for (let i = 0; i < activeControlCount; i++) {
+        if (isFaction(sOps[i]!, 'lee')) {
+          leeCount++
+          leeMask |= 1 << i
+        }
+      }
+      if (leeCount > 0) {
+        applyControlDelta(-leeCount * 0.05)
+        const leeDelta = -leeCount * 0.2
+        for (let i = 0; i < activeControlCount; i++) {
+          if ((leeMask & (1 << i)) !== 0 && (!hasLingReset || sReset[i] === 0)) {
+            sRate[i]! += leeDelta
+          }
+        }
+      }
+    }
+    if (varkisIdx !== -1) {
+      const varkisId = sOpIds[varkisIdx]!
+      for (let i = 0; i < activeControlCount; i++) {
+        if (sOpIds[i] !== varkisId && isFaction(sOps[i]!, 'sargon')) {
+          if (!hasLingReset || sReset[varkisIdx] === 0) sRate[varkisIdx]! += 0.02
+          break
+        }
+      }
+    }
+    if (theresaIdx !== -1 && amiyaIdx !== -1 && hasBuff(sOps[theresaIdx]!, 'control_mp_cost_double[001]')) {
+      if (!hasLingReset || sReset[theresaIdx] === 0) sRate[theresaIdx]! += -0.1
+      if (!hasLingReset || sReset[amiyaIdx] === 0) sRate[amiyaIdx]! += -0.1
+    }
+    if (chongyueIdx !== -1) {
+      if (!hasLingReset || sReset[chongyueIdx] === 0) sRate[chongyueIdx]! += 0.5
+    }
+    if (sakikoIdx !== -1) {
+      const enthusiasm = getEnthusiasm()
+      if (enthusiasm >= 40 && (!hasLingReset || sReset[sakikoIdx] === 0)) {
+        sRate[sakikoIdx]! += 0.05
+      }
+    }
+    if (mutsumiIdx !== -1) {
+      if (!(sakikoIdx !== -1 && hasBuff(sOps[mutsumiIdx]!, 'control_mp_cost_reset[000]'))) {
+        const enthusiasm = getEnthusiasm()
+        const delta = Math.floor(enthusiasm / 8) * 0.01
+        if (delta && (!hasLingReset || sReset[mutsumiIdx] === 0)) {
+          sRate[mutsumiIdx]! += delta
+        }
+      }
+    }
+    if (sakikoIdx !== -1) {
+      if (dolrisIdx !== -1 && hasBuff(sOps[dolrisIdx]!, 'control_dorm_rec2[000]')) {
+        if (!hasLingReset || sReset[sakikoIdx] === 0) sRate[sakikoIdx]! += -0.1
+      }
+      if (amorisIdx !== -1 && hasBuff(sOps[amorisIdx]!, 'control_mp&meet_spd[000]')) {
+        if (!hasLingReset || sReset[sakikoIdx] === 0) sRate[sakikoIdx]! += 0.05
+      }
+    }
+    if (gladiiaIdx !== -1) {
+      const morale = getMorale()
+      const dormIds = new Set<string>()
+      const dorms = facOps.dormitories
+      for (let i = 0; i < dorms.length; i++) {
+        const dorm = dorms[i]!
+        for (let j = 0; j < dorm.length; j++) dormIds.add(dorm[j]!)
+      }
+      const seenPresent = new Set<string>()
+      let outside = 0
+      let restingCount = 0
+      let full = 0
+      const gZeroSet = zeroLen > 0 ? (zeroMoraleSet ?? new Set(zeroIds)) : null
+      const visitIds = (ids: readonly string[]) => {
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i]!
+          if (seenPresent.has(id)) continue
+          seenPresent.add(id)
+          const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+          if (op === undefined || !isFaction(op, 'abyssal')) continue
+          if (dormIds.has(op.charId)) {
+            restingCount++
+            const m = morale.get(op.charId) ?? (gZeroSet !== null && gZeroSet.has(op.charId) ? 0 : operatorMorale[op.charId] ?? 24)
+            if (m >= 24 - 1e-8) full++
+          } else {
+            outside++
+          }
+        }
+      }
+      for (let i = 0; i < rooms.length; i++) visitIds(rooms[i]!.operatorIds)
+      visitIds(controlIds)
+      for (let i = 0; i < dorms.length; i++) visitIds(dorms[i]!)
+      visitIds(facOps.reception)
+      visitIds(facOps.workshop)
+      visitIds(facOps.office)
+      visitIds(facOps.training)
+      visitIds(recyclingOccupants(config))
+      visitIds(config.efficiencyResources.extraWorkplaceOperatorIds)
+
+      const delta = 0.5 * (outside - restingCount - full)
+      if (!hasLingReset || sReset[gladiiaIdx] === 0) sRate[gladiiaIdx]! += delta
+    }
+  }
+
+  // Pass 4: Chimes & Shu
+  if (chimesIdx !== -1) {
+    const isE2 = hasBuff(sOps[chimesIdx]!, 'trade_cost&bd2[001]')
+    const rate = isE2 ? 0.02 : 0.01
+    const fireworks = getFireworks()
+    const delta = -0.1 - Math.floor(fireworks / 10) * rate
+    const gStart = sGroupStart[chimesIdx]!
+    const gEnd = sGroupEnd[chimesIdx]!
+    for (let k = gStart; k < gEnd; k++) sRate[k]! += delta
+  }
+  if (shuIdx !== -1) {
+    const gStart = sGroupStart[shuIdx]!
+    const gEnd = sGroupEnd[shuIdx]!
+    for (let k = gStart; k < gEnd; k++) sRate[k]! += -0.1
+  }
+
+  // Pass 5: Mlynar / Wisdel / Chongyue global facility recovery
+  if (activeControlCount > 0) {
+    const mlynarActive = mlynarIdx !== -1 && hasBuff(sOps[mlynarIdx]!, 'control_mp_lonely[000]')
+    let mlynarExpansion = 0
+    if (mlynarActive) {
+      let extendedCount = 0
+      for (let i = 0; i < activeControlCount; i++) {
+        const skills = sOps[i]!.skills
+        for (let j = 0; j < skills.length; j++) {
+          const s = skills[j]!
+          if (s.roomType === 'CONTROL' && MLYNAR_EXTENDED_SKILLS.has(s.name)) extendedCount++
+        }
+      }
+      mlynarExpansion = extendedCount * 0.05
+    }
+    let otherFacilityRecovery = 0
+    if (wisdelIdx !== -1 && hasBuff(sOps[wisdelIdx]!, 'control_mp_expand_double[000]')) {
+      const value = theresaIdx !== -1 ? 0.2 : 0.1
+      if (value > otherFacilityRecovery) otherFacilityRecovery = value
+    }
+    if (chongyueIdx !== -1 && hasBuff(sOps[chongyueIdx]!, 'control_mp_bd_cost_expand[000]')) {
+      const fireworks = getFireworks()
+      const value = 0.05 + Math.floor(fireworks / 20) * 0.05
+      if (value > otherFacilityRecovery) otherFacilityRecovery = value
+    }
+    if (mlynarActive || otherFacilityRecovery > 0) {
+      for (let i = activeControlCount; i < count; i++) {
+        const rt = sRoomType[i]!
+        // rt 1..5: manufacture, trading, power, office, reception (excludes control=0 and recycle=6)
+        if (rt < 1 || rt > 5) continue
+        const mlynarRecovery = mlynarActive ? mlynarExpansion + (rt >= 3 ? 0.1 : 0) : 0
+        const recovery = mlynarRecovery >= otherFacilityRecovery ? mlynarRecovery : otherFacilityRecovery
+        if (recovery) sRate[i]! -= recovery
+      }
+    }
+  }
+
+  const rates: Record<string, number> = {}
+  for (let i = 0; i < count; i++) {
+    rates[sOpIds[i]!] = sRate[i]!
+    sOps[i] = undefined
+    sRoom[i] = undefined
+  }
+  return rates
+}
+
 /** Evaluate the currently occupied roster only. Dynamic schedulers use this
  * adapter after each atomic roster change instead of invoking legacy rotation. */
 export function currentMoraleRates(
@@ -744,6 +1434,13 @@ export function currentMoraleRates(
   options?: { includeDetails?: boolean },
 ): CurrentMoraleRates {
   const includeDetails = options?.includeDetails ?? true
+  if (!includeDetails) {
+    return {
+      unquantified: [],
+      rates: computeRatesFast(config),
+      details: {},
+    }
+  }
   const all = assignments(config)
   const zeroIds = config.zeroMoraleOperatorIds
   const zeroLen = zeroIds.length
@@ -789,30 +1486,22 @@ export function currentMoraleRates(
 
 const TOTTER_BOUNDARIES = [20, 16, 12, 8, 4] as const
 const SUI_BOUNDARIES = [12] as const
-const EMPTY_MORALE_BOUNDARIES = [] as const
-
-function boundaryValues(assignment: Assignment): readonly number[] {
-  const id = assignment.operator.charId
-  if (id === 'char_4062_totter') return TOTTER_BOUNDARIES
-  if (id === 'char_2023_ling' || id === 'char_2015_dusk') return SUI_BOUNDARIES
-  return EMPTY_MORALE_BOUNDARIES
-}
+const BOUNDARY_OPERATORS: readonly (readonly [string, readonly number[]])[] = [
+  ['char_4062_totter', TOTTER_BOUNDARIES],
+  ['char_2023_ling', SUI_BOUNDARIES],
+  ['char_2015_dusk', SUI_BOUNDARIES],
+]
 
 function nextBoundaryDuration(
-  all: Assignment[],
-  activeIds: Set<string>,
   morale: Map<string, number>,
   rates: Record<string, number>,
 ) {
   let duration = Number.POSITIVE_INFINITY
-  for (let i = 0; i < all.length; i++) {
-    const assignment = all[i]!
-    const id = assignment.operator.charId
-    if (!activeIds.has(id)) continue
-    const boundaries = boundaryValues(assignment)
-    if (boundaries.length === 0) continue
+  for (let i = 0; i < BOUNDARY_OPERATORS.length; i++) {
+    const [id, boundaries] = BOUNDARY_OPERATORS[i]!
+    const rate = rates[id]
+    if (rate === undefined) continue
     const value = morale.get(id) ?? 0
-    const rate = rates[id] ?? 1
     for (let j = 0; j < boundaries.length; j++) {
       const boundary = boundaries[j]!
       if (rate > 0 && value > boundary + 1e-7) duration = Math.min(duration, (value - boundary) / rate)
@@ -823,20 +1512,15 @@ function nextBoundaryDuration(
 }
 
 function nudgeBoundaryCrossings(
-  all: Assignment[],
-  activeIds: Set<string>,
   morale: Map<string, number>,
   rates: Record<string, number>,
 ) {
   let changed = false
-  for (let i = 0; i < all.length; i++) {
-    const assignment = all[i]!
-    const id = assignment.operator.charId
-    if (!activeIds.has(id)) continue
-    const boundaries = boundaryValues(assignment)
-    if (boundaries.length === 0) continue
+  for (let i = 0; i < BOUNDARY_OPERATORS.length; i++) {
+    const [id, boundaries] = BOUNDARY_OPERATORS[i]!
+    const rate = rates[id]
+    if (rate === undefined) continue
     const value = morale.get(id) ?? 0
-    const rate = rates[id] ?? 1
     for (let j = 0; j < boundaries.length; j++) {
       const boundary = boundaries[j]!
       if (Math.abs(value - boundary) <= 1e-8 && rate !== 0) {
@@ -953,7 +1637,6 @@ export function simulateMorale(
   while (elapsed < totalHours - 1e-9) {
     roster.fillVacancies((id) => (morale.get(id) ?? 0) >= 24 - 1e-8)
     const runtimeConfig = roster.currentConfig()
-    const all = assignments(runtimeConfig)
     const currentActiveIds = activeIds()
     let needsDetails = false
     for (const id of currentActiveIds) {
@@ -962,13 +1645,19 @@ export function simulateMorale(
         break
       }
     }
-    let snapshot = computeRates(runtimeConfig, all, currentActiveIds, getMorale, needsDetails)
-    if (needsDetails) recordSnapshot(snapshot, currentActiveIds)
-    if (nudgeBoundaryCrossings(all, currentActiveIds, morale, snapshot.rates)) {
-      snapshot = computeRates(runtimeConfig, all, currentActiveIds, getMorale, false)
+    let rates: Record<string, number>
+    if (needsDetails) {
+      const all = assignments(runtimeConfig)
+      const snapshot = computeRates(runtimeConfig, all, currentActiveIds, getMorale, true)
+      recordSnapshot(snapshot, currentActiveIds)
+      rates = snapshot.rates
+    } else {
+      rates = computeRatesFast(runtimeConfig, currentActiveIds, morale)
     }
-    const rates = snapshot.rates
-    let duration = Math.min(totalHours - elapsed, nextBoundaryDuration(all, currentActiveIds, morale, rates))
+    if (nudgeBoundaryCrossings(morale, rates)) {
+      rates = computeRatesFast(runtimeConfig, currentActiveIds, morale)
+    }
+    let duration = Math.min(totalHours - elapsed, nextBoundaryDuration(morale, rates))
     for (const id of currentActiveIds) {
       if (!morale.has(id)) continue
       const rate = rates[id] ?? 1
@@ -1001,7 +1690,7 @@ export function simulateMorale(
       const rooms = runtimeConfig.rooms
       for (let i = 0; i < rooms.length; i++) {
         const room = rooms[i]!
-        const eff = evaluateOperators(room, runtimeConfig, currentActiveIds, morale, globalContext).efficiencyPercent
+        const eff = evaluateOperators(room, runtimeConfig, currentActiveIds, morale, globalContext, undefined, NO_DETAILS_OPT).efficiencyPercent
         efficiencyTotals[room.id] = (efficiencyTotals[room.id] ?? 0) + eff * measuredDuration
         if (room.type === 'power') {
           powerSum = powerSum + eff - 100

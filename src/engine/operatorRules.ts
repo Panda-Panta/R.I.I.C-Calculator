@@ -331,6 +331,21 @@ function directManufactureBonusParsed(parsed: ParsedSkillRule, room: OutputRoom)
   return parsed.directManufactureCommonVal
 }
 
+function facilityCountManufactureBonusValue(
+  parsed: ParsedSkillRule,
+  room: OutputRoom,
+  context: RiicGlobalContext,
+): number | null {
+  if (parsed.powerStationMultiplier !== null) {
+    return context.effectivePowerStations.count * parsed.powerStationMultiplier
+  }
+  if (parsed.tradeStationMultiplier !== null) {
+    if (parsed.tradeStationGoldOnly && room.product !== 'gold') return 0
+    return context.tradeStationCount * parsed.tradeStationMultiplier
+  }
+  return null
+}
+
 function facilityCountManufactureBonusParsed(
   parsed: ParsedSkillRule,
   room: OutputRoom,
@@ -413,8 +428,18 @@ interface ControlGlobalBonusResult {
   bonus: number
   details: string[]
   unquantifiedSkills: string[]
-  operatorBonuses: Map<string, OperatorBonusItem[]>
+  operatorBonuses: Map<string, OperatorBonusItem[]> | null
+  operatorBonusSums: Map<string, number> | null
   roomBonuses: RoomBonusItem[]
+}
+
+const EMPTY_CONTROL_RESULT: ControlGlobalBonusResult = {
+  bonus: 0,
+  details: [],
+  unquantifiedSkills: [],
+  operatorBonuses: null,
+  operatorBonusSums: null,
+  roomBonuses: [],
 }
 
 function controlGlobalBonus(
@@ -424,13 +449,15 @@ function controlGlobalBonus(
   roomOperators: readonly OperatorRecord[],
   controlOperators: readonly OperatorRecord[],
   hasRoomAutomation: boolean,
+  includeDetails: boolean,
   activeOperatorIds?: Set<string>,
   context?: RiicGlobalContext,
 ): ControlGlobalBonusResult {
   let bonus = 0
   const details: string[] = []
   const unquantifiedSkills: string[] = []
-  const operatorBonuses = new Map<string, OperatorBonusItem[]>()
+  let operatorBonuses: Map<string, OperatorBonusItem[]> | null = null
+  let operatorBonusSums: Map<string, number> | null = null
   const roomBonuses: RoomBonusItem[] = []
 
   let cachedEnthusiasm: number | null = null
@@ -449,6 +476,7 @@ function controlGlobalBonus(
   }
 
   const pushOpBonus = (charId: string, item: OperatorBonusItem) => {
+    if (operatorBonuses === null) operatorBonuses = new Map<string, OperatorBonusItem[]>()
     let list = operatorBonuses.get(charId)
     if (list === undefined) {
       list = [item]
@@ -456,6 +484,11 @@ function controlGlobalBonus(
     } else {
       list.push(item)
     }
+  }
+
+  const addOpBonusSum = (charId: string, value: number) => {
+    if (operatorBonusSums === null) operatorBonusSums = new Map<string, number>()
+    operatorBonusSums.set(charId, (operatorBonusSums.get(charId) ?? 0) + value)
   }
 
   if (room.type === 'manufacture') {
@@ -470,12 +503,14 @@ function controlGlobalBonus(
 
     if (staticManufacture.value > 0) {
       bonus += staticManufacture.value
-      details.push(...staticManufacture.details)
-      roomBonuses.push({
-        source: `控制中枢：全局制造 +${staticManufacture.value}%（同类取最高）`,
-        value: staticManufacture.value,
-        detail: '同类取最高',
-      })
+      if (includeDetails) {
+        details.push(...staticManufacture.details)
+        roomBonuses.push({
+          source: `控制中枢：全局制造 +${staticManufacture.value}%（同类取最高）`,
+          value: staticManufacture.value,
+          detail: '同类取最高',
+        })
+      }
     }
     if (staticManufacture.unquantifiedSkills.length) {
       unquantifiedSkills.push(...staticManufacture.unquantifiedSkills)
@@ -505,19 +540,27 @@ function controlGlobalBonus(
       if (!hasFlametail && op.name === '焰尾' && hasBuff(op, 'control_mp_psk[000]')) hasFlametail = true
     }
 
-    if (hasJesca2) {
-      const blacksteelOps: OperatorRecord[] = []
-      for (let i = 0; i < roomOperators.length; i++) {
-        const op = roomOperators[i]!
-        if (matchesRiicIdentity(op, 'groupId', 'blacksteel')) blacksteelOps.push(op)
-      }
-      if (blacksteelOps.length) {
-        const value = blacksteelOps.length * 5
-        bonus += value
-        details.push(`涤火杰西卡·老友相聚：黑钢干员 ${blacksteelOps.length} 人，+${value}%`)
-        for (let i = 0; i < blacksteelOps.length; i++) {
-          pushOpBonus(blacksteelOps[i]!.charId, { name: '涤火杰西卡·老友相聚', value: 5, detail: '黑钢干员制造联动' })
+    if (hasJesca2 && roomOperators.length > 0) {
+      if (includeDetails) {
+        const blacksteelOps: OperatorRecord[] = []
+        for (let i = 0; i < roomOperators.length; i++) {
+          const op = roomOperators[i]!
+          if (matchesRiicIdentity(op, 'groupId', 'blacksteel')) blacksteelOps.push(op)
         }
+        if (blacksteelOps.length) {
+          const value = blacksteelOps.length * 5
+          bonus += value
+          details.push(`涤火杰西卡·老友相聚：黑钢干员 ${blacksteelOps.length} 人，+${value}%`)
+          for (let i = 0; i < blacksteelOps.length; i++) {
+            pushOpBonus(blacksteelOps[i]!.charId, { name: '涤火杰西卡·老友相聚', value: 5, detail: '黑钢干员制造联动' })
+          }
+        }
+      } else {
+        let count = 0
+        for (let i = 0; i < roomOperators.length; i++) {
+          if (matchesRiicIdentity(roomOperators[i]!, 'groupId', 'blacksteel')) count++
+        }
+        if (count > 0) bonus += count * 5
       }
     }
 
@@ -525,12 +568,14 @@ function controlGlobalBonus(
       const enthusiasm = getEnthusiasm()
       const sakikoBonus = (hasBuff(sakikoOp!, 'control_prod_bd_spd[010]') ? 1 : 0.5) * (1 + Math.floor(enthusiasm / 20))
       bonus += sakikoBonus
-      details.push(`丰川祥子·丰富工作经验：贵金属生产力 +${sakikoBonus}%（热情值 ${enthusiasm}）`)
-      roomBonuses.push({
-        source: '丰川祥子·丰富工作经验',
-        value: sakikoBonus,
-        detail: `贵金属生产力 +${sakikoBonus}%（热情值 ${enthusiasm}）`,
-      })
+      if (includeDetails) {
+        details.push(`丰川祥子·丰富工作经验：贵金属生产力 +${sakikoBonus}%（热情值 ${enthusiasm}）`)
+        roomBonuses.push({
+          source: '丰川祥子·丰富工作经验',
+          value: sakikoBonus,
+          detail: `贵金属生产力 +${sakikoBonus}%（热情值 ${enthusiasm}）`,
+        })
+      }
     }
 
     let wildMane: OperatorRecord | undefined
@@ -556,37 +601,51 @@ function controlGlobalBonus(
       }
       if (justiceKnightActive) {
         bonus += 5
-        details.push('正义骑士号·“滴滴，启动！”：野鬃 +5%')
-        pushOpBonus(wildMane.charId, { name: '正义骑士号·“滴滴，启动！”', value: 5, detail: '野鬃 +5%' })
-      }
-    }
-
-    if (hasViviana) {
-      const knightOps: OperatorRecord[] = []
-      for (let i = 0; i < roomOperators.length; i++) {
-        const op = roomOperators[i]!
-        if (hasRiicTag(op, 'knight')) knightOps.push(op)
-      }
-      if (knightOps.length) {
-        const value = knightOps.length * 7
-        bonus += value
-        details.push(`薇薇安娜·烛骑士微光：骑士干员 +${value}%`)
-        for (let i = 0; i < knightOps.length; i++) {
-          pushOpBonus(knightOps[i]!.charId, { name: '薇薇安娜·烛骑士微光', value: 7, detail: '骑士干员制造联动' })
+        if (includeDetails) {
+          details.push('正义骑士号·“滴滴，启动！”：野鬃 +5%')
+          pushOpBonus(wildMane.charId, { name: '正义骑士号·“滴滴，启动！”', value: 5, detail: '野鬃 +5%' })
         }
       }
     }
 
-    if (gladiiaSkill !== undefined && !hasRoomAutomation) {
+    if (hasViviana && roomOperators.length > 0) {
+      if (includeDetails) {
+        const knightOps: OperatorRecord[] = []
+        for (let i = 0; i < roomOperators.length; i++) {
+          const op = roomOperators[i]!
+          if (hasRiicTag(op, 'knight')) knightOps.push(op)
+        }
+        if (knightOps.length) {
+          const value = knightOps.length * 7
+          bonus += value
+          details.push(`薇薇安娜·烛骑士微光：骑士干员 +${value}%`)
+          for (let i = 0; i < knightOps.length; i++) {
+            pushOpBonus(knightOps[i]!.charId, { name: '薇薇安娜·烛骑士微光', value: 7, detail: '骑士干员制造联动' })
+          }
+        }
+      } else {
+        let count = 0
+        for (let i = 0; i < roomOperators.length; i++) {
+          if (hasRiicTag(roomOperators[i]!, 'knight')) count++
+        }
+        if (count > 0) bonus += count * 7
+      }
+    }
+
+    if (gladiiaSkill !== undefined && !hasRoomAutomation && allRoomOperators.length > 0) {
       // cc.c.abyssal2_2 and 2_3: physical manufacturing residents receive this
       // external grant even at zero morale; their staffing and own skills remain
       // inactive. Automation wins; the stage cap is 45%/90%, and Waai Fu cannot copy it.
-      const abyssalInRoom: OperatorRecord[] = []
+      const abyssalInRoom: OperatorRecord[] | null = includeDetails ? [] : null
+      let abyssalInRoomCount = 0
       for (let i = 0; i < allRoomOperators.length; i++) {
         const op = allRoomOperators[i]!
-        if (matchesRiicIdentity(op, 'groupId', 'abyssal')) abyssalInRoom.push(op)
+        if (matchesRiicIdentity(op, 'groupId', 'abyssal')) {
+          abyssalInRoomCount++
+          if (abyssalInRoom !== null) abyssalInRoom.push(op)
+        }
       }
-      if (abyssalInRoom.length > 0) {
+      if (abyssalInRoomCount > 0) {
         const multiplier = gladiiaSkill.buffId === 'control_mp_aegir2[010]' ? 10 : 5
         const stationCap = multiplier === 10 ? 90 : 45
         const manufacturingAbyssalIds = new Set<string>()
@@ -604,41 +663,51 @@ function controlGlobalBonus(
           }
         }
         const manufacturingAbyssalCount = manufacturingAbyssalIds.size
-        const value = Math.min(stationCap, manufacturingAbyssalCount * abyssalInRoom.length * multiplier)
+        const value = Math.min(stationCap, manufacturingAbyssalCount * abyssalInRoomCount * multiplier)
         if (value > 0) {
           bonus += value
-          const perBeneficiaryValue = value / abyssalInRoom.length
-          details.push(
-            abyssalInRoom.length > 1
-              ? `歌蕾蒂娅·集群狩猎：深海猎人制造联动 ${abyssalInRoom.length} 人，+${value}%（每人 +${perBeneficiaryValue}%）`
-              : `歌蕾蒂娅·集群狩猎：深海猎人制造联动 +${value}%`,
-          )
-          for (let i = 0; i < abyssalInRoom.length; i++) {
-            pushOpBonus(abyssalInRoom[i]!.charId, {
-              name: '歌蕾蒂娅·集群狩猎',
-              value: perBeneficiaryValue,
-              detail: `制造站内共 ${manufacturingAbyssalCount} 名深海猎人，单站最高${stationCap}%`,
-            })
+          if (includeDetails && abyssalInRoom !== null) {
+            const perBeneficiaryValue = value / abyssalInRoomCount
+            details.push(
+              abyssalInRoomCount > 1
+                ? `歌蕾蒂娅·集群狩猎：深海猎人制造联动 ${abyssalInRoomCount} 人，+${value}%（每人 +${perBeneficiaryValue}%）`
+                : `歌蕾蒂娅·集群狩猎：深海猎人制造联动 +${value}%`,
+            )
+            for (let i = 0; i < abyssalInRoomCount; i++) {
+              pushOpBonus(abyssalInRoom[i]!.charId, {
+                name: '歌蕾蒂娅·集群狩猎',
+                value: perBeneficiaryValue,
+                detail: `制造站内共 ${manufacturingAbyssalCount} 名深海猎人，单站最高${stationCap}%`,
+              })
+            }
           }
         }
       }
     }
 
-    if (hasFlametail) {
-      const pinusOps: OperatorRecord[] = []
-      for (let i = 0; i < roomOperators.length; i++) {
-        const op = roomOperators[i]!
-        if (matchesRiicIdentity(op, 'groupId', 'pinus')) pinusOps.push(op)
-      }
-      if (pinusOps.length) {
-        const val = room.product === 'exp' ? 10 : room.product === 'gold' ? -10 : 0
-        const value = pinusOps.length * val
-        bonus += value
-        if (value) {
-          details.push(`焰尾·红松的骑士：${value > 0 ? '+' : ''}${value}%`)
-          for (let i = 0; i < pinusOps.length; i++) {
-            pushOpBonus(pinusOps[i]!.charId, { name: '焰尾·红松的骑士', value: val, detail: '红松骑士制造联动' })
+    if (hasFlametail && roomOperators.length > 0) {
+      const val = room.product === 'exp' ? 10 : room.product === 'gold' ? -10 : 0
+      if (val !== 0) {
+        if (includeDetails) {
+          const pinusOps: OperatorRecord[] = []
+          for (let i = 0; i < roomOperators.length; i++) {
+            const op = roomOperators[i]!
+            if (matchesRiicIdentity(op, 'groupId', 'pinus')) pinusOps.push(op)
           }
+          if (pinusOps.length) {
+            const value = pinusOps.length * val
+            bonus += value
+            details.push(`焰尾·红松的骑士：${value > 0 ? '+' : ''}${value}%`)
+            for (let i = 0; i < pinusOps.length; i++) {
+              pushOpBonus(pinusOps[i]!.charId, { name: '焰尾·红松的骑士', value: val, detail: '红松骑士制造联动' })
+            }
+          }
+        } else {
+          let count = 0
+          for (let i = 0; i < roomOperators.length; i++) {
+            if (matchesRiicIdentity(roomOperators[i]!, 'groupId', 'pinus')) count++
+          }
+          if (count > 0) bonus += count * val
         }
       }
     }
@@ -693,67 +762,84 @@ function controlGlobalBonus(
     }
     if (staticMax) {
       bonus += staticMax
-      details.push(`控制中枢：全局贸易 +${staticMax}%（同类取最高）`)
-      roomBonuses.push({
-        source: '控制中枢：全局贸易',
-        value: staticMax,
-        detail: '同类取最高',
-      })
+      if (includeDetails) {
+        details.push(`控制中枢：全局贸易 +${staticMax}%（同类取最高）`)
+        roomBonuses.push({
+          source: '控制中枢：全局贸易',
+          value: staticMax,
+          detail: '同类取最高',
+        })
+      }
     }
-    if (hasDelphine) {
+    if (hasDelphine && roomOperators.length > 0) {
       for (let i = 0; i < roomOperators.length; i++) {
         const op = roomOperators[i]!
         if (matchesRiicIdentity(op, 'groupId', 'glasgow')) {
           bonus += 10
-          pushOpBonus(op.charId, { name: '戴菲恩·运筹好手', value: 10 })
-          details.push('戴菲恩·运筹好手：' + op.name + ' +10%')
+          if (includeDetails) {
+            pushOpBonus(op.charId, { name: '戴菲恩·运筹好手', value: 10 })
+            details.push('戴菲恩·运筹好手：' + op.name + ' +10%')
+          } else {
+            addOpBonusSum(op.charId, 10)
+          }
         }
       }
     }
-    if (hasSilverAshAlter) {
+    if (hasSilverAshAlter && roomOperators.length >= 3) {
       let kjeragCount = 0
       for (let i = 0; i < roomOperators.length; i++) {
         if (matchesRiicIdentity(roomOperators[i]!, 'nationId', 'kjerag')) kjeragCount++
       }
       if (kjeragCount >= 3) {
         bonus += 10
-        roomBonuses.push({ source: '凛御银灰·商业版图', value: 10 })
-        details.push('凛御银灰·商业版图：本贸易站3名谢拉格干员 +10%')
-      }
-    }
-    if (hasUmiri) {
-      const siracusaOps: OperatorRecord[] = []
-      for (let i = 0; i < roomOperators.length; i++) {
-        const op = roomOperators[i]!
-        if (matchesRiicIdentity(op, 'nationId', 'siracusa')) siracusaOps.push(op)
-      }
-      if (siracusaOps.length) {
-        const value = siracusaOps.length * 5
-        bonus += value
-        details.push(`八幡海铃·商路开拓：叙拉古干员 ${siracusaOps.length} 人，+${value}%`)
-        for (let i = 0; i < siracusaOps.length; i++) {
-          pushOpBonus(siracusaOps[i]!.charId, { name: '八幡海铃·商路开拓', value: 5, detail: '叙拉古干员贸易联动' })
+        if (includeDetails) {
+          roomBonuses.push({ source: '凛御银灰·商业版图', value: 10 })
+          details.push('凛御银灰·商业版图：本贸易站3名谢拉格干员 +10%')
         }
       }
     }
-    if (hasGnosis) {
-      const kjeragOps: OperatorRecord[] = []
+    if (hasUmiri && roomOperators.length > 0) {
+      if (includeDetails) {
+        const siracusaOps: OperatorRecord[] = []
+        for (let i = 0; i < roomOperators.length; i++) {
+          const op = roomOperators[i]!
+          if (matchesRiicIdentity(op, 'nationId', 'siracusa')) siracusaOps.push(op)
+        }
+        if (siracusaOps.length) {
+          const value = siracusaOps.length * 5
+          bonus += value
+          details.push(`八幡海铃·商路开拓：叙拉古干员 ${siracusaOps.length} 人，+${value}%`)
+          for (let i = 0; i < siracusaOps.length; i++) {
+            pushOpBonus(siracusaOps[i]!.charId, { name: '八幡海铃·商路开拓', value: 5, detail: '叙拉古干员贸易联动' })
+          }
+        }
+      } else {
+        for (let i = 0; i < roomOperators.length; i++) {
+          const op = roomOperators[i]!
+          if (matchesRiicIdentity(op, 'nationId', 'siracusa')) {
+            bonus += 5
+            addOpBonusSum(op.charId, 5)
+          }
+        }
+      }
+    }
+    if (hasGnosis && roomOperators.length > 0) {
       for (let i = 0; i < roomOperators.length; i++) {
         const op = roomOperators[i]!
-        if (matchesRiicIdentity(op, 'nationId', 'kjerag')) kjeragOps.push(op)
-      }
-      if (kjeragOps.length) {
-        bonus -= kjeragOps.length * 15
-        for (let i = 0; i < kjeragOps.length; i++) {
-          const op = kjeragOps[i]!
-          details.push(`灵知·精密计算：${op.name} -15%（订单上限 +6）`)
-          pushOpBonus(op.charId, { name: '灵知·精密计算', value: -15, detail: '谢拉格干员订单获取效率 -15%' })
+        if (matchesRiicIdentity(op, 'nationId', 'kjerag')) {
+          bonus -= 15
+          if (includeDetails) {
+            details.push(`灵知·精密计算：${op.name} -15%（订单上限 +6）`)
+            pushOpBonus(op.charId, { name: '灵知·精密计算', value: -15, detail: '谢拉格干员订单获取效率 -15%' })
+          } else {
+            addOpBonusSum(op.charId, -15)
+          }
         }
       }
     }
   }
 
-  return { bonus, details, unquantifiedSkills, operatorBonuses, roomBonuses }
+  return { bonus, details, unquantifiedSkills, operatorBonuses, operatorBonusSums, roomBonuses }
 }
 
 /** Exposes the existing warehouse-capacity rule for event timelines without changing efficiency evaluation. */
@@ -803,22 +889,145 @@ export function evaluateOperators(
   moraleValues?: Map<string, number>,
   preparedContext?: RiicGlobalContext,
   timeContext?: TimeContext,
+  options?: { includeDetails?: boolean },
 ): OperatorEfficiencyResult {
+  const includeDetails = options?.includeDetails ?? true
+  const roomOpIds = room.operatorIds
+  const records = config.operatorRecords
+  const controlIds = config.controlOperatorIds
+
+  // Fast-path for empty rooms: skip all operator loops & global context construction.
+  if (roomOpIds.length === 0) {
+    let skillBonus = room.skillBonus
+    const details: string[] = []
+    const unquantifiedSkills: string[] = []
+    const roomContributions: RoomBonusItem[] = []
+    if (includeDetails && room.skillBonus) {
+      details.push(`手动修正：${room.skillBonus > 0 ? '+' : ''}${room.skillBonus}%`)
+    }
+    if (room.type === 'manufacture') {
+      if (controlIds.length > 0) {
+        if (preparedContext !== undefined) {
+          if (preparedContext.centralManufactureBonus > 0) {
+            skillBonus += preparedContext.centralManufactureBonus
+            if (includeDetails) {
+              details.push(...preparedContext.centralManufactureDetails)
+              roomContributions.push({
+                source: `控制中枢：全局制造 +${preparedContext.centralManufactureBonus}%（同类取最高）`,
+                value: preparedContext.centralManufactureBonus,
+                detail: '同类取最高',
+              })
+            }
+          }
+          if (preparedContext.unquantifiedControlSkills.length > 0) {
+            unquantifiedSkills.push(...preparedContext.unquantifiedControlSkills)
+          }
+        } else {
+          const staticManufacture = deriveCentralManufactureBonus(config, activeOperatorIds)
+          if (staticManufacture.value > 0) {
+            skillBonus += staticManufacture.value
+            if (includeDetails) {
+              details.push(...staticManufacture.details)
+              roomContributions.push({
+                source: `控制中枢：全局制造 +${staticManufacture.value}%（同类取最高）`,
+                value: staticManufacture.value,
+                detail: '同类取最高',
+              })
+            }
+          }
+          if (staticManufacture.unquantifiedSkills.length > 0) {
+            unquantifiedSkills.push(...staticManufacture.unquantifiedSkills)
+          }
+        }
+        if (room.product === 'gold') {
+          let sakikoOp: OperatorRecord | undefined
+          let enthusiasm = 0
+          for (let i = 0; i < controlIds.length; i++) {
+            const id = controlIds[i]!
+            if (!activeInContext(id, config, activeOperatorIds)) continue
+            if (id === 'char_4182_oblvns') {
+              sakikoOp = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+            } else if (id === 'char_4186_tmoris') enthusiasm += 10
+            else if (id === 'char_4183_mortis') enthusiasm += 20
+            else if (id === 'char_4185_amoris') enthusiasm += 10
+            else if (id === 'char_4184_dolris') enthusiasm += config.dormitoryOccupantCount
+          }
+          if (sakikoOp !== undefined) {
+            const sakikoBonus = (hasBuff(sakikoOp, 'control_prod_bd_spd[010]') ? 1 : 0.5) * (1 + Math.floor(enthusiasm / 20))
+            skillBonus += sakikoBonus
+            if (includeDetails) {
+              details.push(`丰川祥子·丰富工作经验：贵金属生产力 +${sakikoBonus}%（热情值 ${enthusiasm}）`)
+              roomContributions.push({
+                source: '丰川祥子·丰富工作经验',
+                value: sakikoBonus,
+                detail: `贵金属生产力 +${sakikoBonus}%（热情值 ${enthusiasm}）`,
+              })
+            }
+          }
+        }
+      }
+    } else if (room.type === 'trading') {
+      if (controlIds.length > 0) {
+        const controlOps: OperatorRecord[] = []
+        for (let i = 0; i < controlIds.length; i++) {
+          const id = controlIds[i]!
+          if (!activeInContext(id, config, activeOperatorIds)) continue
+          const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+          if (op !== undefined) controlOps.push(op)
+        }
+        if (controlOps.length > 0) {
+          const global = controlGlobalBonus(room, config, [], [], controlOps, false, includeDetails, activeOperatorIds, preparedContext)
+          skillBonus += global.bonus
+          if (includeDetails) {
+            if (global.details.length) details.push(...global.details)
+            if (global.roomBonuses.length) roomContributions.push(...global.roomBonuses)
+          }
+          if (global.unquantifiedSkills.length) unquantifiedSkills.push(...global.unquantifiedSkills)
+        }
+      }
+      if (includeDetails && room.specialOrder === 'shiftRun') {
+        details.push(
+          room.level >= 3
+            ? '跑单：订单生成前换入但书·β与龙舌兰·β，生成后恢复原班组'
+            : '跑单：订单生成前换入但书·β，生成后恢复原班组',
+        )
+      }
+    }
+    if (includeDetails && room.skillBonus) {
+      roomContributions.push({ source: '手动修正', value: room.skillBonus })
+    }
+    return {
+      efficiencyPercent: 100 + skillBonus,
+      staffBonus: 0,
+      skillBonus,
+      operatorNames: [],
+      details,
+      unquantifiedSkills,
+      quality: room.quality,
+      specialOrder: room.specialOrder,
+      operatorContributions: [],
+      roomContributions,
+    }
+  }
+
   const operators: OperatorRecord[] = []
   const activeOperators: OperatorRecord[] = []
   const exhaustedOperators: OperatorRecord[] = []
-  const operatorNames = new Set<string>()
+  const isPower = room.type === 'power'
+  const isManufacture = room.type === 'manufacture'
+  const isTrading = room.type === 'trading'
+  const operatorNames = isPower ? null : new Set<string>()
   let automationOperators: Set<string> | null = null
 
-  const roomOpIds = room.operatorIds
   for (let i = 0; i < roomOpIds.length; i++) {
-    const op = operatorFor(config, roomOpIds[i]!)
+    const id = roomOpIds[i]!
+    const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
     if (op === undefined) continue
     operators.push(op)
     if (activeInContext(op.charId, config, activeOperatorIds)) {
       activeOperators.push(op)
-      operatorNames.add(op.name)
-      if (hasAutomationSkill(op)) {
+      if (operatorNames !== null) operatorNames.add(op.name)
+      if (isManufacture && hasAutomationSkill(op)) {
         if (automationOperators === null) automationOperators = new Set<string>()
         automationOperators.add(op.charId)
       }
@@ -827,9 +1036,9 @@ export function evaluateOperators(
     }
   }
 
-  let presentOperatorNames: ReadonlySet<string> = operatorNames
-  if (room.type === 'trading' && exhaustedOperators.length > 0) {
-    const allNames = new Set<string>(operatorNames)
+  let presentOperatorNames: ReadonlySet<string> | undefined = operatorNames ?? undefined
+  if (isTrading && exhaustedOperators.length > 0) {
+    const allNames = new Set<string>(operatorNames!)
     for (let i = 0; i < exhaustedOperators.length; i++) allNames.add(exhaustedOperators[i]!.name)
     presentOperatorNames = allNames
   }
@@ -837,35 +1046,39 @@ export function evaluateOperators(
   const details: string[] = []
   const unquantifiedSkills: string[] = []
   const staffCount = activeOperators.length
-  const staffBonus = staffCount * (room.type === 'power' ? 5 : 1)
+  const staffBonus = staffCount * (isPower ? 5 : 1)
   let skillBonus = room.skillBonus
   const globalContext = preparedContext ?? buildRiicGlobalContext(config, activeOperatorIds, moraleValues)
 
-  // Compute active control operators ONCE (reused by controlGlobalBonus and trading order-limit rules).
-  const controlOps: OperatorRecord[] = []
-  const controlIds = config.controlOperatorIds
-  for (let i = 0; i < controlIds.length; i++) {
-    const id = controlIds[i]!
-    if (!activeInContext(id, config, activeOperatorIds)) continue
-    const op = operatorFor(config, id)
-    if (op !== undefined) controlOps.push(op)
+  // Compute active control operators ONCE (not needed for power rooms).
+  let controlOps: OperatorRecord[] = []
+  if (!isPower && controlIds.length > 0) {
+    for (let i = 0; i < controlIds.length; i++) {
+      const id = controlIds[i]!
+      if (!activeInContext(id, config, activeOperatorIds)) continue
+      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+      if (op !== undefined) controlOps.push(op)
+    }
   }
 
   const hasAutomation = automationOperators !== null && automationOperators.size > 0
-  const global = controlGlobalBonus(
-    room,
-    config,
-    operators,
-    activeOperators,
-    controlOps,
-    hasAutomation,
-    activeOperatorIds,
-    globalContext,
-  )
+  const global = isPower
+    ? EMPTY_CONTROL_RESULT
+    : controlGlobalBonus(
+        room,
+        config,
+        operators,
+        activeOperators,
+        controlOps,
+        hasAutomation,
+        includeDetails,
+        activeOperatorIds,
+        globalContext,
+      )
 
   let cachedClassCounts: SkillClassCounts | null = null
   const getClassCounts = (): SkillClassCounts | null => {
-    if (room.type !== 'manufacture') return null
+    if (!isManufacture) return null
     if (cachedClassCounts === null) cachedClassCounts = roomClassCounts(activeOperators)
     return cachedClassCounts
   }
@@ -873,7 +1086,7 @@ export function evaluateOperators(
   let cachedWarehouseCapacity: number | null = null
   const getWarehouseCapacity = (): number => {
     if (cachedWarehouseCapacity !== null) return cachedWarehouseCapacity
-    if (room.type !== 'manufacture') return 0
+    if (!isManufacture) return 0
     let total = 0
     for (let i = 0; i < activeOperators.length; i++) {
       const operator = activeOperators[i]!
@@ -917,7 +1130,7 @@ export function evaluateOperators(
   let cachedRoomOrderLimitIncrease: number | null = null
   const getRoomOrderLimitIncrease = (): number => {
     if (cachedRoomOrderLimitIncrease !== null) return cachedRoomOrderLimitIncrease
-    if (room.type !== 'trading') return 0
+    if (!isTrading) return 0
     const { gnosisInControl, wisdelOrderLimitBonus } = getTradingControlMeta()
     let sum = 0
     for (let i = 0; i < activeOperators.length; i++) {
@@ -946,7 +1159,7 @@ export function evaluateOperators(
   const worldlyFireworks = globalContext.worldlyFireworks
 
   let shamareActive = false
-  if (room.type === 'trading') {
+  if (isTrading) {
     for (let i = 0; i < activeOperators.length; i++) {
       if (hasBuff(activeOperators[i]!, 'trade_ord_vodfox[000]')) {
         shamareActive = true
@@ -969,25 +1182,27 @@ export function evaluateOperators(
   // The copy skill itself is deferred until every colleague has been evaluated.
   let waaiFuCopyableBonus = 0
 
-  if (operators.length) {
-    details.push(`进驻基础：${operators.length} 人，+${staffBonus}%`)
-    if (exhaustedOperators.length) {
-      details.push(`0 心情：进驻基础及自身技能失效：${exhaustedOperators.map((operator) => operator.name).join('、')}`)
+  if (includeDetails) {
+    if (operators.length) {
+      details.push(`进驻基础：${operators.length} 人，+${staffBonus}%`)
+      if (exhaustedOperators.length) {
+        details.push(`0 心情：进驻基础及自身技能失效：${exhaustedOperators.map((operator) => operator.name).join('、')}`)
+      }
+      if (hasAutomation) {
+        details.push('自动化：仅清零其他干员的技能生产力，不影响每人 1% 进驻基础')
+      }
     }
-    if (hasAutomation) {
-      details.push('自动化：仅清零其他干员的技能生产力，不影响每人 1% 进驻基础')
-    }
+    if (room.skillBonus) details.push(`手动修正：${room.skillBonus > 0 ? '+' : ''}${room.skillBonus}%`)
   }
-  if (room.skillBonus) details.push(`手动修正：${room.skillBonus > 0 ? '+' : ''}${room.skillBonus}%`)
 
   const operatorContributions: OperatorContribution[] = []
-  const roomContributions: RoomBonusItem[] = [...global.roomBonuses]
-  if (room.skillBonus) {
+  const roomContributions: RoomBonusItem[] = includeDetails ? [...global.roomBonuses] : []
+  if (includeDetails && room.skillBonus) {
     roomContributions.push({ source: '手动修正', value: room.skillBonus })
   }
 
   const targetRoomType = GAME_ROOM_TYPES[room.type]
-  const tradeConditionalContext: TradeConditionalContext | null = room.type === 'trading'
+  const tradeConditionalContext: TradeConditionalContext | null = isTrading
     ? {
         config,
         roomOperators: activeOperators,
@@ -1010,7 +1225,7 @@ export function evaluateOperators(
       for (let j = 0; j < opIds.length; j++) {
         const id = opIds[j]!
         if (!activeInContext(id, config, activeOperatorIds)) continue
-        const op = operatorFor(config, id)
+        const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
         if (op !== undefined) result.push(op)
       }
     }
@@ -1018,12 +1233,17 @@ export function evaluateOperators(
     return result
   }
 
+  // Lightweight per-active-operator totals for trading (used by Jaye & Snowsant when !includeDetails).
+  const activeOpSkillTotals: number[] | null = isTrading && !includeDetails
+    ? new Array<number>(activeOperators.length)
+    : null
+  let activeOpOrderLimitDerived: number[] | null = null
+
   for (let oi = 0; oi < activeOperators.length; oi++) {
     const operator = activeOperators[oi]!
     const skills = operator.skills
-    const opItems: OperatorBonusItem[] = []
-    const opStaff = room.type === 'power' ? 5 : 1
-    opItems.push({ name: '进驻基础', value: opStaff })
+    const opStaff = isPower ? 5 : 1
+    const opItems: OperatorBonusItem[] | null = includeDetails ? [{ name: '进驻基础', value: opStaff }] : null
     let opSkillTotal = 0
 
     for (let si = 0; si < skills.length; si++) {
@@ -1035,7 +1255,7 @@ export function evaluateOperators(
       let facilityBased = false
       let facilityDetail = ''
 
-      if (room.type === 'manufacture') {
+      if (isManufacture) {
         const morale = moraleValues?.get(operator.charId) ?? config.operatorMorale[operator.charId] ?? 24
         const moraleGap = Math.max(0, 24 - morale)
         if (buffId === 'manu_prod_spd&bd[000]') {
@@ -1045,13 +1265,13 @@ export function evaluateOperators(
             if (hasRiicTag(present[k]!, 'sees')) count++
           }
           applied = 20 + Math.min(4, count) * 5
-          facilityDetail = `S.E.E.S. 入驻人数 ${count}`
+          if (includeDetails) facilityDetail = `S.E.E.S. 入驻人数 ${count}`
         } else if (buffId === 'manu_prod_spd&manu[100]') {
           applied = operators.length * 10
-          facilityDetail = '当前站内人数 ' + operators.length
+          if (includeDetails) facilityDetail = '当前站内人数 ' + operators.length
         } else if (buffId === 'manu_prod_spd&limit&bd[000]') {
           applied = 5 + globalContext.woodCatnip
-          facilityDetail = '木天蓼 ' + globalContext.woodCatnip
+          if (includeDetails) facilityDetail = '木天蓼 ' + globalContext.woodCatnip
         } else if (buffId === 'manu_formula_spd&bd[001]' || buffId === 'manu_formula_spd&bd[000]') {
           let studentPartner = false
           if (buffId === 'manu_formula_spd&bd[001]') {
@@ -1066,7 +1286,7 @@ export function evaluateOperators(
           applied = room.product === 'exp' ? 30 + (studentPartner ? 10 : 0) : 0
         } else if (buffId === 'manu_prod_spd_bd[400]') {
           applied = monsterCuisine
-          facilityDetail = `monster cuisine ${monsterCuisine}`
+          if (includeDetails) facilityDetail = `monster cuisine ${monsterCuisine}`
         } else if (buffId === 'manu_formula_spd&dorm&lv[000]') {
           applied = room.product === 'gold' ? getDormLevelSum() : 0
           facilityBased = true
@@ -1077,10 +1297,10 @@ export function evaluateOperators(
             if (matchesRiicIdentity(present[k]!, 'groupId', 'rhine')) count++
           }
           applied = room.product === 'gold' ? count * 3 : 0
-          facilityDetail = `Rhine operators ${count}`
+          if (includeDetails) facilityDetail = `Rhine operators ${count}`
         } else if (buffId === 'manu_prod_spd_bd[300]') {
           applied = Math.floor(worldlyFireworks / 3)
-          facilityDetail = `worldly fireworks ${worldlyFireworks}`
+          if (includeDetails) facilityDetail = `worldly fireworks ${worldlyFireworks}`
         } else if (buffId === 'manu_prod_spd_train&lv[000]') {
           applied = Math.min(30, config.facilities.training * 10)
           facilityBased = true
@@ -1099,7 +1319,7 @@ export function evaluateOperators(
           const rate = buffId === 'manu_token_prod_spd[010]' ? 10 : 5
           applied = room.product === 'gold' ? count * rate : 0
           facilityBased = true
-          facilityDetail = `work platforms ${count}`
+          if (includeDetails) facilityDetail = `work platforms ${count}`
         } else if (buffId === 'manu_prod_spd&fraction[000]') {
           let count = 0
           for (let k = 0; k < activeOperators.length; k++) {
@@ -1115,7 +1335,8 @@ export function evaluateOperators(
               if (item.type !== 'trading') continue
               const opIds = item.operatorIds
               for (let j = 0; j < opIds.length; j++) {
-                const op = operatorFor(config, opIds[j]!)
+                const gid = opIds[j]!
+                const op = records !== undefined ? (records[gid] ?? OPERATOR_MAP.get(gid)) : OPERATOR_MAP.get(gid)
                 if (op !== undefined && op.name === '古米') {
                   gummyInTrading = true
                   break
@@ -1126,13 +1347,13 @@ export function evaluateOperators(
           applied = room.product === 'exp' && gummyInTrading ? 35 : 0
         } else if (buffId === 'manu_bd_to_bd[000]') {
           applied = 0
-          facilityDetail = `巫术结晶 ${Math.floor(worldlyFireworks / 5)}`
+          if (includeDetails) facilityDetail = `巫术结晶 ${Math.floor(worldlyFireworks / 5)}`
         } else if (buffId === 'manu_prod_spd_bd[200]') {
           applied = Math.floor(worldlyFireworks / 5) * 1
-          facilityDetail = `worldly fireworks ${worldlyFireworks}`
+          if (includeDetails) facilityDetail = `worldly fireworks ${worldlyFireworks}`
         } else if (buffId === 'manu_prod_spd_bd[201]') {
           applied = Math.floor(worldlyFireworks / 5) * 2
-          facilityDetail = `worldly fireworks ${worldlyFireworks}`
+          if (includeDetails) facilityDetail = `worldly fireworks ${worldlyFireworks}`
         } else if (buffId === 'manu_formula_spd&cost_bd[000]') {
           let count = 0
           const present = globalContext.presentOperators
@@ -1140,17 +1361,17 @@ export function evaluateOperators(
             if (matchesRiicIdentity(present[k]!, 'groupId', 'blacksteel')) count++
           }
           applied = room.product === 'gold' ? count * 2 : 0
-          facilityDetail = `Blacksteel operators ${count}`
+          if (includeDetails) facilityDetail = `Blacksteel operators ${count}`
         } else if (buffId === 'manu_constrLv[000]') {
           // This supplies the robots already derived by the global context. It
           // is not an additional productivity term and must not mark Minimalist unknown.
           applied = 0
-          facilityDetail = `engineering robots ${globalContext.engineeringRobots}`
+          if (includeDetails) facilityDetail = `engineering robots ${globalContext.engineeringRobots}`
         } else if (buffId === 'manu_prod_spd_bd[110]' || buffId === 'manu_prod_spd_bd[100]') {
           const robots = globalContext.engineeringRobots
           const divisor = buffId === 'manu_prod_spd_bd[110]' ? 8 : 16
           applied = Math.floor(robots / divisor) * 5
-          facilityDetail = `engineering robots ${robots}`
+          if (includeDetails) facilityDetail = `engineering robots ${robots}`
         } else if (buffId === 'manu_prod_spd_variable3[000]') {
           let sum = 0
           for (let k = 0; k < activeOperators.length; k++) {
@@ -1166,16 +1387,16 @@ export function evaluateOperators(
             sum += increasedCapacity * (increasedCapacity > 16 ? 3 : 1)
           }
           applied = sum
-          facilityDetail = `warehouse capacity ${getWarehouseCapacity()}`
+          if (includeDetails) facilityDetail = `warehouse capacity ${getWarehouseCapacity()}`
         } else if (buffId === 'manu_prod_spd_bd_n1[000]') {
           applied = 0
         } else if (buffId === 'manu_prod_spd_bd[010]' || buffId === 'manu_prod_spd_bd[000]') {
           const divisor = buffId === 'manu_prod_spd_bd[010]' ? 1 : 2
           applied = Math.floor(manufacturePerceptionInformation / divisor)
-          facilityDetail = `perception information ${manufacturePerceptionInformation}`
+          if (includeDetails) facilityDetail = `perception information ${manufacturePerceptionInformation}`
         } else if (buffId === 'manu_prod_spd_variable2[000]') {
           applied = 0 // Deferred until all colleague skills are resolved.
-          facilityDetail = 'copied from other operators'
+          if (includeDetails) facilityDetail = 'copied from other operators'
         } else if (buffId === 'manu_cost_all[000]') {
           applied = 0
         } else if (buffId === 'manu_cost[000]') {
@@ -1183,7 +1404,7 @@ export function evaluateOperators(
             applied = null
           } else {
             applied = 0
-            facilityDetail = '心情减免已由心情计算层结算'
+            if (includeDetails) facilityDetail = '心情减免已由心情计算层结算'
           }
         } else if (buffId === 'manu_prod_spd_variable[000]') {
           let hasVariable3 = false
@@ -1195,7 +1416,7 @@ export function evaluateOperators(
           }
           const wc = getWarehouseCapacity()
           applied = hasVariable3 ? 0 : wc * 2
-          facilityDetail = `warehouse capacity +${wc}`
+          if (includeDetails) facilityDetail = `warehouse capacity +${wc}`
         } else if (parsed.stableManufactureBonus !== null) {
           applied = temporalSkillBonus(buffId, operator.charId, timeContext) ?? parsed.stableManufactureBonus
         } else if (
@@ -1207,20 +1428,30 @@ export function evaluateOperators(
           applied = 0
         } else if (operator.charId === 'char_4062_totter' && skill.name === '模糊视线') {
           applied = 30 - Math.floor(moraleGap / 4) * 5
-          facilityDetail = `当前心情 ${morale.toFixed(1)}，落差 ${moraleGap.toFixed(1)}`
+          if (includeDetails) facilityDetail = `当前心情 ${morale.toFixed(1)}，落差 ${moraleGap.toFixed(1)}`
         } else if (operator.charId === 'char_4062_totter' && skill.name === '窗外雪啸') {
           applied = moraleGap > 12 ? 10 : 0
-          facilityDetail = `当前心情 ${morale.toFixed(1)}，落差 ${moraleGap.toFixed(1)}`
+          if (includeDetails) facilityDetail = `当前心情 ${morale.toFixed(1)}，落差 ${moraleGap.toFixed(1)}`
         }
-        const facility = applied === null
-          ? facilityCountManufactureBonusParsed(parsed, room, globalContext)
-          : null
-        if (facility) {
-          applied = facility.value
-          facilityBased = true
-          facilityDetail = facility.detail
-        } else if (applied === null) {
-          applied = directManufactureBonusParsed(parsed, room)
+        if (applied === null) {
+          if (includeDetails) {
+            const facility = facilityCountManufactureBonusParsed(parsed, room, globalContext)
+            if (facility) {
+              applied = facility.value
+              facilityBased = true
+              facilityDetail = facility.detail
+            } else {
+              applied = directManufactureBonusParsed(parsed, room)
+            }
+          } else {
+            const facVal = facilityCountManufactureBonusValue(parsed, room, globalContext)
+            if (facVal !== null) {
+              applied = facVal
+              facilityBased = true
+            } else {
+              applied = directManufactureBonusParsed(parsed, room)
+            }
+          }
         }
         if (parsed.classLinkName !== null) {
           const counts = getClassCounts()
@@ -1232,17 +1463,17 @@ export function evaluateOperators(
           (!parsed.hasGoldRecipeText || room.product === 'gold') &&
           (!parsed.hasExpRecipeText || room.product === 'exp') &&
           (!parsed.hasFragmentRecipeText || room.product === 'fragment')
-        const target = partnerProductMatches ? sameRoomTargetBonusParsed(parsed, operatorNames, 'manufacture') : 0
+        const target = partnerProductMatches ? sameRoomTargetBonusParsed(parsed, operatorNames!, 'manufacture') : 0
         if (target !== null) applied = (applied ?? 0) + target
         if (parsed.convertsToStandard) {
           applied = applied ?? 0
-          details.push(`${operator.name}·${skill.name}：莱茵/红松技能计入标准化`)
+          if (includeDetails) details.push(`${operator.name}·${skill.name}：莱茵/红松技能计入标准化`)
         }
-      } else if (room.type === 'trading') {
+      } else if (isTrading) {
         const conditional = evaluateTradeConditionalSkill(skill, tradeConditionalContext!)
         if (conditional) {
           applied = conditional.value
-          facilityDetail = conditional.detail ?? ''
+          if (includeDetails) facilityDetail = conditional.detail ?? ''
         } else if (buffId === 'trade_ord_spd&dorm&lv[010]' || buffId === 'trade_ord_spd&dorm&lv[000]') {
           const multiplier = buffId === 'trade_ord_spd&dorm&lv[010]' ? 2 : 1
           applied = getDormLevelSum() * multiplier
@@ -1253,13 +1484,14 @@ export function evaluateOperators(
           let hasW = false
           const checkNames = (ids: readonly string[]) => {
             for (let k = 0; k < ids.length && (!hasInes || !hasW); k++) {
-              const op = operatorFor(config, ids[k]!)
+              const cid = ids[k]!
+              const op = records !== undefined ? (records[cid] ?? OPERATOR_MAP.get(cid)) : OPERATOR_MAP.get(cid)
               if (op === undefined) continue
               if (op.name === '伊内丝') hasInes = true
               else if (op.name === 'W') hasW = true
             }
           }
-          checkNames(config.controlOperatorIds)
+          checkNames(controlIds)
           for (let ri = 0; ri < config.rooms.length && (!hasInes || !hasW); ri++) checkNames(config.rooms[ri]!.operatorIds)
           if (!hasInes || !hasW) checkNames(config.facilityOperatorIds.reception)
           if (!hasInes || !hasW) checkNames(config.facilityOperatorIds.workshop)
@@ -1281,15 +1513,15 @@ export function evaluateOperators(
           applied = (is001 ? 30 : 25) + (ulpianus ? (is001 ? 10 : 5) : 0)
         } else if (buffId === 'trade_ord_spd&meet[000]') {
           applied = Math.min(40, 25 + config.facilities.reception * 5)
-          facilityDetail = `reception level ${config.facilities.reception}`
+          if (includeDetails) facilityDetail = `reception level ${config.facilities.reception}`
         } else if (buffId === 'trade_ord_spd_variable3[000]') {
           const inc = getRoomOrderLimitIncrease()
           applied = Math.min(100, Math.floor(inc / 5) * 25)
-          facilityDetail = `order limit +${inc}`
+          if (includeDetails) facilityDetail = `order limit +${inc}`
         } else if (buffId === 'trade_ord_spd_variable[000]') {
           const inc = getRoomOrderLimitIncrease()
           applied = inc * 4
-          facilityDetail = `order limit +${inc}`
+          if (includeDetails) facilityDetail = `order limit +${inc}`
         } else if (buffId === 'trade_ord_spd_par[001]') {
           let count = 0
           for (let k = 0; k < activeOperators.length; k++) {
@@ -1314,7 +1546,7 @@ export function evaluateOperators(
         } else if (buffId === 'trade_ord_spd&tag[020]') {
           const count = Math.min(5, globalContext.suiFacilities)
           applied = count * 4
-          facilityDetail = `Sui facilities ${count}`
+          if (includeDetails) facilityDetail = `Sui facilities ${count}`
         } else if (buffId === 'trade_ord_spd&share[000]' || buffId === 'trade_ord_spd&share[100]') {
           applied = Math.max(0, staffCount - 1) * 15
         } else if (buffId === 'trade_ord_spd&share[002]' || buffId === 'trade_ord_spd&share[001]' || buffId === 'trade_ord_spd&share[110]') {
@@ -1322,10 +1554,10 @@ export function evaluateOperators(
           applied = Math.max(0, staffCount - 1) * rate
         } else if (buffId === 'trade_ord_spd_bd[100]') {
           applied = monsterCuisine
-          facilityDetail = `monster cuisine ${monsterCuisine}`
+          if (includeDetails) facilityDetail = `monster cuisine ${monsterCuisine}`
         } else if (buffId === 'trade_ord_spd_bd_n2[000]') {
           applied = worldlyFireworks
-          facilityDetail = `worldly fireworks ${worldlyFireworks}`
+          if (includeDetails) facilityDetail = `worldly fireworks ${worldlyFireworks}`
         } else if (buffId === 'trade_ord_vodfox[000]') {
           applied = Math.max(0, staffCount - 1) * 45
         } else if (parsed.isSnowsantCopy) {
@@ -1335,25 +1567,25 @@ export function evaluateOperators(
           buffId === 'trade_ord_limit_count[000]'
         ) {
           applied = 0
-          facilityDetail = '最高阶段双技能在队友效率与容量求值后统一结算'
+          if (includeDetails) facilityDetail = '最高阶段双技能在队友效率与容量求值后统一结算'
         } else if (buffId === 'trade_ord_spd_bd_n1[000]') {
           applied = 0
         } else if (buffId === 'trade_ord_spd_bd[010]' || buffId === 'trade_ord_spd_bd[000]') {
           const divisor = buffId === 'trade_ord_spd_bd[010]' ? 2 : 4
           applied = Math.floor(tradingPerceptionInformation / divisor)
-          facilityDetail = `perception information ${tradingPerceptionInformation}`
+          if (includeDetails) facilityDetail = `perception information ${tradingPerceptionInformation}`
         } else if (buffId === 'trade_ord_spd&gold[100]') {
           applied = goldProductionLines * 5
-          facilityDetail = `gold production lines ${goldProductionLines}`
+          if (includeDetails) facilityDetail = `gold production lines ${goldProductionLines}`
         } else if (buffId === 'trade_ord_line_durin[010]') {
           applied = 0
         } else if (buffId === 'trade_ord_line_gold[010]') {
           applied = 5
-          facilityDetail = `实体 ${globalContext.physicalGoldProductionLines}，绮良虚拟 +${kiraraGoldLines}`
+          if (includeDetails) facilityDetail = `实体 ${globalContext.physicalGoldProductionLines}，绮良虚拟 +${kiraraGoldLines}`
         } else if (buffId === 'trade_ord_spd&gold[010]' || buffId === 'trade_ord_spd&gold[000]') {
           const divisor = buffId === 'trade_ord_spd&gold[010]' ? 2 : 4
           applied = 5 + Math.floor(goldProductionLines / divisor) * 15
-          facilityDetail = `gold production lines ${goldProductionLines}`
+          if (includeDetails) facilityDetail = `gold production lines ${goldProductionLines}`
         } else {
           applied = parsed.directTradingVal
         }
@@ -1370,7 +1602,7 @@ export function evaluateOperators(
           }
           target = hasExusiai ? 25 : 0
         } else {
-          target = sameRoomTargetBonusParsed(parsed, operatorNames, 'trading')
+          target = sameRoomTargetBonusParsed(parsed, operatorNames!, 'trading')
         }
         if (target !== null) applied = (applied ?? 0) + target
         if (TRADE_CAPACITY_OR_MORALE_ONLY_BUFFS.has(buffId)) {
@@ -1381,7 +1613,7 @@ export function evaluateOperators(
             applied = null
           } else {
             applied = 0
-            facilityDetail = '心情减免已由心情计算层结算'
+            if (includeDetails) facilityDetail = '心情减免已由心情计算层结算'
           }
         }
         if (parsed.hasSpecialTradeKeyword) {
@@ -1395,7 +1627,8 @@ export function evaluateOperators(
             const r = rooms[ri]!
             if (r.type !== 'manufacture') continue
             for (let j = 0; j < r.operatorIds.length; j++) {
-              const op = operatorFor(config, r.operatorIds[j]!)
+              const mid = r.operatorIds[j]!
+              const op = records !== undefined ? (records[mid] ?? OPERATOR_MAP.get(mid)) : OPERATOR_MAP.get(mid)
               if (op !== undefined) manuOps.push(op)
             }
           }
@@ -1418,7 +1651,7 @@ export function evaluateOperators(
           applied = Math.min(25, Math.floor(globalContext.droneCapacity / 10))
         } else if (buffId === 'power_prod_spd_P[000]') {
           applied = 0
-          facilityDetail = 'applied to the Wild Mane factory'
+          if (includeDetails) facilityDetail = 'applied to the Wild Mane factory'
         } else if (buffId === 'power_rec_spd_ext&faction[000]') {
           const powerOps = getPowerRoomOperators()
           let found = false
@@ -1433,7 +1666,8 @@ export function evaluateOperators(
         } else if (buffId === 'power_rec_spd_P[000]') {
           let hasKaltsit = false
           for (let k = 0; k < controlIds.length; k++) {
-            const op = operatorFor(config, controlIds[k]!)
+            const cid = controlIds[k]!
+            const op = records !== undefined ? (records[cid] ?? OPERATOR_MAP.get(cid)) : OPERATOR_MAP.get(cid)
             if (op !== undefined && op.name === '凯尔希') {
               hasKaltsit = true
               break
@@ -1464,7 +1698,7 @@ export function evaluateOperators(
             }
           }
           applied = logosPresent ? 5 : 0
-          if (logosPresent) {
+          if (includeDetails && logosPresent) {
             facilityDetail = '逻各斯进驻训练室协助位 +5%'
           }
         } else {
@@ -1473,65 +1707,78 @@ export function evaluateOperators(
       }
 
       if (
-        room.type === 'manufacture' &&
+        isManufacture &&
         hasAutomation &&
         !automationOperators!.has(operator.charId) &&
         !facilityBased &&
         applied !== null
       ) {
-        if (applied !== 0) details.push(`${operator.name}·${skill.name}：被自动化清零`)
+        if (includeDetails && applied !== 0) details.push(`${operator.name}·${skill.name}：被自动化清零`)
         applied = 0
       }
       if (
-        room.type === 'trading' &&
+        isTrading &&
         shamareActive &&
         operator.charId !== 'char_254_vodfox' &&
         applied !== null
       ) {
-        if (applied !== 0) details.push(`${operator.name}·${skill.name}：被巫恋清零`)
+        if (includeDetails && applied !== 0) details.push(`${operator.name}·${skill.name}：被巫恋清零`)
         applied = 0
       }
 
-      if (room.type === 'manufacture' && operator.charId !== 'char_243_waaifu' && !facilityBased && applied !== null) {
+      if (isManufacture && operator.charId !== 'char_243_waaifu' && !facilityBased && applied !== null) {
         waaiFuCopyableBonus += applied
       }
       if (applied !== null) {
         skillBonus += applied
         opSkillTotal += applied
         if (applied !== 0) {
-          details.push(
-            `${operator.name}·${skill.name}：${applied > 0 ? '+' : ''}${applied}%${facilityDetail ? `（${facilityDetail}）` : ''}`,
-          )
-          opItems.push({
-            name: `${operator.name}·${skill.name}`,
-            value: applied,
-            detail: facilityDetail || undefined,
-          })
+          if (isTrading && (buffId === 'trade_ord_spd_variable[000]' || buffId === 'trade_ord_spd_variable3[000]')) {
+            if (activeOpOrderLimitDerived === null) activeOpOrderLimitDerived = new Array<number>(activeOperators.length).fill(0)
+            activeOpOrderLimitDerived[oi]! += applied
+          }
+          if (includeDetails) {
+            details.push(
+              `${operator.name}·${skill.name}：${applied > 0 ? '+' : ''}${applied}%${facilityDetail ? `（${facilityDetail}）` : ''}`,
+            )
+            opItems!.push({
+              name: `${operator.name}·${skill.name}`,
+              value: applied,
+              detail: facilityDetail || undefined,
+            })
+          }
         }
       } else {
         unquantifiedSkills.push(`${operator.name}·${skill.name}`)
       }
     }
 
-    const synergies = global.operatorBonuses.get(operator.charId)
-    if (synergies !== undefined) {
-      for (let k = 0; k < synergies.length; k++) {
-        const syn = synergies[k]!
-        opItems.push(syn)
-        opSkillTotal += syn.value
+    if (includeDetails) {
+      const synergies = global.operatorBonuses?.get(operator.charId)
+      if (synergies !== undefined) {
+        for (let k = 0; k < synergies.length; k++) {
+          const syn = synergies[k]!
+          opItems!.push(syn)
+          opSkillTotal += syn.value
+        }
       }
+      operatorContributions.push({
+        operatorId: operator.charId,
+        operatorName: operator.name,
+        staffBonus: opStaff,
+        skillBonus: opSkillTotal,
+        totalBonus: opStaff + opSkillTotal,
+        items: opItems!,
+      })
+    } else if (activeOpSkillTotals !== null) {
+      if (global.operatorBonusSums !== null) {
+        opSkillTotal += global.operatorBonusSums.get(operator.charId) ?? 0
+      }
+      activeOpSkillTotals[oi] = opSkillTotal
     }
-    operatorContributions.push({
-      operatorId: operator.charId,
-      operatorName: operator.name,
-      staffBonus: opStaff,
-      skillBonus: opSkillTotal,
-      totalBonus: opStaff + opSkillTotal,
-      items: opItems,
-    })
   }
 
-  if (room.type === 'manufacture' && !hasAutomation) {
+  if (isManufacture && !hasAutomation) {
     let copyOperator: OperatorRecord | undefined
     for (let i = 0; i < activeOperators.length; i++) {
       if (hasBuff(activeOperators[i]!, 'manu_prod_spd_variable2[000]')) {
@@ -1557,20 +1804,22 @@ export function evaluateOperators(
         }
       }
       const copied = Math.min(40, Math.floor((waaiFuCopyableBonus + knightSupport) / 5) * 5)
-      const contribution = operatorContributions.find(item => item.operatorId === copyOperator!.charId)!
       if (copied !== 0) {
-        const name = copyOperator.name + '·配合意识'
-        contribution.items.push({ name, value: copied, detail: '复制其他干员已结算的非设施数量生产力' })
-        contribution.skillBonus += copied
-        contribution.totalBonus += copied
         skillBonus += copied
-        details.push(name + '：+' + copied + '%')
+        if (includeDetails) {
+          const contribution = operatorContributions.find(item => item.operatorId === copyOperator!.charId)!
+          const name = copyOperator.name + '·配合意识'
+          contribution.items.push({ name, value: copied, detail: '复制其他干员已结算的非设施数量生产力' })
+          contribution.skillBonus += copied
+          contribution.totalBonus += copied
+          details.push(name + '：+' + copied + '%')
+        }
       }
     }
   }
 
   let jaye: OperatorRecord | undefined
-  if (room.type === 'trading') {
+  if (isTrading) {
     for (let i = 0; i < activeOperators.length; i++) {
       if (hasBuff(activeOperators[i]!, 'trade_ord_limit_diff[000]')) {
         jaye = activeOperators[i]!
@@ -1597,41 +1846,42 @@ export function evaluateOperators(
       if (snowsant !== undefined) break
     }
     const { gnosisInControl, wisdelOrderLimitBonus } = getTradingControlMeta()
-    const partners = activeOperators.filter(op => op.charId !== jaye!.charId && op.charId !== snowsant?.charId)
+    const jayePartners = []
+    for (let pi = 0; pi < activeOperators.length; pi++) {
+      const op = activeOperators[pi]!
+      if (op.charId === jaye.charId || op.charId === snowsant?.charId) continue
+      const opSkillBonus = includeDetails
+        ? operatorContributions[pi]!.skillBonus
+        : activeOpSkillTotals![pi]!
+      let capacity = 0
+      let dependsOnOrderLimit = false
+      const skills = op.skills
+      for (let j = 0; j < skills.length; j++) {
+        const skill = skills[j]!
+        if (skill.roomType !== 'TRADING') continue
+        capacity += orderLimitDelta(skill, getParsedSkill(skill), room, presentOperatorNames)
+        if (skill.buffId === 'trade_ord_spd_variable[000]' || skill.buffId === 'trade_ord_spd_variable3[000]') {
+          dependsOnOrderLimit = true
+        }
+      }
+      if (gnosisInControl && matchesRiicIdentity(op, 'nationId', 'kjerag')) capacity += 6
+      if (op.name === '赫德雷') capacity += wisdelOrderLimitBonus
+      jayePartners.push({
+        operatorId: op.charId,
+        efficiency: opSkillBonus,
+        snowsantCopyableEfficiency: opSkillBonus,
+        orderLimitDelta: capacity,
+        dependsOnOrderLimit,
+        orderLimitDerivedEfficiency: activeOpOrderLimitDerived !== null ? activeOpOrderLimitDerived[pi]! : 0,
+      })
+    }
     const resolved = evaluateHighestPhaseJaye({
       roomLevel: room.level,
       hasBothJayeSkills: hasCountSkill && !config.jayeElite0,
       isElite0,
       clearedByShamare: shamareActive,
       snowsant: snowsant && copySkill ? { operatorId: snowsant.charId, cap: copySkill.buffId === 'trade_ord_spd_variable2[001]' ? 35 : 25 } : undefined,
-      partners: partners.map(op => {
-        const contribution = operatorContributions.find(item => item.operatorId === op.charId)!
-        let capacity = 0
-        let dependsOnOrderLimit = false
-        let orderLimitDerivedEfficiency = 0
-        const skills = op.skills
-        for (let j = 0; j < skills.length; j++) {
-          const skill = skills[j]!
-          if (skill.roomType !== 'TRADING') continue
-          capacity += orderLimitDelta(skill, getParsedSkill(skill), room, presentOperatorNames)
-          if (skill.buffId === 'trade_ord_spd_variable[000]' || skill.buffId === 'trade_ord_spd_variable3[000]') {
-            dependsOnOrderLimit = true
-            const targetName = `${op.name}·${skill.name}`
-            const item = contribution.items.find(i => i.name === targetName)
-            if (item) orderLimitDerivedEfficiency += item.value
-          }
-        }
-        if (gnosisInControl && matchesRiicIdentity(op, 'nationId', 'kjerag')) capacity += 6
-        if (op.name === '赫德雷') capacity += wisdelOrderLimitBonus
-        return {
-          operatorId: op.charId,
-          efficiency: contribution.skillBonus,
-          snowsantCopyableEfficiency: contribution.skillBonus,
-          orderLimitDelta: capacity,
-          dependsOnOrderLimit,
-          orderLimitDerivedEfficiency,
-        }
-      }),
+      partners: jayePartners,
     })
     if (resolved.supported) {
       for (const [op, value, label] of [
@@ -1639,16 +1889,18 @@ export function evaluateOperators(
         [snowsant, resolved.snowsantEfficiency, copySkill?.name ?? '天道酬勤'],
       ] as const) {
         if (!op || value === 0) continue
-        const contribution = operatorContributions.find(item => item.operatorId === op.charId)!
-        const name = op.name + '·' + label
-        const detail = op === jaye
-          ? (isElite0 ? `订单上限 ${resolved.effectiveOrderLimit}，精0跑单全额差额加成` : `订单上限 ${resolved.effectiveOrderLimit}，双技能队列项抵消`)
-          : (isElite0 ? '复制其他干员订单效率' : '先复制第三人，再计入孑的容量折减')
-        contribution.items.push({ name, value, detail })
-        contribution.skillBonus += value
-        contribution.totalBonus += value
         skillBonus += value
-        details.push(`${name}：+${value}%（${detail}）`)
+        if (includeDetails) {
+          const contribution = operatorContributions.find(item => item.operatorId === op.charId)!
+          const name = op.name + '·' + label
+          const detail = op === jaye
+            ? (isElite0 ? `订单上限 ${resolved.effectiveOrderLimit}，精0跑单全额差额加成` : `订单上限 ${resolved.effectiveOrderLimit}，双技能队列项抵消`)
+            : (isElite0 ? '复制其他干员订单效率' : '先复制第三人，再计入孑的容量折减')
+          contribution.items.push({ name, value, detail })
+          contribution.skillBonus += value
+          contribution.totalBonus += value
+          details.push(`${name}：+${value}%（${detail}）`)
+        }
       }
     } else {
       if (isElite0) {
@@ -1657,11 +1909,11 @@ export function evaluateOperators(
         unquantifiedSkills.push('孑·摊贩经济', '孑·市井之道')
       }
       if (snowsant) unquantifiedSkills.push(snowsant.name + '·' + copySkill!.name)
-      details.push(`${resolved.reason}：${resolved.detail}`)
+      if (includeDetails) details.push(`${resolved.reason}：${resolved.detail}`)
     }
   }
 
-  if (room.type === 'trading' && !shamareActive && jaye === undefined) {
+  if (isTrading && !shamareActive && jaye === undefined) {
     let copyOperators: Array<{ op: OperatorRecord; skill: OperatorSkill }> | null = null
     for (let i = 0; i < activeOperators.length; i++) {
       const op = activeOperators[i]!
@@ -1680,63 +1932,86 @@ export function evaluateOperators(
       for (let i = 0; i < copyOperators.length; i++) copyIds.add(copyOperators[i]!.op.charId)
       for (let i = 0; i < copyOperators.length; i++) {
         const { op: operator, skill: copySkill } = copyOperators[i]!
-        const copied = snowsantCopiedTradeBonus(operatorContributions, copyIds, copySkill.buffId === 'trade_ord_spd_variable2[001]' ? 35 : 25)
-        const contribution = operatorContributions.find(item => item.operatorId === operator.charId)!
+        const cap: 25 | 35 = copySkill.buffId === 'trade_ord_spd_variable2[001]' ? 35 : 25
+        let copied: number
+        if (includeDetails) {
+          copied = snowsantCopiedTradeBonus(operatorContributions, copyIds, cap)
+        } else {
+          let supplied = 0
+          for (let k = 0; k < activeOperators.length; k++) {
+            if (!copyIds.has(activeOperators[k]!.charId)) {
+              supplied += activeOpSkillTotals![k]!
+            }
+          }
+          copied = Math.min(cap, Math.max(0, Math.floor(supplied / 5) * 5))
+        }
         if (copied !== 0) {
-          const name = operator.name + '·' + copySkill.name
-          contribution.items.push({ name, value: copied, detail: '复制其他干员已结算订单效率' })
-          contribution.skillBonus += copied
-          contribution.totalBonus += copied
           skillBonus += copied
-          details.push(name + '：+' + copied + '%')
+          if (includeDetails) {
+            const contribution = operatorContributions.find(item => item.operatorId === operator.charId)!
+            const name = operator.name + '·' + copySkill.name
+            contribution.items.push({ name, value: copied, detail: '复制其他干员已结算订单效率' })
+            contribution.skillBonus += copied
+            contribution.totalBonus += copied
+            details.push(name + '：+' + copied + '%')
+          }
         }
       }
     }
   }
 
-  for (let i = 0; i < exhaustedOperators.length; i++) {
-    const op = exhaustedOperators[i]!
-    const synergies = global.operatorBonuses.get(op.charId)
-    let grantedBonus = 0
-    if (synergies !== undefined) {
-      for (let k = 0; k < synergies.length; k++) grantedBonus += synergies[k]!.value
+  if (includeDetails) {
+    for (let i = 0; i < exhaustedOperators.length; i++) {
+      const op = exhaustedOperators[i]!
+      const synergies = global.operatorBonuses?.get(op.charId)
+      let grantedBonus = 0
+      if (synergies !== undefined) {
+        for (let k = 0; k < synergies.length; k++) grantedBonus += synergies[k]!.value
+      }
+      operatorContributions.push({
+        operatorId: op.charId,
+        operatorName: op.name,
+        staffBonus: 0,
+        skillBonus: grantedBonus,
+        totalBonus: grantedBonus,
+        items: synergies !== undefined
+          ? [{ name: '0 心情：进驻基础及自身技能失效', value: 0 }, ...synergies]
+          : [{ name: '0 心情：进驻基础及自身技能失效', value: 0 }],
+      })
     }
-    operatorContributions.push({
-      operatorId: op.charId,
-      operatorName: op.name,
-      staffBonus: 0,
-      skillBonus: grantedBonus,
-      totalBonus: grantedBonus,
-      items: synergies !== undefined
-        ? [{ name: '0 心情：进驻基础及自身技能失效', value: 0 }, ...synergies]
-        : [{ name: '0 心情：进驻基础及自身技能失效', value: 0 }],
-    })
   }
 
   skillBonus += global.bonus
-  if (global.details.length) details.push(...global.details)
+  if (includeDetails && global.details.length) details.push(...global.details)
   if (global.unquantifiedSkills.length) {
     unquantifiedSkills.push(...global.unquantifiedSkills)
   }
-  const quality = room.type === 'trading' ? inferQuality(activeOperators, room.quality) : room.quality
+  const quality = isTrading ? inferQuality(activeOperators, room.quality) : room.quality
   const specialOrder =
-    room.type === 'trading' ? inferSpecialOrder(activeOperators, room.specialOrder) : room.specialOrder
-  if (room.type === 'trading' && quality !== room.quality) {
-    details.push(`订单品质：由干员技能自动切换为 ${quality === 'beta' ? 'β' : 'α'} 分布`)
-  }
-  if (room.type === 'trading' && specialOrder !== room.specialOrder) {
-    details.push('特殊订单：已按进驻干员与订单优先级自动应用')
-  }
-  if (room.type === 'trading' && specialOrder === 'shiftRun') {
-    details.push(
-      room.level >= 3
-        ? '跑单：订单生成前换入但书·β与龙舌兰·β，生成后恢复原班组'
-        : '跑单：订单生成前换入但书·β，生成后恢复原班组',
-    )
+    isTrading ? inferSpecialOrder(activeOperators, room.specialOrder) : room.specialOrder
+  if (includeDetails && isTrading) {
+    if (quality !== room.quality) {
+      details.push(`订单品质：由干员技能自动切换为 ${quality === 'beta' ? 'β' : 'α'} 分布`)
+    }
+    if (specialOrder !== room.specialOrder) {
+      details.push('特殊订单：已按进驻干员与订单优先级自动应用')
+    }
+    if (specialOrder === 'shiftRun') {
+      details.push(
+        room.level >= 3
+          ? '跑单：订单生成前换入但书·β与龙舌兰·β，生成后恢复原班组'
+          : '跑单：订单生成前换入但书·β，生成后恢复原班组',
+      )
+    }
   }
 
-  const operatorNameList: string[] = new Array(operators.length)
-  for (let i = 0; i < operators.length; i++) operatorNameList[i] = operators[i]!.name
+  let operatorNameList: string[]
+  if (includeDetails) {
+    operatorNameList = new Array(operators.length)
+    for (let i = 0; i < operators.length; i++) operatorNameList[i] = operators[i]!.name
+  } else {
+    operatorNameList = []
+  }
 
   return {
     efficiencyPercent: 100 + staffBonus + skillBonus,

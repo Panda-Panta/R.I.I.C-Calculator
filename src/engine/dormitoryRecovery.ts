@@ -1,10 +1,9 @@
 import { eligibleSingleRecoveryTargets } from './singleRecoveryEligibility'
-import { operatorFor } from '../domain/operatorContext'
 import { isWanderingMedic, isLaiosSquad } from './supportRecovery'
 import { hasRiicTag } from '../domain/riicTags'
 import { buildRiicGlobalContext, type RiicGlobalContext } from './globalContext'
 import { matchesRiicFaction, matchesRiicIdentity } from '../domain/riicIdentity'
-import type { OperatorRecord, OperatorSkill } from '../domain/operators'
+import { OPERATOR_MAP, type OperatorRecord, type OperatorSkill } from '../domain/operators'
 import type { AppConfig } from '../domain/types'
 
 export interface DormitoryRecoveryResult {
@@ -189,14 +188,22 @@ export function evaluateDormitoryRecovery(
   conservative = false,
   suppressedSingleProviders?: ReadonlySet<string>,
   includeDetails = true,
+  preparedGlobal?: RiicGlobalContext,
 ): DormitoryRecoveryResult {
   const rates = new Map<string, number>()
   const details = new Map<string, string[]>()
-  const unquantified: string[] = []
   const level = config.facilities.dormitories[roomIndex]
   if (!level) return { rates, details, unquantified: ['宿舍等级缺失'] }
-  if (atmosphere === undefined) unquantified.push('宿舍氛围未指定；当前仅计等级基础，不代表满氛围')
+  const unquantified: string[] = atmosphere === undefined
+    ? ['宿舍氛围未指定；当前仅计等级基础，不代表满氛围']
+    : []
+  const dormIds = config.facilityOperatorIds.dormitories[roomIndex]
+  if (dormIds === undefined || dormIds.length === 0) {
+    return { rates, details, unquantified }
+  }
+
   const base = 1.5 + level * 0.1 + Math.min(level * 1000, Math.max(0, atmosphere ?? 0)) * 0.0004
+  const records = config.operatorRecords
 
   const operators: OperatorRecord[] = []
   const opIds: string[] = []
@@ -206,25 +213,25 @@ export function evaluateDormitoryRecovery(
   const selfVals: number[] = []
   const fatigueVals: number[] = []
 
-  const dormIds = config.facilityOperatorIds.dormitories[roomIndex]
-  if (dormIds !== undefined) {
-    for (let i = 0; i < dormIds.length; i++) {
-      const op = operatorFor(config, dormIds[i]!)
-      if (op !== undefined) {
-        const id = op.charId
-        const existingSlot = opIds.indexOf(id)
-        operators.push(op)
-        opIds.push(id)
-        opSlotIndex.push(existingSlot === -1 ? operators.length - 1 : existingSlot)
-        allVals.push(0)
-        singleVals.push(0)
-        selfVals.push(0)
-        fatigueVals.push(0)
-      }
+  for (let i = 0; i < dormIds.length; i++) {
+    const id = dormIds[i]!
+    const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+    if (op !== undefined) {
+      const charId = op.charId
+      const existingSlot = opIds.indexOf(charId)
+      operators.push(op)
+      opIds.push(charId)
+      opSlotIndex.push(existingSlot === -1 ? operators.length - 1 : existingSlot)
+      allVals.push(0)
+      singleVals.push(0)
+      selfVals.push(0)
+      fatigueVals.push(0)
     }
   }
 
   const opCount = operators.length
+  if (opCount === 0) return { rates, details, unquantified }
+
   const operatorMorale = config.operatorMorale
   // Match runtime endpoint tolerance without moving directional skill thresholds (18/20).
   const mood = (id: string) => {
@@ -232,7 +239,7 @@ export function evaluateDormitoryRecovery(
     return value <= 24 && value >= 24 - 1e-8 ? 24 : value
   }
 
-  let global: RiicGlobalContext | undefined
+  let global: RiicGlobalContext | undefined = preparedGlobal
   const getGlobal = (): RiicGlobalContext => (global ??= buildRiicGlobalContext(config, undefined, moraleValues))
 
   let centralAllMax = 0
@@ -242,7 +249,7 @@ export function evaluateDormitoryRecovery(
   const hasZeroIds = zeroIds.length > 0
   for (let i = 0; i < controlIds.length; i++) {
     const id = controlIds[i]!
-    const provider = operatorFor(config, id)
+    const provider = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
     if (
       provider === undefined ||
       (moraleValues.get(id) ?? operatorMorale[id] ?? 24) <= 0 ||
@@ -263,8 +270,6 @@ export function evaluateDormitoryRecovery(
       }
     }
   }
-
-  if (opCount === 0) return { rates, details, unquantified }
 
   const record = (
     slot: number,

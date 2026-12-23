@@ -40,7 +40,7 @@ function validate(value: number, name: string): void { if (!Number.isFinite(valu
 function canStoreBatch(state: ManufacturingState): boolean { return state.capacityWeight - state.storedWeight + EPSILON >= state.formula.storageWeight }
 function assertState(state: ManufacturingState): void {
   validate(state.capacityWeight, 'capacityWeight'); validate(state.storedWeight, 'storedWeight'); validate(state.remainingBaseMinutes, 'remainingBaseMinutes')
-  if (![state.pendingBatches, state.pendingItems, state.lifetimeBatches, state.lifetimeItems].every(Number.isInteger)) throw new Error('Invalid manufacturing counters')
+  if (!Number.isInteger(state.pendingBatches) || !Number.isInteger(state.pendingItems) || !Number.isInteger(state.lifetimeBatches) || !Number.isInteger(state.lifetimeItems)) throw new Error('Invalid manufacturing counters')
 }
 
 /** A quote only; this module never debits materials or LMD. */
@@ -76,7 +76,7 @@ export function advanceManufacturing(state: ManufacturingState, baseMinutes: num
 
 /** Returns the next completion distance in base minutes, or null until payment/space is available. */
 export function nextManufacturingEvent(state: ManufacturingState): number | null { assertState(state); return state.awaitingPayment || state.blockedByStorage ? null : state.remainingBaseMinutes }
-export function collectManufacturing(state: ManufacturingState): CollectManufacturingResult { assertState(state); return { state: { ...structuredClone(state), storedWeight: 0, pendingBatches: 0, pendingItems: 0, blockedByStorage: false }, collectedBatches: state.pendingBatches, collectedItems: state.pendingItems, freedWeight: state.storedWeight } }
+export function collectManufacturing(state: ManufacturingState): CollectManufacturingResult { assertState(state); return { state: { ...state, storedWeight: 0, pendingBatches: 0, pendingItems: 0, blockedByStorage: false }, collectedBatches: state.pendingBatches, collectedItems: state.pendingItems, freedWeight: state.storedWeight } }
 /** Capacity may fall below current stock; retained products are never discarded, but no further batch can begin. */
 export function updateManufacturingCapacity(state: ManufacturingState, capacityWeight: number): ManufacturingState { assertState(state); validate(capacityWeight, 'capacityWeight'); return { ...state, capacityWeight, blockedByStorage: state.awaitingPayment ? state.storedWeight + state.formula.storageWeight > capacityWeight + EPSILON : state.blockedByStorage } }
 export function replaceManufacturingFormula(state: ManufacturingState, formula: ManufacturingFormula | ManufacturingFormulaId): FormulaChangeResult { assertState(state); return resolveFormula(formula).id === state.formula.id ? { state, diagnostics: [] } : { state, diagnostics: ['FORMULA_CHANGE_REQUIRES_EXPLICIT_RESET'] } }
