@@ -132,7 +132,7 @@ export function createMowerProductionIO(state:RuntimeState,production:Controller
   },
   mowerTodoListVisible:()=>todoPage,
   mowerNotificationIO:request=>({
-   delayMicros:request.kind==='sleep'?1_000_000:['tap-notification','tap-collect','tap-close-todo'].includes(request.kind)?1_000_000:0,
+   delayMicros:state.config.mowerFastZeroDelayUI?0:(request.kind==='sleep'?1_000_000:['tap-notification','tap-collect','tap-close-todo'].includes(request.kind)?1_000_000:0),
    observe:():MowerNotificationObservation=>{
     let value:unknown=null
     switch(request.kind){

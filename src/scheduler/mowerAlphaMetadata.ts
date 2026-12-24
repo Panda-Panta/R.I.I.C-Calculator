@@ -31,6 +31,8 @@ interface AlphaMetadataCache {
  idleDormSearchStoppedAtMicros:number|undefined
  opCount:number
  exclSize:number
+ exclItems:string[]
+ resProdRepSize:number
  freeRoom:boolean
  mergeIntervalMinutes:number
  adjustForRunOrders:boolean|undefined
@@ -87,7 +89,12 @@ function isAlphaMetaCacheHit(c:AlphaMetadataCache,actual:MowerSchedulingData,que
  if(now<c.validFromMicros||now>=c.validUntilMicros)return false
  if(actual.posMutationEpoch!==c.posMutationEpoch||actual.idleDormRefreshEpoch!==c.idleDormRefreshEpoch)return false
  if(actual.idleDormSearchExhausted!==c.idleDormSearchExhausted||actual.idleDormSearchStoppedAtMicros!==c.idleDormSearchStoppedAtMicros)return false
- if(actual.groupMoodGapExclusions.length||actual.waitingRecoveryNames.size||actual.busyRestingNames.size||actual.backupGroupTasks.length||actual.dormMoodEstimates.size||actual.excludedCandidates.size)return false
+ if(actual.groupMoodGapExclusions.length||actual.waitingRecoveryNames.size||actual.busyRestingNames.size||actual.backupGroupTasks.length||actual.dormMoodEstimates.size||actual.reservedProductReplacements.size!==c.resProdRepSize)return false
+ if(actual.excludedCandidates.size!==c.exclSize)return false
+ if(c.exclSize){
+  const excl=actual.excludedCandidates,items=c.exclItems
+  for(let i=0;i<c.exclSize;i++)if(!excl.has(items[i]!))return false
+ }
  if(actual.freeRoom!==c.freeRoom||actual.mergeIntervalMinutes!==c.mergeIntervalMinutes||actual.adjustForRunOrders!==c.adjustForRunOrders)return false
  if(actual.groupRestInFullOnMoodGap!==c.groupRestInFullOnMoodGap||actual.groupMoodGapThresholdMinutes!==c.groupMoodGapThresholdMinutes||actual.groupMoodGapMaxExtraWaitHours!==c.groupMoodGapMaxExtraWaitHours)return false
  for(const _ in actual.pendingGroupTransitions)return false
@@ -152,38 +159,49 @@ function captureAlphaMetaCache(actual:MowerSchedulingData,queue:MowerTaskQueue,n
  let validUntilMicros=Infinity
  if(actual.idleDormSearchExhausted&&actual.idleDormSearchStoppedAtMicros!==undefined){
   const until=actual.idleDormSearchStoppedAtMicros+ONE_HOUR_MICROS
-  if(until<=now){const prev=alphaMetaCacheMap.get(actual);if(prev)prev.valid=false;return}
-  if(until<validUntilMicros)validUntilMicros=until
+  if(until<=now){if(now+1<validUntilMicros)validUntilMicros=now+1}
+  else if(until<validUntilMicros)validUntilMicros=until
  }
  const actualOps=actual.operators
- const dorms=actual.dorms,groupDorms=actual.groupDorms
+ const dorms=actual.dorms,groupDorms=actual.groupDorms,hasGroupDorms=groupDorms.length>0
  for(let i=0;i<dorms.length;i++){
   const b=dorms[i]!
   if(!b.name)continue
+  const isGroupDorm=hasGroupDorms&&groupDorms.includes(b)
+  if(!isGroupDorm&&!actual.effectiveFreeSlot(b))continue
+  const op=actualOps[b.name]
+  if(!op)continue
+  const isHigh=op.isHigh()
+  const freeEligible=actual.freeRoom&&!op.restMoodLimit&&!actual.skipIdleDormRelease(op.name)
+  if(!isHigh&&!freeEligible)continue
   if(b.timeMicros!==undefined){
-   if(b.timeMicros<=now){validUntilMicros=-Infinity;break}
-   if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros
-   const ordClamp=b.timeMicros-EIGHT_MIN_MICROS+1_000_000
-   if(ordClamp<=now){validUntilMicros=-Infinity;break}
-   if(ordClamp<validUntilMicros)validUntilMicros=ordClamp
+   if(b.timeMicros<=now){if(now+1<validUntilMicros)validUntilMicros=now+1}
+   else if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros
+   if(isHigh&&(!op.restInFull||!!op.group)){
+    const ordClamp=b.timeMicros-EIGHT_MIN_MICROS+1_000_000
+    if(ordClamp<=now){if(now+1<validUntilMicros)validUntilMicros=now+1}
+    else if(ordClamp<validUntilMicros)validUntilMicros=ordClamp
+   }
   }
-  if(actual.freeRoom){
-   const op=actualOps[b.name]
-   if(op&&!op.restMoodLimit&&hasObservedFullMood(op)&&!actual.skipIdleDormRelease(op.name)){validUntilMicros=-Infinity;break}
+  if(freeEligible&&hasObservedFullMood(op)){
+   if(now+1<validUntilMicros)validUntilMicros=now+1
   }
  }
- if(validUntilMicros>now){
+ if(hasGroupDorms){
   for(let i=0;i<groupDorms.length;i++){
    const b=groupDorms[i]!
    if(!b.name||b.timeMicros===undefined)continue
-   if(b.timeMicros<=now){validUntilMicros=-Infinity;break}
-   if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros
-   const ordClamp=b.timeMicros-EIGHT_MIN_MICROS+1_000_000
-   if(ordClamp<=now){validUntilMicros=-Infinity;break}
-   if(ordClamp<validUntilMicros)validUntilMicros=ordClamp
+   if(b.timeMicros<=now){if(now+1<validUntilMicros)validUntilMicros=now+1}
+   else if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros
+   const op=actualOps[b.name]
+   if(op&&op.isHigh()&&(!op.restInFull||!!op.group)){
+    const ordClamp=b.timeMicros-EIGHT_MIN_MICROS+1_000_000
+    if(ordClamp<=now){if(now+1<validUntilMicros)validUntilMicros=now+1}
+    else if(ordClamp<validUntilMicros)validUntilMicros=ordClamp
+   }
   }
  }
- if(validUntilMicros>now&&actual.groupMoodGapMaxExtraWaitHours>0){
+ if(validUntilMicros>now+1&&actual.groupMoodGapMaxExtraWaitHours>0){
   const extra=toMowerMicros(actual.groupMoodGapMaxExtraWaitHours)
   const grrm=actual.groupRecoveryReturnMicros
   for(const g in grrm){
@@ -193,17 +211,15 @@ function captureAlphaMetaCache(actual:MowerSchedulingData,queue:MowerTaskQueue,n
  }
  const tasks=queue.tasks
  let minReleaseTime=Infinity
- if(validUntilMicros>now){
-  for(let i=0;i<tasks.length;i++){
-   const t=tasks[i]!
-   if(t.backupShiftActive||t.productShiftLocked||t.retainsExecution||t.backupGroupRequest){validUntilMicros=-Infinity;break}
-   if(t.type===T.SHIFT_ON||t.type===T.RELEASE_DORM){
-    if(t.timeMicros<=now){validUntilMicros=-Infinity;break}
-    if(t.timeMicros<validUntilMicros)validUntilMicros=t.timeMicros
-    if(t.type===T.RELEASE_DORM){
-     const rs=t.releaseStartMicros??t.timeMicros
-     if(rs<minReleaseTime)minReleaseTime=rs
-    }
+ for(let i=0;i<tasks.length;i++){
+  const t=tasks[i]!
+  if(t.backupShiftActive||t.productShiftLocked||t.retainsExecution||t.backupGroupRequest){validUntilMicros=-Infinity;break}
+  if(t.type===T.SHIFT_ON||t.type===T.RELEASE_DORM){
+   if(t.timeMicros<=now){if(now+1<validUntilMicros)validUntilMicros=now+1}
+   else if(t.timeMicros<validUntilMicros)validUntilMicros=t.timeMicros
+   if(t.type===T.RELEASE_DORM){
+    const rs=t.releaseStartMicros??t.timeMicros
+    if(rs<minReleaseTime)minReleaseTime=rs
    }
   }
  }
@@ -214,7 +230,7 @@ function captureAlphaMetaCache(actual:MowerSchedulingData,queue:MowerTaskQueue,n
   c={
    valid:false,queue,validFromMicros:now,validUntilMicros,
    posMutationEpoch:0,idleDormRefreshEpoch:0,idleDormSearchExhausted:false,idleDormSearchStoppedAtMicros:undefined,
-   opCount:0,exclSize:0,freeRoom:false,mergeIntervalMinutes:0,adjustForRunOrders:undefined,
+   opCount:0,exclSize:0,exclItems:[],resProdRepSize:0,freeRoom:false,mergeIntervalMinutes:0,adjustForRunOrders:undefined,
    groupRestInFullOnMoodGap:false,groupMoodGapThresholdMinutes:0,groupMoodGapMaxExtraWaitHours:0,
    planCondLen:0,planConds:[],gsCount:0,gsKeys:[],gsVals:[],
    dormCount:0,dormNames:[],dormTimes:[],dormAutoFree:[],
@@ -232,20 +248,36 @@ function captureAlphaMetaCache(actual:MowerSchedulingData,queue:MowerTaskQueue,n
   if(op.currentRoom&&!op.isResting())continue
   const ts=op.timeStampMicros,rate=op.depletionRate
   if(ts!==undefined&&rate!==0){
+   const pred=op.mood-rate*(now-ts)/3_600_000_000
    if(rate<0){
-    const cur=op.currentMood(now)
-    if(cur<op.upperLimit){
-     const cross=ts+Math.floor((op.mood-op.upperLimit)/rate*3_600_000_000)
-     if(cross<=now){c.valid=false;return}
-     if(cross<validUntilMicros)validUntilMicros=cross
-    }
-    if(cur<24){
+    // Extrapolated mood increases with time; once pred > 24, currentMood stays constant at op.mood.
+    if(pred<0){
+     if(now+1<validUntilMicros)validUntilMicros=now+1
+    }else if(pred<=24){
+     if(pred<op.upperLimit){
+      const cross=ts+Math.floor((op.mood-op.upperLimit)/rate*3_600_000_000)
+      const lim=cross>now?cross:now+1
+      if(lim<validUntilMicros)validUntilMicros=lim
+     }
      const cross24=ts+Math.floor((op.mood-24)/rate*3_600_000_000)
-     if(cross24<=now){c.valid=false;return}
-     if(cross24<validUntilMicros)validUntilMicros=cross24
+     const lim24=cross24>now?cross24:now+1
+     if(lim24<validUntilMicros)validUntilMicros=lim24
     }
    }else{
-    c.valid=false;return
+    // Extrapolated mood decreases with time; once pred < 0, currentMood stays constant at op.mood.
+    if(pred>24){
+     if(now+1<validUntilMicros)validUntilMicros=now+1
+    }else if(pred>=0){
+     if(pred>=op.upperLimit){
+      const cross=ts+Math.floor((op.mood-op.upperLimit)/rate*3_600_000_000)
+      const lim=cross>now?cross:now+1
+      if(lim<validUntilMicros)validUntilMicros=lim
+     }
+     if(pred>=24&&now+1<validUntilMicros)validUntilMicros=now+1
+     const cross0=ts+Math.floor(op.mood/rate*3_600_000_000)
+     const lim0=cross0>now?cross0:now+1
+     if(lim0<validUntilMicros)validUntilMicros=lim0
+    }
    }
   }
   wOps[wCount]=op;wMood[wCount]=op.mood;wStamp[wCount]=ts;wRate[wCount]=rate;wPred[wCount]=op.moodIsPrediction
@@ -258,7 +290,15 @@ function captureAlphaMetaCache(actual:MowerSchedulingData,queue:MowerTaskQueue,n
  c.valid=true;c.queue=queue;c.validFromMicros=now;c.validUntilMicros=validUntilMicros
  c.posMutationEpoch=actual.posMutationEpoch;c.idleDormRefreshEpoch=actual.idleDormRefreshEpoch
  c.idleDormSearchExhausted=actual.idleDormSearchExhausted;c.idleDormSearchStoppedAtMicros=actual.idleDormSearchStoppedAtMicros
- c.opCount=ops.length;c.exclSize=actual.excludedCandidates.size
+ c.opCount=ops.length
+ const excl=actual.excludedCandidates
+ c.exclSize=excl.size
+ if(c.exclSize){
+  let ei=0
+  for(const name of excl)c.exclItems[ei++]=name
+  if(c.exclItems.length>ei)c.exclItems.length=ei
+ }
+ c.resProdRepSize=actual.reservedProductReplacements.size
  c.freeRoom=actual.freeRoom;c.mergeIntervalMinutes=actual.mergeIntervalMinutes;c.adjustForRunOrders=actual.adjustForRunOrders
  c.groupRestInFullOnMoodGap=actual.groupRestInFullOnMoodGap;c.groupMoodGapThresholdMinutes=actual.groupMoodGapThresholdMinutes;c.groupMoodGapMaxExtraWaitHours=actual.groupMoodGapMaxExtraWaitHours
  const pc=actual.planConditions
@@ -305,17 +345,19 @@ function hasClosingAutoFreeDorm(data:MowerSchedulingData,plan:MowerTaskPlan):boo
 }
 
 function hasPreferredRestoreCandidate(actual:MowerSchedulingData):boolean {
- const ops=actual.operatorList(),opMap=actual.operators,busy=actual.busyRestingNames
+ const ops=actual.operatorList(),opMap=actual.operators,busy=actual.busyRestingNames,excl=actual.excludedCandidates,resProd=actual.reservedProductReplacements
  for(let i=0;i<ops.length;i++){
   const owner=ops[i]!
   if(!owner.isHigh()||(owner.currentRoom&&!owner.isResting())||owner.room.startsWith('dorm')||busy.has(owner.name))continue
   const current=actual.currentOperator(owner.room,owner.index)
-  if(!current)continue
+  if(!current||busy.has(current.name)||excl.has(current.name)||resProd.has(current.name))continue
   const ordered=owner.multiGroup?mowerSharedReplacements(owner,mowerRestingBindingGroups(actual,owner)):owner.replacement
   const index=ordered.indexOf(current.name)
   if(index<=0)continue
   for(let k=0;k<index;k++){
-   const prefOp=opMap[ordered[k]!]
+   const prefName=ordered[k]!
+   if(busy.has(prefName)||excl.has(prefName)||resProd.has(prefName))continue
+   const prefOp=opMap[prefName]
    if(prefOp&&(!prefOp.currentRoom||prefOp.isResting()))return true
   }
  }
@@ -624,7 +666,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
   }
   task.recoveryPositionVersions=versions
  }
- if(!limited.length&&useActual&&!hasPrefRestore&&!hasRetained&&!hasCheckableFillDorm&&!pending.length&&!actual.groupMoodGapExclusions.length&&!actual.waitingRecoveryNames.size&&!actual.busyRestingNames.size&&!actual.backupGroupTasks.length&&!actual.dormMoodEstimates.size&&!actual.excludedCandidates.size&&!hasNames&&!hasSlots&&!hasGroups){
+ if(!limited.length&&useActual&&!hasPrefRestore&&!hasRetained&&!hasCheckableFillDorm&&!pending.length&&!actual.groupMoodGapExclusions.length&&!actual.waitingRecoveryNames.size&&!actual.busyRestingNames.size&&!actual.backupGroupTasks.length&&!actual.dormMoodEstimates.size&&!actual.reservedProductReplacements.size&&!hasNames&&!hasSlots&&!hasGroups){
   captureAlphaMetaCache(actual,queue,now)
  }else{
   const prev=alphaMetaCacheMap.get(actual);if(prev)prev.valid=false

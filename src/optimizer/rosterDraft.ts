@@ -52,25 +52,41 @@ export function compileCandidateLayout(candidate:CandidateAvailability):LayoutCo
   (candidate.constraints[kind as 'facility'|'roster'|'morale'|'resources'|'conflicts'|'moraleCaveats']??[]).map(text=>({kind,text:`${candidate.name}：${text}`})))
  return {candidateId:candidate.id,assignments,temporal:TEMPORAL_TEMPLATES.has(candidate.id),uncheckedConditions}
 }
+const KNOWN_ROOM_ID_SET = new Set<string>(MOWER_ROOM_IDS)
+const FIXED_ROOM_TYPES: Partial<Record<MowerRoomId, MowerFacilityType>> = {
+  central: 'central', meeting: 'meeting', factory: 'factory', contact: 'contact', train: 'train', recycle: 'recycle',
+}
+
 export function validatePhysicalRoster(workspace:RosterWorkspace):DraftDiagnostic[]{
  const diagnostics:DraftDiagnostic[]=[]
- const fixed:Partial<Record<MowerRoomId,MowerFacilityType>>={central:'central',meeting:'meeting',factory:'factory',contact:'contact',train:'train',recycle:'recycle'}
- for(const roomId of MOWER_ROOM_IDS){
-  const room=workspace.mainPlan.facilities[roomId]
+ const facilities=workspace.mainPlan.facilities
+ for(let i=0;i<MOWER_ROOM_IDS.length;i++){
+  const roomId=MOWER_ROOM_IDS[i]!
+  const room=facilities[roomId]
   if(!room)continue
   if(!Array.isArray(room.slots)){diagnostics.push({code:'INVALID_ROOM',message:`设施工位数据无效：${roomId}`});continue}
   if(room.roomId!==roomId)diagnostics.push({code:'ROOM_ID_MISMATCH',message:`${roomId}：设施标识与记录位置不一致`})
-  const expected=fixed[roomId]??(roomId.startsWith('dormitory_')?'dormitory':roomId.startsWith('gaming_')?'gaming':undefined)
+  const expected=FIXED_ROOM_TYPES[roomId]??(roomId.startsWith('dormitory_')?'dormitory':roomId.startsWith('gaming_')?'gaming':undefined)
   if(expected&&room.type!==expected)diagnostics.push({code:'FIXED_ROOM_TYPE',message:`${roomId}：固定功能房类型不能改为${room.type}`})
  }
- if(Object.keys(workspace.mainPlan.facilities).some(id=>!(MOWER_ROOM_IDS as readonly string[]).includes(id)))diagnostics.push({code:'UNKNOWN_ROOM',message:'存在未定义的额外设施记录'})
+ for(const key in facilities){
+  if(!KNOWN_ROOM_ID_SET.has(key)){diagnostics.push({code:'UNKNOWN_ROOM',message:'存在未定义的额外设施记录'});break}
+ }
  if(diagnostics.length)return diagnostics
- diagnostics.push(...validateRosterWorkspace(workspace).criticalErrors.map(d=>({code:d.code,message:d.message})))
- const counts={manufacture:0,trading:0,power:0}
- for(const id of MOWER_OUTPUT_ROOM_IDS){const room=workspace.mainPlan.facilities[id];if(!room||room.level===0)continue;const t=room.type;if(t in counts)counts[t as keyof typeof counts]++}
- if(counts.manufacture>5||counts.trading>5||counts.power>3)diagnostics.push({code:'FACILITY_COUNT',message:'实体制造/贸易/发电站最多分别为5/5/3间；虚拟设施不增加工位'})
+ const critical=validateRosterWorkspace(workspace).criticalErrors
+ for(let i=0;i<critical.length;i++){const d=critical[i]!;diagnostics.push({code:d.code,message:d.message})}
+ let manuCount=0,tradeCount=0,powerCount=0
+ for(let i=0;i<MOWER_OUTPUT_ROOM_IDS.length;i++){
+  const room=facilities[MOWER_OUTPUT_ROOM_IDS[i]!]
+  if(!room||room.level===0)continue
+  if(room.type==='manufacture')manuCount++
+  else if(room.type==='trading')tradeCount++
+  else if(room.type==='power')powerCount++
+ }
+ if(manuCount>5||tradeCount>5||powerCount>3)diagnostics.push({code:'FACILITY_COUNT',message:'实体制造/贸易/发电站最多分别为5/5/3间；虚拟设施不增加工位'})
  const assigned=new Set<string>()
- for(const room of Object.values(workspace.mainPlan.facilities)){
+ for(const roomKey in facilities){
+  const room=facilities[roomKey as MowerRoomId]
   if(!Number.isInteger(room.level))diagnostics.push({code:'INVALID_LEVEL',message:`${room.roomId}：设施等级须为整数`})
   if(room.level===0)continue
   if(room.type==='manufacture'){
@@ -78,15 +94,18 @@ export function validatePhysicalRoster(workspace:RosterWorkspace):DraftDiagnosti
    if(room.product==='fragment'&&room.level<3)diagnostics.push({code:'RECIPE_LEVEL',message:`${room.roomId}：当前源石碎片配方要求3级制造站`})
   }
   if(room.type==='trading'&&!room.product)diagnostics.push({code:'PRODUCT_REQUIRED',message:`${room.roomId}：请明确贸易策略`})
-  room.slots.forEach((slot,index)=>{
-   if(slot.occupant.kind==='current')diagnostics.push({code:'CURRENT_UNRESOLVED',message:`${room.roomId}：先明确Current实际干员，再生成草案`})
-   if(slot.occupant.kind!=='empty'&&index>=capacity(room.type,room.level))diagnostics.push({code:'SLOT_INDEX',message:`${room.roomId}：占位超出当前等级工位范围`})
-   if(slot.occupant.kind==='operator'){
-    const id=resolveId(slot.occupant.operatorId)
+  const cap=capacity(room.type,room.level)
+  const slots=room.slots
+  for(let index=0;index<slots.length;index++){
+   const occ=slots[index]!.occupant
+   if(occ.kind==='current')diagnostics.push({code:'CURRENT_UNRESOLVED',message:`${room.roomId}：先明确Current实际干员，再生成草案`})
+   if(occ.kind!=='empty'&&index>=cap)diagnostics.push({code:'SLOT_INDEX',message:`${room.roomId}：占位超出当前等级工位范围`})
+   if(occ.kind==='operator'){
+    const id=resolveId(occ.operatorId)
     if(assigned.has(id))diagnostics.push({code:'DUPLICATE_OPERATOR',message:`${OPERATOR_MAP.get(id)?.name??id}：主班重复占位`})
     assigned.add(id)
    }
-  })
+  }
  }
  return diagnostics
 }
@@ -419,9 +438,38 @@ export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,
 /** Coordinate improvement over actual relief teams, preserving special candidates and locked positions. */
 export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory,positions:{roomId:MowerRoomId;slotIndex:number}[],excludedOperatorIds:readonly string[]=[],options:{requireWarmupExhaustion?:boolean}={}):void {
  if (positions.length === 0) return
- const excluded = new Set(excludedOperatorIds.map(resolveId))
+ const excluded = new Set<string>()
+ for (let i = 0; i < excludedOperatorIds.length; i++) excluded.add(resolveId(excludedOperatorIds[i]!))
  const facilities = draft.mainPlan.facilities
+ // Quick check: skip reservedCounts scan if no position can be improved
+ let hasEligiblePos = false
+ for (let pi = 0; pi < positions.length; pi++) {
+  const p = positions[pi]!
+  const room = facilities[p.roomId]
+  if (room.type === 'dormitory' || room.type === 'manufacture' || room.type === 'power') continue
+  if (room.slots[p.slotIndex]!.occupant.kind === 'operator') { hasEligiblePos = true; break }
+ }
+ if (!hasEligiblePos) return
  const reservedCounts = buildReservedCounts(draft)
+ const basePoolByRoomType = new Map<MowerFacilityType, string[]>()
+ const requireWarmup = Boolean(options.requireWarmupExhaustion)
+ const getBasePool = (roomType: MowerFacilityType): string[] => {
+  let cached = basePoolByRoomType.get(roomType)
+  if (cached !== undefined) return cached
+  const skillType = ROOM_SKILL_TYPES.get(roomType)
+  const isRecycle = roomType === 'recycle'
+  const sourceOps = isRecycle ? inventory.operators : (skillType ? operatorsForSkillRoom(inventory, skillType) : [])
+  cached = []
+  for (let i = 0; i < sourceOps.length; i++) {
+   const o = sourceOps[i]!
+   if (excluded.has(o.charId) || o.name === '菲亚梅塔') continue
+   if (!isOrdinaryReplacementCandidate(o.charId, roomType)) continue
+   if (requireWarmup && isWarmupOperatorInFacility(o.charId, roomType, inventory)) continue
+   cached.push(o.charId)
+  }
+  basePoolByRoomType.set(roomType, cached)
+  return cached
+ }
  let lastChangedPi = -1
  for (let pass = 0; pass < 2; pass++) {
   let changed = false
@@ -434,30 +482,30 @@ export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory
    if (room.type === 'dormitory' || slot.occupant.kind !== 'operator') continue
    // Self-contained singletons without colleague synergies (manufacture, power) cannot improve from unassigned pool
    if (room.type === 'manufacture' || room.type === 'power') continue
-   const index = slot.replacements.findIndex(id => isOrdinaryReplacementCandidate(id, room.type))
+   const reps = slot.replacements
+   let index = -1
+   for (let r = 0; r < reps.length; r++) {
+    if (isOrdinaryReplacementCandidate(reps[r]!, room.type)) { index = r; break }
+   }
    if (index < 0) continue
-   const current = resolveId(slot.replacements[index]!)
+   const current = resolveId(reps[index]!)
    if (excluded.has(current)) continue
-   const skillType = ROOM_SKILL_TYPES.get(room.type)
    const isRecycle = room.type === 'recycle'
-   const sourceOps = isRecycle ? inventory.operators : (skillType ? operatorsForSkillRoom(inventory, skillType) : [])
+   const basePool = getBasePool(room.type)
    const candidateIds: string[] = [current]
-   for (let i = 0; i < sourceOps.length; i++) {
-    const o = sourceOps[i]!
-    if (excluded.has(o.charId) || reservedCounts.has(o.charId) || o.name === '菲亚梅塔') continue
-    if (!isOrdinaryReplacementCandidate(o.charId, room.type)) continue
-    if (options.requireWarmupExhaustion && isWarmupOperatorInFacility(o.charId, room.type, inventory)) continue
-    candidateIds.push(o.charId)
+   for (let i = 0; i < basePool.length; i++) {
+    const opId = basePool[i]!
+    if (!reservedCounts.has(opId)) candidateIds.push(opId)
    }
    const best = rankStaffingCandidates(draft, inventory, p, candidateIds, 'backup', { allowNeutral: isRecycle })[0]
    if (best && best !== current) {
-    slot.replacements[index] = best
+    reps[index] = best
     adjustReservedCount(reservedCounts, current, -1)
     adjustReservedCount(reservedCounts, best, 1)
     changed = true
     lastChangedPi = pi
    } else if (!best && room.type === 'trading') {
-    slot.replacements.splice(index, 1)
+    reps.splice(index, 1)
     adjustReservedCount(reservedCounts, current, -1)
     changed = true
     lastChangedPi = pi

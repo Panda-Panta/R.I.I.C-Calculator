@@ -164,6 +164,15 @@ export function retainMowerFailedTask(state:RuntimeState,data:MowerSchedulingDat
  task.executionFailure={reason,rooms:[...rooms],snapshot:snapshot(state,data,task,rooms)}
 }
 
+/** Fast read-only check for any non-replacement-check task retaining an execution failure. */
+export function hasMowerFailedTasks(tasks:readonly MowerTask[]):boolean {
+ for(let i=0;i<tasks.length;i++){
+  const task=tasks[i]!
+  if(task.executionFailure&&!task.replacementCheck)return true
+ }
+ return false
+}
+
 /** Clock/prediction changes cannot admit an exhausted failure. */
 export function resumeMowerFailedTasks(state:RuntimeState,data:MowerSchedulingData,queue:MowerTaskQueue):boolean {
  const tasks=queue.tasks,len=tasks.length
@@ -171,10 +180,10 @@ export function resumeMowerFailedTasks(state:RuntimeState,data:MowerSchedulingDa
  let held:Set<string>|undefined
  for(let i=0;i<len;i++){
   const task=tasks[i]!
-  // Replacement checks use their own scoped observation and reservation snapshots.
-  if(task.replacementCheck)continue
   const failure=task.executionFailure
   if(!failure)continue
+  // Replacement checks use their own scoped observation and reservation snapshots.
+  if(task.replacementCheck)continue
   if(task.waitingForcedRest){
    held??=mowerHeldRestGroups(data,true)
    let stillHeld=false

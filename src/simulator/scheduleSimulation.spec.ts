@@ -258,3 +258,15 @@ it.each([['刺玫',18],['撷英调香师',20]] as const)('integrates %s separate
  }
  expect(schedule).toEqual(before)
 })
+it('opt-in fastScreening mode preserves core shift rules while collapsing sub-second UI clocks and emits explicit diagnostic',()=>{
+ const schedule=scenario('砾','斑点'),before=structuredClone(schedule)
+ const exact=simulateSchedule(schedule,{schedulingModel:'mower-alpha',sampleHours:24,maxStepHours:.25})
+ const fast=simulateSchedule(schedule,{schedulingModel:'mower-alpha',sampleHours:24,maxStepHours:.5,fastScreening:true})
+ expect(exact.success).toBe(true)
+ expect(fast.success).toBe(true)
+ expect(exact.diagnostics.some(d=>d.code==='FAST_SCREENING_SIMULATION_MODEL')).toBe(false)
+ expect(fast.diagnostics.some(d=>d.code==='FAST_SCREENING_SIMULATION_MODEL')).toBe(true)
+ expect(fast.diagnostics.some(d=>d.code==='MOWER_IO_CLOCK_MODEL')).toBe(false)
+ expect(fast.observedHours).toBeCloseTo(24,5)
+ expect(schedule).toEqual(before)
+})

@@ -48,6 +48,8 @@ export interface RuntimeConfig {
   mowerDeviceTiming?: {roomReturnMicros:number}
   /** Explicit headless outer-clock adapter, never used to alter task timestamps. */
   mowerRunLoopClock?: {minimumClockStepMicros:number;notificationSleepMicros:number}
+  /** Fast-screening opt-in: collapses sub-second UI back/notification animation sleeps to 0. */
+  mowerFastZeroDelayUI?: boolean
   mowerSourceRules?: {workaholic:string[];exhaustRequire:string[];restInFull:string[];lowPriority:string[];refreshDrained:string[];refreshTrading?:string[];lingMode:number;standby?:string[];priorityReplacement?:string[];freeRoomExclusions?:string[]}
   fiammetta?: FiammettaPolicy; excludedCandidates?: string[]
   idleOperators?: string[]

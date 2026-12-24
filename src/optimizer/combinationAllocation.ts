@@ -65,12 +65,39 @@ function preservesLocks(before: RosterWorkspace, after: RosterWorkspace, locks: 
 }
 
 export function applyCombinationPolicy(ws: RosterWorkspace, policy: AtomicUnitConfPolicy): void {
-  for (const [source, target] of [['exhaustRequire', 'exhaust_require'], ['restInFull', 'rest_in_full'], ['restingPriorityLow', 'resting_priority'], ['restingPriorityHigh', 'ope_resting_priority'], ['workaholic', 'workaholic']] as const) {
+  const conf = ws.mainPlan.conf
+  const pairs = [
+    ['exhaustRequire', 'exhaust_require'],
+    ['restInFull', 'rest_in_full'],
+    ['restingPriorityLow', 'resting_priority'],
+    ['restingPriorityHigh', 'ope_resting_priority'],
+    ['workaholic', 'workaholic'],
+  ] as const
+  for (let p = 0; p < pairs.length; p++) {
+    const [source, target] = pairs[p]!
     const added = policy[source]
+    const existing = conf[target]
     if (!added?.length) {
-      ws.mainPlan.conf[target] = [...new Set(ws.mainPlan.conf[target].map(id))]
+      if (existing.length === 0) continue
+      const seen = new Set<string>()
+      const out: string[] = []
+      for (let i = 0; i < existing.length; i++) {
+        const resolved = id(existing[i]!)
+        if (!seen.has(resolved)) { seen.add(resolved); out.push(resolved) }
+      }
+      conf[target] = out
     } else {
-      ws.mainPlan.conf[target] = [...new Set([...ws.mainPlan.conf[target], ...added].map(id))]
+      const seen = new Set<string>()
+      const out: string[] = []
+      for (let i = 0; i < existing.length; i++) {
+        const resolved = id(existing[i]!)
+        if (!seen.has(resolved)) { seen.add(resolved); out.push(resolved) }
+      }
+      for (let i = 0; i < added.length; i++) {
+        const resolved = id(added[i]!)
+        if (!seen.has(resolved)) { seen.add(resolved); out.push(resolved) }
+      }
+      conf[target] = out
     }
   }
 }
@@ -165,36 +192,46 @@ function groupVariant(ws: RosterWorkspace, variant: CombinationVariant, locks: A
 }
 
 interface AllocationState {
-  occupied: Map<string, CombinationPlacement>
+  occRoomIdx: Int8Array
+  occRoleBit: Int8Array
+  occSlotIdx: Int8Array
+  opIsWorkaholic: Uint8Array
+  opIsLocked: Uint8Array
   workaholicSet: Set<string>
   freeMainSlots: number[][]
   freeBackupSlotsAll: number[][]
   freeBackupSlotsNonPassive: number[][]
   slotGroups: (string | null)[][]
+  slotIsPassiveAux: Uint8Array[]
   hasFreeMainMask: number
   hasFreeBackupAllMask: number
   hasFreeBackupNonPassiveMask: number
 }
 
-interface PreparedVariantMeta {
-  variant: CombinationVariant
-  hasWhitelist: boolean
-  isSingleton: boolean
-  workaholicIds: Set<string> | undefined
-  pRoomIdx: Int8Array
-  pForceMain: Uint8Array
-  pRoomType: MowerFacilityType[]
-  roomMask: number
-  forceMainRoomMask: number
-  roleRoomMask: number
-  backupBaseAllowed: boolean
-}
+const META_FLAG_WHITELIST = 1
+const META_FLAG_SINGLETON = 2
+const META_FLAG_BACKUP_ALLOWED = 4
+const META_FLAG_HAS_DUP_OP = 8
 
 interface PoolPrepCache {
   layoutSig: string
   valuesLen: number
-  evaluated: PreparedVariantMeta[]
+  opCount: number
+  opIndexById: Map<string, number>
+  variants: CombinationVariant[]
+  vFlags: Uint8Array
+  vRoomMask: Int32Array
+  vForceMainRoomMask: Int32Array
+  vRoleRoomMask: Int32Array
+  vStart: Int32Array
+  vLen: Uint8Array
+  allRoomIdx: Int8Array
+  allOpIdx: Int16Array
+  allForceMain: Uint8Array
+  allVarWorkaholic: Uint8Array
+  allRoomType: MowerFacilityType[]
   warmupDisallowedByInv: WeakMap<OperatorInventory, Uint8Array>
+  usableByManuSig: Map<string, { usableIndices: Int32Array; families: string[] }>
 }
 
 const poolPrepCache = new WeakMap<CombinationPool, PoolPrepCache>()
@@ -209,6 +246,23 @@ function getLayoutSignature(base: RosterWorkspace): string {
   return sig
 }
 
+function getManufactureOccupancySignature(base: RosterWorkspace): string {
+  const f = base.mainPlan.facilities
+  let sig = ''
+  for (let i = 0; i < MOWER_OUTPUT_ROOM_IDS.length; i++) {
+    const r = f[MOWER_OUTPUT_ROOM_IDS[i]!]
+    if (!r || r.type !== 'manufacture') continue
+    sig += `${i}:${r.level}`
+    const slots = r.slots
+    for (let s = 0; s < slots.length; s++) {
+      const occ = slots[s]!.occupant
+      if (occ.kind === 'operator') sig += `,${id(occ.operatorId)}`
+    }
+    sig += ';'
+  }
+  return sig
+}
+
 function getPreparedPool(base: RosterWorkspace, pool: CombinationPool): PoolPrepCache {
   const layoutSig = getLayoutSignature(base)
   const cached = poolPrepCache.get(pool)
@@ -216,31 +270,77 @@ function getPreparedPool(base: RosterWorkspace, pool: CombinationPool): PoolPrep
     return cached
   }
   const facilities = base.mainPlan.facilities
-  const evaluated: PreparedVariantMeta[] = []
-  for (let i = 0; i < pool.values.length; i++) {
-    const val = pool.values[i]!
+  const values = pool.values
+  const vTotal = values.length
+  let evalCount = 0
+  let totalPlacements = 0
+  for (let i = 0; i < vTotal; i++) {
+    const val = values[i]!
+    if (val.status === 'evaluated') {
+      evalCount++
+      totalPlacements += val.variant.placements.length
+    }
+  }
+
+  const variants: CombinationVariant[] = new Array(evalCount)
+  const vFlags = new Uint8Array(evalCount)
+  const vRoomMask = new Int32Array(evalCount)
+  const vForceMainRoomMask = new Int32Array(evalCount)
+  const vRoleRoomMask = new Int32Array(evalCount)
+  const vStart = new Int32Array(evalCount)
+  const vLen = new Uint8Array(evalCount)
+  const allRoomIdx = new Int8Array(totalPlacements)
+  const allOpIdx = new Int16Array(totalPlacements)
+  const allForceMain = new Uint8Array(totalPlacements)
+  const allVarWorkaholic = new Uint8Array(totalPlacements)
+  const allRoomType: MowerFacilityType[] = new Array(totalPlacements)
+
+  const opIndexById = new Map<string, number>()
+  let opCount = 0
+  let eIdx = 0
+  let pCursor = 0
+
+  for (let i = 0; i < vTotal; i++) {
+    const val = values[i]!
     if (val.status !== 'evaluated') continue
     const v = val.variant
     const placements = v.placements
     const len = placements.length
-    const pRoomIdx = new Int8Array(len)
-    const pForceMain = new Uint8Array(len)
-    const pRoomType: MowerFacilityType[] = new Array(len)
-    const workaholicIds = v.policy.workaholic?.length ? new Set(v.policy.workaholic.map(id)) : undefined
+    const workaholicList = v.policy.workaholic
+    const workaholicIds = workaholicList && workaholicList.length > 0 ? new Set(workaholicList.map(id)) : undefined
     const boostIds = ATOMIC_PRESENCE_BOOST_IDS.get(v.definitionId)
     let backupBaseAllowed = true
+    let hasDupOp = false
     let roomMask = 0
     let forceMainRoomMask = 0
     let roleRoomMask = 0
+
+    variants[eIdx] = v
+    vStart[eIdx] = pCursor
+    vLen[eIdx] = len
+
     for (let pi = 0; pi < len; pi++) {
       const p = placements[pi]!
       const room = facilities[p.roomId]
       const rType = room.type
       const rIdx = ROOM_INDEX.get(p.roomId) ?? -1
-      pRoomIdx[pi] = rIdx
-      pRoomType[pi] = rType
+      allRoomIdx[pCursor] = rIdx
+      allRoomType[pCursor] = rType
+      let opIdx = opIndexById.get(p.operatorId)
+      if (opIdx === undefined) {
+        opIdx = opCount++
+        opIndexById.set(p.operatorId, opIdx)
+      }
+      if (!hasDupOp) {
+        for (let prev = 0; prev < pi; prev++) {
+          if (allOpIdx[pCursor - pi + prev] === opIdx) { hasDupOp = true; break }
+        }
+      }
+      allOpIdx[pCursor] = opIdx
+      const isVarWorkaholic = workaholicIds !== undefined && workaholicIds.has(p.operatorId)
+      allVarWorkaholic[pCursor] = isVarWorkaholic ? 1 : 0
       const forceMain = rType === 'dormitory' || (boostIds !== undefined && (rType === 'factory' || rType === 'train') && boostIds.has(p.operatorId))
-      pForceMain[pi] = forceMain ? 1 : 0
+      allForceMain[pCursor] = forceMain ? 1 : 0
       if (rIdx >= 0) {
         const bit = 1 << rIdx
         roomMask |= bit
@@ -248,30 +348,44 @@ function getPreparedPool(base: RosterWorkspace, pool: CombinationPool): PoolPrep
         else roleRoomMask |= bit
       }
       if (!forceMain && backupBaseAllowed) {
-        if (!isOrdinaryReplacementCandidate(p.operatorId, rType) || (workaholicIds !== undefined && workaholicIds.has(p.operatorId))) {
+        if (!isOrdinaryReplacementCandidate(p.operatorId, rType) || isVarWorkaholic) {
           backupBaseAllowed = false
         }
       }
+      pCursor++
     }
-    evaluated.push({
-      variant: v,
-      hasWhitelist: ATOMIC_WHITELIST_IDS.has(v.definitionId),
-      isSingleton: v.definitionId === 'singleton',
-      workaholicIds,
-      pRoomIdx,
-      pForceMain,
-      pRoomType,
-      roomMask,
-      forceMainRoomMask,
-      roleRoomMask,
-      backupBaseAllowed,
-    })
+
+    let flags = 0
+    if (ATOMIC_WHITELIST_IDS.has(v.definitionId)) flags |= META_FLAG_WHITELIST
+    if (v.definitionId === 'singleton') flags |= META_FLAG_SINGLETON
+    if (backupBaseAllowed) flags |= META_FLAG_BACKUP_ALLOWED
+    if (hasDupOp) flags |= META_FLAG_HAS_DUP_OP
+    vFlags[eIdx] = flags
+    vRoomMask[eIdx] = roomMask
+    vForceMainRoomMask[eIdx] = forceMainRoomMask
+    vRoleRoomMask[eIdx] = roleRoomMask
+    eIdx++
   }
+
   const entry: PoolPrepCache = {
     layoutSig,
-    valuesLen: pool.values.length,
-    evaluated,
+    valuesLen: vTotal,
+    opCount,
+    opIndexById,
+    variants,
+    vFlags,
+    vRoomMask,
+    vForceMainRoomMask,
+    vRoleRoomMask,
+    vStart,
+    vLen,
+    allRoomIdx,
+    allOpIdx,
+    allForceMain,
+    allVarWorkaholic,
+    allRoomType,
     warmupDisallowedByInv: new WeakMap(),
+    usableByManuSig: new Map(),
   }
   poolPrepCache.set(pool, entry)
   return entry
@@ -280,15 +394,22 @@ function getPreparedPool(base: RosterWorkspace, pool: CombinationPool): PoolPrep
 function getWarmupDisallowedFlags(prep: PoolPrepCache, inventory: OperatorInventory): Uint8Array {
   let flags = prep.warmupDisallowedByInv.get(inventory)
   if (flags !== undefined) return flags
-  const list = prep.evaluated
-  flags = new Uint8Array(list.length)
-  for (let i = 0; i < list.length; i++) {
-    const meta = list[i]!
-    if (!meta.backupBaseAllowed) { flags[i] = 1; continue }
-    const placements = meta.variant.placements
-    for (let pi = 0; pi < placements.length; pi++) {
-      if (meta.pForceMain[pi]) continue
-      if (isWarmupOperatorInFacility(placements[pi]!.operatorId, meta.pRoomType[pi]!, inventory)) {
+  const count = prep.variants.length
+  const vFlags = prep.vFlags
+  const vStart = prep.vStart
+  const vLen = prep.vLen
+  const allForceMain = prep.allForceMain
+  const allRoomType = prep.allRoomType
+  flags = new Uint8Array(count)
+  for (let i = 0; i < count; i++) {
+    if ((vFlags[i]! & META_FLAG_BACKUP_ALLOWED) === 0) { flags[i] = 1; continue }
+    const placements = prep.variants[i]!.placements
+    const start = vStart[i]!
+    const len = vLen[i]!
+    for (let pi = 0; pi < len; pi++) {
+      const k = start + pi
+      if (allForceMain[k]) continue
+      if (isWarmupOperatorInFacility(placements[pi]!.operatorId, allRoomType[k]!, inventory)) {
         flags[i] = 1
         break
       }
@@ -298,90 +419,193 @@ function getWarmupDisallowedFlags(prep: PoolPrepCache, inventory: OperatorInvent
   return flags
 }
 
-function buildAllocationState(ws: RosterWorkspace, locks: AllocationLocks): AllocationState {
-  const occupied = new Map<string, CombinationPlacement>()
-  const workaholicSet = new Set<string>()
-  const workaholics = ws.mainPlan.conf.workaholic
-  for (let i = 0; i < workaholics.length; i++) workaholicSet.add(id(workaholics[i]!))
-
+function createAllocationState(prep: PoolPrepCache, locks: AllocationLocks): AllocationState {
+  const opCount = prep.opCount
+  const opIsLocked = new Uint8Array(opCount)
+  if (locks.lockedOperators && locks.lockedOperators.size > 0) {
+    for (const opId of locks.lockedOperators) {
+      const idx = prep.opIndexById.get(opId)
+      if (idx !== undefined) opIsLocked[idx] = 1
+    }
+  }
   const freeMainSlots: number[][] = new Array(ROOM_COUNT)
   const freeBackupSlotsAll: number[][] = new Array(ROOM_COUNT)
   const freeBackupSlotsNonPassive: number[][] = new Array(ROOM_COUNT)
   const slotGroups: (string | null)[][] = new Array(ROOM_COUNT)
-  let hasFreeMainMask = 0
-  let hasFreeBackupAllMask = 0
-  let hasFreeBackupNonPassiveMask = 0
-  const lockedPos = locks.lockedPositions
-  const hasLockedPos = Boolean(lockedPos && lockedPos.size > 0)
-  const facilities = ws.mainPlan.facilities
-
-  for (let rIdx = 0; rIdx < ROOM_COUNT; rIdx++) {
-    const roomId = MOWER_ROOM_IDS[rIdx]!
-    const room = facilities[roomId]
-    if (!room) {
-      freeMainSlots[rIdx] = []
-      freeBackupSlotsAll[rIdx] = []
-      freeBackupSlotsNonPassive[rIdx] = []
-      slotGroups[rIdx] = []
-      continue
-    }
-    const slots = room.slots
-    const isDorm = room.type === 'dormitory'
-    const mainFree: number[] = []
-    const backupAll: number[] = []
-    const backupNonPassive: number[] = []
-    const groups: (string | null)[] = new Array(slots.length)
-
-    for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
-      const slot = slots[slotIndex]!
-      groups[slotIndex] = slot.groupId
-      const occ = slot.occupant
-      let occResolved: string | undefined
-      if (occ.kind === 'operator') {
-        occResolved = id(occ.operatorId)
-        occupied.set(occResolved, { roomId: room.roomId, slotIndex, role: 'main', operatorId: occResolved })
-      }
-      if (!isDorm && slot.replacements.length > 0) {
-        for (let r = 0; r < slot.replacements.length; r++) {
-          const ref = slot.replacements[r]!
-          if (!isOrdinaryReplacementCandidate(ref, room.type)) continue
-          const repId = id(ref)
-          occupied.set(repId, { roomId: room.roomId, slotIndex, role: 'backup', operatorId: repId })
-        }
-      }
-      if (hasLockedPos && lockedPos!.has(`${roomId}:${slotIndex}`)) continue
-      if (slot.replacements.length === 0) {
-        if (occ.kind === 'empty' || occ.kind === 'free') {
-          mainFree.push(slotIndex)
-        }
-        if (occ.kind !== 'current' && !(occResolved !== undefined && workaholicSet.has(occResolved))) {
-          backupAll.push(slotIndex)
-          if (!isPassiveAuxiliarySlot(roomId, slot.groupId)) {
-            backupNonPassive.push(slotIndex)
-          }
-        }
-      }
-    }
-    freeMainSlots[rIdx] = mainFree
-    freeBackupSlotsAll[rIdx] = backupAll
-    freeBackupSlotsNonPassive[rIdx] = backupNonPassive
-    slotGroups[rIdx] = groups
-    const bit = 1 << rIdx
-    if (mainFree.length > 0) hasFreeMainMask |= bit
-    if (backupAll.length > 0) hasFreeBackupAllMask |= bit
-    if (backupNonPassive.length > 0) hasFreeBackupNonPassiveMask |= bit
+  const slotIsPassiveAux: Uint8Array[] = new Array(ROOM_COUNT)
+  for (let i = 0; i < ROOM_COUNT; i++) {
+    freeMainSlots[i] = []
+    freeBackupSlotsAll[i] = []
+    freeBackupSlotsNonPassive[i] = []
+    slotGroups[i] = []
+    slotIsPassiveAux[i] = new Uint8Array(0)
   }
-
   return {
-    occupied,
-    workaholicSet,
+    occRoomIdx: new Int8Array(opCount),
+    occRoleBit: new Int8Array(opCount),
+    occSlotIdx: new Int8Array(opCount),
+    opIsWorkaholic: new Uint8Array(opCount),
+    opIsLocked,
+    workaholicSet: new Set<string>(),
     freeMainSlots,
     freeBackupSlotsAll,
     freeBackupSlotsNonPassive,
     slotGroups,
-    hasFreeMainMask,
-    hasFreeBackupAllMask,
-    hasFreeBackupNonPassiveMask,
+    slotIsPassiveAux,
+    hasFreeMainMask: 0,
+    hasFreeBackupAllMask: 0,
+    hasFreeBackupNonPassiveMask: 0,
+  }
+}
+
+function updateRoomAllocationState(
+  state: AllocationState,
+  ws: RosterWorkspace,
+  rIdx: number,
+  lockedPos: ReadonlySet<string> | undefined,
+  hasLockedPos: boolean,
+  opIndexById: Map<string, number>,
+): void {
+  const roomId = MOWER_ROOM_IDS[rIdx]!
+  const room = ws.mainPlan.facilities[roomId]
+  const mainFree = state.freeMainSlots[rIdx]!
+  const backupAll = state.freeBackupSlotsAll[rIdx]!
+  const backupNonPassive = state.freeBackupSlotsNonPassive[rIdx]!
+  mainFree.length = 0
+  backupAll.length = 0
+  backupNonPassive.length = 0
+  const bit = 1 << rIdx
+  if (!room) {
+    state.slotGroups[rIdx]!.length = 0
+    state.hasFreeMainMask &= ~bit
+    state.hasFreeBackupAllMask &= ~bit
+    state.hasFreeBackupNonPassiveMask &= ~bit
+    return
+  }
+  const slots = room.slots
+  const sLen = slots.length
+  const isDorm = room.type === 'dormitory'
+  const canBePassive = roomId === 'factory' || roomId === 'train'
+  const groups = state.slotGroups[rIdx]!
+  groups.length = sLen
+  let passiveArr = state.slotIsPassiveAux[rIdx]!
+  if (passiveArr.length < sLen) {
+    passiveArr = new Uint8Array(sLen)
+    state.slotIsPassiveAux[rIdx] = passiveArr
+  }
+  const { occRoomIdx, occRoleBit, occSlotIdx, workaholicSet } = state
+  const hasWorkaholics = workaholicSet.size > 0
+
+  for (let slotIndex = 0; slotIndex < sLen; slotIndex++) {
+    const slot = slots[slotIndex]!
+    groups[slotIndex] = slot.groupId
+    const isPassive = canBePassive && !slot.groupId
+    passiveArr[slotIndex] = isPassive ? 1 : 0
+    const occ = slot.occupant
+    let occResolved: string | undefined
+    if (occ.kind === 'operator') {
+      occResolved = id(occ.operatorId)
+      const opIdx = opIndexById.get(occResolved)
+      if (opIdx !== undefined) {
+        occRoomIdx[opIdx] = rIdx
+        occRoleBit[opIdx] = 0
+        occSlotIdx[opIdx] = slotIndex
+      }
+    }
+    if (!isDorm && slot.replacements.length > 0) {
+      for (let r = 0; r < slot.replacements.length; r++) {
+        const ref = slot.replacements[r]!
+        if (!isOrdinaryReplacementCandidate(ref, room.type)) continue
+        const repId = id(ref)
+        const opIdx = opIndexById.get(repId)
+        if (opIdx !== undefined) {
+          occRoomIdx[opIdx] = rIdx
+          occRoleBit[opIdx] = 1
+          occSlotIdx[opIdx] = slotIndex
+        }
+      }
+    }
+    if (hasLockedPos && lockedPos!.has(`${roomId}:${slotIndex}`)) continue
+    if (slot.replacements.length === 0) {
+      if (occ.kind === 'empty' || occ.kind === 'free') {
+        mainFree.push(slotIndex)
+      }
+      if (occ.kind !== 'current' && !(occResolved !== undefined && hasWorkaholics && workaholicSet.has(occResolved))) {
+        backupAll.push(slotIndex)
+        if (!isPassive) {
+          backupNonPassive.push(slotIndex)
+        }
+      }
+    }
+  }
+  if (mainFree.length > 0) state.hasFreeMainMask |= bit
+  else state.hasFreeMainMask &= ~bit
+  if (backupAll.length > 0) state.hasFreeBackupAllMask |= bit
+  else state.hasFreeBackupAllMask &= ~bit
+  if (backupNonPassive.length > 0) state.hasFreeBackupNonPassiveMask |= bit
+  else state.hasFreeBackupNonPassiveMask &= ~bit
+}
+
+function refreshAllocationState(state: AllocationState, ws: RosterWorkspace, locks: AllocationLocks, prep: PoolPrepCache): void {
+  state.occRoomIdx.fill(-1)
+  state.opIsWorkaholic.fill(0)
+  state.workaholicSet.clear()
+  const workaholics = ws.mainPlan.conf.workaholic
+  const opIndexById = prep.opIndexById
+  for (let i = 0; i < workaholics.length; i++) {
+    const wId = id(workaholics[i]!)
+    state.workaholicSet.add(wId)
+    const opIdx = opIndexById.get(wId)
+    if (opIdx !== undefined) state.opIsWorkaholic[opIdx] = 1
+  }
+  state.hasFreeMainMask = 0
+  state.hasFreeBackupAllMask = 0
+  state.hasFreeBackupNonPassiveMask = 0
+  const lockedPos = locks.lockedPositions
+  const hasLockedPos = Boolean(lockedPos && lockedPos.size > 0)
+  for (let rIdx = 0; rIdx < ROOM_COUNT; rIdx++) {
+    updateRoomAllocationState(state, ws, rIdx, lockedPos, hasLockedPos, opIndexById)
+  }
+}
+
+function updateAllocationStateForAccepted(
+  state: AllocationState,
+  ws: RosterWorkspace,
+  locks: AllocationLocks,
+  prep: PoolPrepCache,
+  idx: number,
+  variant: CombinationVariant,
+): void {
+  const opIndexById = prep.opIndexById
+  const addedWorkaholics = variant.policy.workaholic
+  let dirtyRoomsMask = 0
+  if (addedWorkaholics && addedWorkaholics.length > 0) {
+    for (let i = 0; i < addedWorkaholics.length; i++) {
+      const wId = id(addedWorkaholics[i]!)
+      if (!state.workaholicSet.has(wId)) {
+        state.workaholicSet.add(wId)
+        const opIdx = opIndexById.get(wId)
+        if (opIdx !== undefined) {
+          state.opIsWorkaholic[opIdx] = 1
+          const prevRoom = state.occRoomIdx[opIdx]!
+          if (prevRoom >= 0) dirtyRoomsMask |= 1 << prevRoom
+        }
+      }
+    }
+  }
+  const start = prep.vStart[idx]!
+  const len = prep.vLen[idx]!
+  const allRoomIdx = prep.allRoomIdx
+  for (let pi = 0; pi < len; pi++) {
+    const rIdx = allRoomIdx[start + pi]!
+    if (rIdx >= 0) dirtyRoomsMask |= 1 << rIdx
+  }
+  const lockedPos = locks.lockedPositions
+  const hasLockedPos = Boolean(lockedPos && lockedPos.size > 0)
+  for (let rIdx = 0; dirtyRoomsMask !== 0; rIdx++) {
+    if ((dirtyRoomsMask & (1 << rIdx)) === 0) continue
+    dirtyRoomsMask &= ~(1 << rIdx)
+    updateRoomAllocationState(state, ws, rIdx, lockedPos, hasLockedPos, opIndexById)
   }
 }
 
@@ -392,85 +616,65 @@ const matchedRolesScratch = new Uint8Array(32)
 
 /** Reuse each legal room footprint, but reserve currently free seats in both shifts. */
 function remapFreePrepared(
-  meta: PreparedVariantMeta,
+  prep: PoolPrepCache,
+  idx: number,
   roleBit: 0 | 1,
-  locks: AllocationLocks,
   state: AllocationState,
   hasLockedOps: boolean,
   preservePassive: boolean,
   fullMainMask: number,
   fullBackupMask: number,
 ): CombinationVariant | null {
-  const original = meta.variant
-  const placements = original.placements
-  const len = placements.length
-  const { occupied, workaholicSet, freeMainSlots, freeBackupSlotsAll, freeBackupSlotsNonPassive, slotGroups } = state
-  const pRoomIdx = meta.pRoomIdx
-  const pForceMain = meta.pForceMain
+  const start = prep.vStart[idx]!
+  const len = prep.vLen[idx]!
+  const allRoomIdx = prep.allRoomIdx
+  const allOpIdx = prep.allOpIdx
+  const allForceMain = prep.allForceMain
+  const { occRoomIdx, occRoleBit, occSlotIdx, opIsWorkaholic, opIsLocked, freeMainSlots, freeBackupSlotsAll, freeBackupSlotsNonPassive, slotGroups, slotIsPassiveAux } = state
 
-  // Fast fail-first check: any placement targeting a room with zero free slots MUST already be occupied there.
-  if (roleBit === 0) {
-    if ((meta.roomMask & fullMainMask) !== 0) {
-      for (let pi = 0; pi < len; pi++) {
-        const rIdx = pRoomIdx[pi]!
-        if ((fullMainMask & (1 << rIdx)) === 0) continue
-        const p = placements[pi]!
-        const existing = occupied.get(p.operatorId)
-        if (existing === undefined || existing.roomId !== p.roomId || existing.role !== 'main') return null
-      }
-    }
-  } else {
-    if ((meta.roleRoomMask & fullBackupMask) !== 0 || (meta.forceMainRoomMask & fullMainMask) !== 0) {
-      for (let pi = 0; pi < len; pi++) {
-        const rIdx = pRoomIdx[pi]!
-        const forceMain = pForceMain[pi]!
-        const isFull = forceMain ? ((fullMainMask & (1 << rIdx)) !== 0) : ((fullBackupMask & (1 << rIdx)) !== 0)
-        if (!isFull) continue
-        const p = placements[pi]!
-        const existing = occupied.get(p.operatorId)
-        const wantRole: RosterRole = forceMain ? 'main' : 'backup'
-        if (existing === undefined || existing.roomId !== p.roomId || existing.role !== wantRole) return null
-      }
+  // Phase 1: pure read-only flat typed-array check (zero scratch writes, zero string lookups).
+  let allOccupied = true
+  for (let pi = 0; pi < len; pi++) {
+    const k = start + pi
+    const opIdx = allOpIdx[k]!
+    const rIdx = allRoomIdx[k]!
+    const actualRoleBit = allForceMain[k]! ? 0 : roleBit
+    const eRoom = occRoomIdx[opIdx]!
+    if (eRoom >= 0) {
+      if (eRoom !== rIdx || occRoleBit[opIdx] !== actualRoleBit) return null
+    } else {
+      if (hasLockedOps && opIsLocked[opIdx] === 1) return null
+      if (((actualRoleBit === 0 ? fullMainMask : fullBackupMask) & (1 << rIdx)) !== 0) return null
+      allOccupied = false
     }
   }
+  if (allOccupied) return null
 
-  const lockedOps = locks.lockedOperators
-  const variantWorkaholicIds = meta.workaholicIds
-  const useNonPassive = preservePassive && !meta.isSingleton
-
-  let allOccupied = true
+  // Phase 2: allocate free seats and validate multi-slot capacity & group invariants.
+  const useNonPassive = preservePassive && (prep.vFlags[idx]! & META_FLAG_SINGLETON) === 0
+  const allVarWorkaholic = prep.allVarWorkaholic
   let seenGroup: string | null = null
   let touchedCount = 0
   let didIncrement = false
 
   for (let pi = 0; pi < len; pi++) {
-    const p = placements[pi]!
-    const rIdx = pRoomIdx[pi]!
-    const forceMain = pForceMain[pi]!
+    const k = start + pi
+    const opIdx = allOpIdx[k]!
+    const rIdx = allRoomIdx[k]!
+    const forceMain = allForceMain[k]!
     const actualRoleBit = forceMain ? 0 : roleBit
-    const actualRoleStr: RosterRole = actualRoleBit === 0 ? 'main' : 'backup'
-    const existing = occupied.get(p.operatorId)
-
-    if (hasLockedOps && lockedOps!.has(p.operatorId) && (!existing || existing.roomId !== p.roomId || existing.role !== actualRoleStr)) {
-      if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = pRoomIdx[t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
-      return null
-    }
-    if (existing !== undefined && (existing.roomId !== p.roomId || existing.role !== actualRoleStr)) {
-      if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = pRoomIdx[t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
-      return null
-    }
+    const eRoom = occRoomIdx[opIdx]!
 
     let slotIdx: number
-    if (existing !== undefined) {
-      slotIdx = existing.slotIndex
+    if (eRoom >= 0) {
+      slotIdx = occSlotIdx[opIdx]!
     } else {
-      allOccupied = false
       const freeList = actualRoleBit === 0
         ? freeMainSlots[rIdx]!
         : (useNonPassive ? freeBackupSlotsNonPassive[rIdx]! : freeBackupSlotsAll[rIdx]!)
       const used = actualRoleBit === 0 ? usedMainScratch[rIdx]! : usedBackupScratch[rIdx]!
       if (used >= freeList.length) {
-        if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = pRoomIdx[t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
+        if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = allRoomIdx[start + t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
         return null
       }
       slotIdx = freeList[used]!
@@ -481,17 +685,17 @@ function remapFreePrepared(
     touchedCount = pi + 1
 
     // Pre-check groupVariant invariants before committing to cloneWorkspace.
-    if (!forceMain && !workaholicSet.has(p.operatorId) && (variantWorkaholicIds === undefined || !variantWorkaholicIds.has(p.operatorId))) {
-      const g = slotGroups[rIdx]![slotIdx] ?? null
-      if (useNonPassive && actualRoleBit === 1 && existing !== undefined && isPassiveAuxiliarySlot(p.roomId, g)) {
-        if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = pRoomIdx[t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
+    if (!forceMain && opIsWorkaholic[opIdx] === 0 && allVarWorkaholic[k] === 0) {
+      if (useNonPassive && actualRoleBit === 1 && eRoom >= 0 && slotIsPassiveAux[rIdx]![slotIdx] === 1) {
+        if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = allRoomIdx[start + t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
         return null
       }
+      const g = slotGroups[rIdx]![slotIdx] ?? null
       if (g) {
         if (seenGroup === null) {
           seenGroup = g
         } else if (seenGroup !== g) {
-          if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = pRoomIdx[t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
+          if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = allRoomIdx[start + t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
           return null
         }
       }
@@ -501,9 +705,10 @@ function remapFreePrepared(
     matchedRolesScratch[pi] = actualRoleBit
   }
 
-  if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = pRoomIdx[t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
-  if (allOccupied) return null
+  if (didIncrement) for (let t = 0; t < touchedCount; t++) { const ri = allRoomIdx[start + t]!; usedMainScratch[ri] = 0; usedBackupScratch[ri] = 0 }
 
+  const original = prep.variants[idx]!
+  const placements = original.placements
   const outPlacements: CombinationPlacement[] = new Array(len)
   for (let pi = 0; pi < len; pi++) {
     const p = placements[pi]!
@@ -524,26 +729,29 @@ function remapFreePrepared(
 export function hasCompleteRestrictedProduction(base: RosterWorkspace, variant: CombinationVariant): boolean {
   const whitelist = ATOMIC_WHITELIST_IDS.get(variant.definitionId)
   if (!whitelist) return true
-  const coreSet = new Set(variant.coreOperatorIds)
-  const roomIds = new Set<CombinationPlacement['roomId']>()
-  for (let i = 0; i < variant.placements.length; i++) {
-    const p = variant.placements[i]!
-    if (base.mainPlan.facilities[p.roomId].type === 'manufacture') roomIds.add(p.roomId)
+  const coreIds = variant.coreOperatorIds
+  const facilities = base.mainPlan.facilities
+  const placements = variant.placements
+  const roomIds: CombinationPlacement['roomId'][] = []
+  for (let i = 0; i < placements.length; i++) {
+    const rid = placements[i]!.roomId
+    if (facilities[rid].type === 'manufacture' && !roomIds.includes(rid)) roomIds.push(rid)
   }
-  for (const roomId of roomIds) {
-    const room = base.mainPlan.facilities[roomId]
+  for (let ri = 0; ri < roomIds.length; ri++) {
+    const roomId = roomIds[ri]!
+    const room = facilities[roomId]
     const crew = new Set<string>()
     for (let i = 0; i < room.slots.length; i++) {
       const occ = room.slots[i]!.occupant
       if (occ.kind === 'operator') crew.add(id(occ.operatorId))
     }
-    for (let i = 0; i < variant.placements.length; i++) {
-      const p = variant.placements[i]!
+    for (let i = 0; i < placements.length; i++) {
+      const p = placements[i]!
       if (p.roomId === roomId) crew.add(p.operatorId)
     }
     if (crew.size !== facilityCapacity(room.type, room.level)) return false
     for (const operator of crew) {
-      if (!coreSet.has(operator) && !whitelist.has(operator)) return false
+      if (!coreIds.includes(operator) && !whitelist.has(operator)) return false
     }
   }
   return true
@@ -557,77 +765,168 @@ export function allocateCombinationSkeleton(base: RosterWorkspace, pool: Combina
   const prep = getPreparedPool(base, pool)
   const warmupFlags = locks.requireWarmupExhaustion ? getWarmupDisallowedFlags(prep, locks.warmupInventory!) : undefined
 
-  const usableIndices: number[] = []
-  const familySet = new Set<string>()
-  const families: string[] = []
-  const evaluated = prep.evaluated
-  for (let i = 0; i < evaluated.length; i++) {
-    const meta = evaluated[i]!
-    if (meta.hasWhitelist && !hasCompleteRestrictedProduction(base, meta.variant)) continue
-    usableIndices.push(i)
-    const defId = meta.variant.definitionId
-    if (!familySet.has(defId)) {
-      familySet.add(defId)
-      families.push(defId)
+  const evaluatedVariants = prep.variants
+  const vFlags = prep.vFlags
+  const vRoomMask = prep.vRoomMask
+  const vForceMainRoomMask = prep.vForceMainRoomMask
+  const vRoleRoomMask = prep.vRoleRoomMask
+  const manuSig = getManufactureOccupancySignature(base)
+  let usableCache = prep.usableByManuSig.get(manuSig)
+  if (usableCache === undefined) {
+    const usableList: number[] = []
+    const familySet = new Set<string>()
+    const families: string[] = []
+    for (let i = 0; i < evaluatedVariants.length; i++) {
+      const v = evaluatedVariants[i]!
+      if ((vFlags[i]! & META_FLAG_WHITELIST) !== 0 && !hasCompleteRestrictedProduction(base, v)) continue
+      usableList.push(i)
+      const defId = v.definitionId
+      if (!familySet.has(defId)) {
+        familySet.add(defId)
+        families.push(defId)
+      }
     }
+    usableCache = { usableIndices: Int32Array.from(usableList), families }
+    prep.usableByManuSig.set(manuSig, usableCache)
   }
+  const { usableIndices, families } = usableCache
+  const uLen = usableIndices.length
 
   let forcedPos = -1
   if (preferredVariant) {
     const prefId = preferredVariant.id
-    for (let i = 0; i < usableIndices.length; i++) {
-      if (evaluated[usableIndices[i]!]!.variant.id === prefId) { forcedPos = i; break }
+    for (let i = 0; i < uLen; i++) {
+      if (evaluatedVariants[usableIndices[i]!]!.id === prefId) { forcedPos = i; break }
     }
   } else if (branch > 0 && families.length > 0) {
     const targetFamily = families[(branch - 1) % Math.max(1, families.length)]
-    for (let i = 0; i < usableIndices.length; i++) {
-      if (evaluated[usableIndices[i]!]!.variant.definitionId === targetFamily) { forcedPos = i; break }
+    for (let i = 0; i < uLen; i++) {
+      if (evaluatedVariants[usableIndices[i]!]!.definitionId === targetFamily) { forcedPos = i; break }
     }
   }
 
-  let rankedIndices: number[]
-  if (forcedPos > 0) {
-    rankedIndices = new Array<number>(usableIndices.length)
-    rankedIndices[0] = usableIndices[forcedPos]!
-    let out = 1
-    for (let i = 0; i < usableIndices.length; i++) {
-      if (i !== forcedPos) rankedIndices[out++] = usableIndices[i]!
-    }
-  } else {
-    rankedIndices = usableIndices
-  }
-
+  const hasLockedPos = Boolean(locks.lockedPositions && locks.lockedPositions.size > 0)
   const hasLockedOps = Boolean(locks.lockedOperators && locks.lockedOperators.size > 0)
+  const useFastInPlace = !hasLockedPos && !hasLockedOps
   const preservePassive = Boolean(locks.preservePassiveAuxiliaryPrimary)
-  let state = buildAllocationState(workspace, locks)
+  const state = createAllocationState(prep, locks)
+  refreshAllocationState(state, workspace, locks, prep)
 
   for (let roleBit: 0 | 1 = 0; roleBit <= 1; roleBit = (roleBit + 1) as 0 | 1) {
+    if (roleBit === 0 && state.hasFreeMainMask === 0) continue
+    if (roleBit === 1 && state.hasFreeBackupAllMask === 0 && state.hasFreeMainMask === 0) break
     let fullMainMask = ~state.hasFreeMainMask
     let fullBackupAllMask = ~state.hasFreeBackupAllMask
     let fullBackupNonPassiveMask = ~state.hasFreeBackupNonPassiveMask
-    for (let i = 0; i < rankedIndices.length; i++) {
-      const idx = rankedIndices[i]!
-      const meta = evaluated[idx]!
+    for (let step = 0; step < uLen; step++) {
+      const ui = forcedPos > 0 ? (step === 0 ? forcedPos : (step <= forcedPos ? step - 1 : step)) : step
+      const idx = usableIndices[ui]!
       let fullBackupMask = 0
+      const flags = vFlags[idx]!
       if (roleBit === 0) {
-        if ((meta.roomMask & state.hasFreeMainMask) === 0) continue
+        if ((vRoomMask[idx]! & state.hasFreeMainMask) === 0) continue
       } else {
-        if (!meta.backupBaseAllowed) continue
+        if ((flags & META_FLAG_BACKUP_ALLOWED) === 0) continue
         if (warmupFlags !== undefined && warmupFlags[idx] === 1) continue
-        const useNonPassive = preservePassive && !meta.isSingleton
+        const useNonPassive = preservePassive && (flags & META_FLAG_SINGLETON) === 0
         const freeBackupMask = useNonPassive ? state.hasFreeBackupNonPassiveMask : state.hasFreeBackupAllMask
-        if ((meta.roleRoomMask & freeBackupMask) === 0 && (meta.forceMainRoomMask & state.hasFreeMainMask) === 0) continue
+        if ((vRoleRoomMask[idx]! & freeBackupMask) === 0 && (vForceMainRoomMask[idx]! & state.hasFreeMainMask) === 0) continue
         fullBackupMask = useNonPassive ? fullBackupNonPassiveMask : fullBackupAllMask
       }
-      const variant = remapFreePrepared(meta, roleBit, locks, state, hasLockedOps, preservePassive, fullMainMask, fullBackupMask)
+      const variant = remapFreePrepared(prep, idx, roleBit, state, hasLockedOps, preservePassive, fullMainMask, fullBackupMask)
       if (!variant) continue
-      const placed = applyCombinationVariant(workspace, variant)
-      if (!placed) continue
-      if (!groupVariant(placed, variant, locks)) continue
-      if (!preservesLocks(workspace, placed, locks)) continue
-      workspace = placed
+      if (useFastInPlace && (flags & META_FLAG_HAS_DUP_OP) === 0) {
+        const placements = variant.placements
+        const pLen = placements.length
+        const facilities = workspace.mainPlan.facilities
+        // Validate slot bounds & compatibility (remapFreePrepared already proved operator uniqueness across workspace).
+        let canApply = true
+        for (let pi = 0; pi < pLen; pi++) {
+          const p = placements[pi]!
+          const room = facilities[p.roomId]
+          if (!room || p.slotIndex >= facilityCapacity(room.type, room.level)) { canApply = false; break }
+          for (let prev = 0; prev < pi; prev++) {
+            const q = placements[prev]!
+            if (q.roomId === p.roomId && q.slotIndex === p.slotIndex && q.role === p.role) { canApply = false; break }
+          }
+          if (!canApply) break
+          const slot = room.slots[p.slotIndex]
+          if (p.role === 'main') {
+            if (slot && (slot.occupant.kind === 'current' || (slot.occupant.kind === 'operator' && id(slot.occupant.operatorId) !== p.operatorId))) {
+              canApply = false; break
+            }
+          } else if (slot) {
+            if (slot.occupant.kind === 'current') { canApply = false; break }
+            for (let r = 0; r < slot.replacements.length; r++) {
+              if (id(slot.replacements[r]!) !== p.operatorId) { canApply = false; break }
+            }
+            if (!canApply) break
+          }
+        }
+        if (!canApply) continue
+
+        // Save touched slots and conf arrays for lightweight transactional rollback if groupVariant rejects.
+        const savedSlots: { room: typeof facilities[MowerRoomId]; prevLen: number; slotIndex: number; prevSlot: typeof facilities[MowerRoomId]['slots'][number] | undefined }[] = new Array(pLen)
+        for (let pi = 0; pi < pLen; pi++) {
+          const p = placements[pi]!
+          const room = facilities[p.roomId]
+          const prevLen = room.slots.length
+          const existing = room.slots[p.slotIndex]
+          savedSlots[pi] = {
+            room,
+            prevLen,
+            slotIndex: p.slotIndex,
+            prevSlot: existing ? {
+              ...existing,
+              occupant: existing.occupant.kind === 'operator' ? { kind: 'operator', operatorId: existing.occupant.operatorId } : { kind: existing.occupant.kind },
+              replacements: existing.replacements.length > 0 ? [...existing.replacements] : [],
+            } : undefined,
+          }
+        }
+        const conf = workspace.mainPlan.conf
+        const prevExhaust = conf.exhaust_require
+        const prevRestInFull = conf.rest_in_full
+        const prevRestLow = conf.resting_priority
+        const prevRestHigh = conf.ope_resting_priority
+        const prevWorkaholic = conf.workaholic
+
+        for (let pi = 0; pi < pLen; pi++) {
+          const p = placements[pi]!
+          const room = facilities[p.roomId]
+          while (room.slots.length <= p.slotIndex) room.slots.push({ occupant: { kind: 'empty' }, groupId: null, replacements: [] })
+          const slot = room.slots[p.slotIndex]!
+          if (p.role === 'main') {
+            if (slot.occupant.kind !== 'operator') slot.occupant = { kind: 'operator', operatorId: p.operatorId }
+          } else {
+            if (!slot.replacements.length) slot.replacements = [p.operatorId]
+          }
+        }
+
+        if (!groupVariant(workspace, variant, locks)) {
+          // Roll back in reverse order.
+          for (let pi = pLen - 1; pi >= 0; pi--) {
+            const snap = savedSlots[pi]!
+            if (snap.prevSlot !== undefined) snap.room.slots[snap.slotIndex] = snap.prevSlot
+            snap.room.slots.length = snap.prevLen
+          }
+          conf.exhaust_require = prevExhaust
+          conf.rest_in_full = prevRestInFull
+          conf.resting_priority = prevRestLow
+          conf.ope_resting_priority = prevRestHigh
+          conf.workaholic = prevWorkaholic
+          continue
+        }
+      } else {
+        const placed = applyCombinationVariant(workspace, variant)
+        if (!placed) continue
+        if (!groupVariant(placed, variant, locks)) continue
+        if (!preservesLocks(workspace, placed, locks)) continue
+        workspace = placed
+      }
       variants.push(variant)
-      state = buildAllocationState(workspace, locks)
+      updateAllocationStateForAccepted(state, workspace, locks, prep, idx, variant)
+      if (roleBit === 0 && state.hasFreeMainMask === 0) break
+      if (roleBit === 1 && state.hasFreeBackupAllMask === 0 && state.hasFreeMainMask === 0) break
       fullMainMask = ~state.hasFreeMainMask
       fullBackupAllMask = ~state.hasFreeBackupAllMask
       fullBackupNonPassiveMask = ~state.hasFreeBackupNonPassiveMask
@@ -891,38 +1190,64 @@ export function refineCombinationAllocation(ws: RosterWorkspace, inventory: Oper
 
 /** Core presence alone protects a formed combination; optional members are gap fillers. */
 export function activeCombinationCoreIds(ws: RosterWorkspace, pool: CombinationPool): Set<string> {
-  const mainByRoom = new Map<MowerRoomId, Set<string>>()
-  const backupByRoom = new Map<MowerRoomId, Set<string>>()
-  for (const room of Object.values(ws.mainPlan.facilities)) {
-    const mainSet = new Set<string>()
-    const backupSet = new Set<string>()
-    for (let i = 0; i < room.slots.length; i++) {
-      const slot = room.slots[i]!
-      if (slot.occupant.kind === 'operator') mainSet.add(id(slot.occupant.operatorId))
-      const firstBackup = physicalBackupOperatorIds(room, slot)[0]
-      if (firstBackup) backupSet.add(firstBackup)
+  const mainByRoomIdx: (Set<string> | undefined)[] = new Array(ROOM_COUNT)
+  const backupByRoomIdx: (Set<string> | undefined)[] = new Array(ROOM_COUNT)
+  const facilities = ws.mainPlan.facilities
+  for (let rIdx = 0; rIdx < ROOM_COUNT; rIdx++) {
+    const room = facilities[MOWER_ROOM_IDS[rIdx]!]
+    if (!room) continue
+    let mainSet: Set<string> | undefined
+    let backupSet: Set<string> | undefined
+    const slots = room.slots
+    const isDorm = room.type === 'dormitory'
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i]!
+      if (slot.occupant.kind === 'operator') {
+        (mainSet ??= new Set()).add(id(slot.occupant.operatorId))
+      }
+      if (!isDorm && slot.replacements.length > 0) {
+        for (let r = 0; r < slot.replacements.length; r++) {
+          const ref = slot.replacements[r]!
+          if (isOrdinaryReplacementCandidate(ref, room.type)) {
+            (backupSet ??= new Set()).add(id(ref))
+            break
+          }
+        }
+      }
     }
-    mainByRoom.set(room.roomId, mainSet)
-    backupByRoom.set(room.roomId, backupSet)
+    mainByRoomIdx[rIdx] = mainSet
+    backupByRoomIdx[rIdx] = backupSet
   }
+  const values = pool.values
   const cores = new Set<string>()
-  for (let i = 0; i < pool.values.length; i++) {
-    const value = pool.values[i]!
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!
     if (value.status !== 'evaluated') continue
-    const coreSet = new Set(value.variant.coreOperatorIds)
-    const core = value.variant.placements.filter(p => coreSet.has(p.operatorId))
-    if (!core.length) continue
-    for (const role of ['main', 'backup'] as const) {
-      let ok = true
-      for (let c = 0; c < core.length; c++) {
-        const p = core[c]!
-        const set = role === 'main' || ws.mainPlan.facilities[p.roomId].type === 'dormitory'
-          ? mainByRoom.get(p.roomId) : backupByRoom.get(p.roomId)
-        if (!set?.has(p.operatorId)) { ok = false; break }
+    const v = value.variant
+    const coreIds = v.coreOperatorIds
+    if (coreIds.length === 0) continue
+    const placements = v.placements
+    let mainOk = true
+    let backupOk = true
+    let hasCore = false
+    for (let pi = 0; pi < placements.length; pi++) {
+      const p = placements[pi]!
+      if (!coreIds.includes(p.operatorId)) continue
+      hasCore = true
+      const rIdx = ROOM_INDEX.get(p.roomId) ?? -1
+      if (rIdx < 0) { mainOk = false; backupOk = false; break }
+      if (mainOk) {
+        const mSet = mainByRoomIdx[rIdx]
+        if (mSet === undefined || !mSet.has(p.operatorId)) mainOk = false
       }
-      if (ok) {
-        for (let c = 0; c < core.length; c++) cores.add(core[c]!.operatorId)
+      if (backupOk) {
+        const bSet = facilities[p.roomId].type === 'dormitory' ? mainByRoomIdx[rIdx] : backupByRoomIdx[rIdx]
+        if (bSet === undefined || !bSet.has(p.operatorId)) backupOk = false
       }
+      if (!mainOk && !backupOk) break
+    }
+    if (hasCore && (mainOk || backupOk)) {
+      for (let c = 0; c < coreIds.length; c++) cores.add(coreIds[c]!)
     }
   }
   return cores
@@ -930,26 +1255,41 @@ export function activeCombinationCoreIds(ws: RosterWorkspace, pool: CombinationP
 
 /** Labels are derived from final placements, never retained after the combination is broken. */
 export function appliedMainCombinations(ws: RosterWorkspace, pool: CombinationPool): string[] {
-  const mainByRoom = new Map<MowerRoomId, Set<string>>()
-  for (const room of Object.values(ws.mainPlan.facilities)) {
-    const set = new Set<string>()
-    for (let i = 0; i < room.slots.length; i++) {
-      const occ = room.slots[i]!.occupant
-      if (occ.kind === 'operator') set.add(id(occ.operatorId))
+  const mainByRoom: Partial<Record<MowerRoomId, Set<string>>> = {}
+  const facilities = ws.mainPlan.facilities
+  for (let rIdx = 0; rIdx < ROOM_COUNT; rIdx++) {
+    const roomId = MOWER_ROOM_IDS[rIdx]!
+    const room = facilities[roomId]
+    if (!room) continue
+    let set: Set<string> | undefined
+    const slots = room.slots
+    for (let i = 0; i < slots.length; i++) {
+      const occ = slots[i]!.occupant
+      if (occ.kind === 'operator') (set ??= new Set()).add(id(occ.operatorId))
     }
-    mainByRoom.set(room.roomId, set)
+    if (set !== undefined) mainByRoom[roomId] = set
   }
+  const values = pool.values
   const result = new Set<string>()
-  for (let i = 0; i < pool.values.length; i++) {
-    const value = pool.values[i]!
-    const coreSet = new Set(value.variant.coreOperatorIds)
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]!.variant
+    const defId = v.definitionId
+    if (result.has(defId)) continue
+    const coreIds = v.coreOperatorIds
+    const placements = v.placements
     let ok = true
-    for (let pIdx = 0; pIdx < value.variant.placements.length; pIdx++) {
-      const p = value.variant.placements[pIdx]!
-      if (!coreSet.has(p.operatorId)) continue
-      if (!mainByRoom.get(p.roomId)?.has(p.operatorId)) { ok = false; break }
+    for (let pi = 0; pi < placements.length; pi++) {
+      const p = placements[pi]!
+      const set = mainByRoom[p.roomId]
+      if (set !== undefined && set.has(p.operatorId)) continue
+      if (coreIds.includes(p.operatorId)) { ok = false; break }
     }
-    if (ok) result.add(value.variant.definitionId)
+    if (ok) result.add(defId)
   }
-  return ATOMIC_UNITS.filter(unit => result.has(unit.id)).map(unit => unit.id)
+  const out: string[] = []
+  for (let i = 0; i < ATOMIC_UNITS.length; i++) {
+    const unitId = ATOMIC_UNITS[i]!.id
+    if (result.has(unitId)) out.push(unitId)
+  }
+  return out
 }

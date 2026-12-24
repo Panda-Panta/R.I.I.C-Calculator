@@ -83,10 +83,30 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   const raw=schedule.sourceWorkspace.compatibility.facilityMetadata?.[room.roomId]?.rawProduct
   return [room.roomId,typeof raw==='string'&&parseProduct(raw)===room.product?raw:serializeProduct(room.type,room.product)??null]
  }))
+ let cachedActualProducts:Record<string,string>={}
+ let actualProductsDirty=true
+ let cachedFacilityProducts:Record<string,string|null>|undefined
+ const markProductsDirty=()=>{actualProductsDirty=true;cachedFacilityProducts=undefined}
+ const actualProducts=()=>{
+  if(actualProductsDirty){
+   const next:Record<string,string>={}
+   for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;next[m.roomId]=manufacturingProductId(m.state.formula.id)}
+   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;next[t.roomId]=t.product}
+   cachedActualProducts=next
+   actualProductsDirty=false
+  }
+  return cachedActualProducts
+ }
+ const getFacilityProducts=():Record<string,string|null>=>{
+  if(cachedFacilityProducts===undefined||actualProductsDirty){
+   cachedFacilityProducts={...baseProducts,...actualProducts()}
+  }
+  return cachedFacilityProducts
+ }
  Object.defineProperties(state,{
   mowerInventoryCounts:{configurable:true,enumerable:true,get:()=>Object.fromEntries(MOWER_INVENTORY_ITEMS.map(item=>[item.name,ledger.balances[item.resource]??0]))},
-  mowerFacilityProducts:{configurable:true,enumerable:true,get:()=>({...baseProducts,...actualProducts()})},
-  mowerFacilityTypes:{configurable:true,enumerable:true,get:()=>({...observedFacilityTypes})},
+  mowerFacilityProducts:{configurable:true,enumerable:true,get:getFacilityProducts},
+  mowerFacilityTypes:{configurable:true,enumerable:true,get:()=>observedFacilityTypes},
  })
  let recycle: ReturnType<typeof createRecycleTimeline> | undefined
  const capacityByEvaluation=new WeakMap<ProductionFrame['evaluations'],Map<string,{moodBand:number;bonus:number}>>()
@@ -98,8 +118,6 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
  const cachedStaticTradeCap=new Map<string,ReturnType<typeof evaluateTradeOrderCapacity>>()
  let opening:ResourceAmounts|undefined=warmupHours===0?{...ledger.balances}:undefined,openingIn:ResourceAmounts={},openingOut:ResourceAmounts={}
  let completedOrderLmd=0
- let cachedActualProducts:Record<string,string>={}
- let actualProductsDirty=true
  const unsupported=(code:string,message:string)=>{valid=false;diagnostic(code,message)}
  const record=(type:string,extra:Omit<ProductionEvent,'type'|'time'>={},time=state.time)=>events.push({time,type,...extra})
  // Append-only, local ownership: avoid cloning the complete ledger for every manufactured item.
@@ -196,7 +214,7 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     let m=manufactures.get(room.id)
     if(!m){const formula:ManufacturingFormulaId=room.product==='exp'?'exp-medium':room.product==='fragment'?(options.fragmentFormulaByRoom?.[room.id]??(schedule.sourceWorkspace.compatibility.facilityMetadata?.[room.id]?.rawProduct==='orirock_device'?'fragment-device':'fragment-orirock')):'gold'
      if(room.level<MANUFACTURING_FORMULAS[formula].requiredRoomLevel){unsupported('MANUFACTURE_FORMULA_LEVEL',`${room.id}：所选配方不满足设施等级，未计产出`);continue}
-     m={completedByProduct:{},roomId:room.id,state:startManufacturing({formula,capacityWeight:0,paymentAuthorized:false}),blockedHours:0,blockedMaterialHours:0,collectedItems:0};manufactures.set(room.id,m);manufactureList.push(m);actualProductsDirty=true}
+     m={completedByProduct:{},roomId:room.id,state:startManufacturing({formula,capacityWeight:0,paymentAuthorized:false}),blockedHours:0,blockedMaterialHours:0,collectedItems:0};manufactures.set(room.id,m);manufactureList.push(m);markProductsDirty()}
     let bonus:number
     if(staticKey!==undefined){
      const cachedBonus=cachedStaticManuBonus.get(room.id)
@@ -218,7 +236,7 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     }
    }else if(room.type==='trading'){
     let t=trades.get(room.id)
-    if(!t){let hash=seed;for(const c of room.id)hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;t={product:room.strategy==='orundum'?'orundum':'lmd',roomId:room.id,active:null,pending:[],completedOrders:0,collectedOrders:0,blockedHours:0,limit:0,disabled:false,rng:hash};trades.set(room.id,t);tradeList.push(t);actualProductsDirty=true}
+    if(!t){let hash=seed;for(const c of room.id)hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;t={product:room.strategy==='orundum'?'orundum':'lmd',roomId:room.id,active:null,pending:[],completedOrders:0,collectedOrders:0,blockedHours:0,limit:0,disabled:false,rng:hash};trades.set(room.id,t);tradeList.push(t);markProductsDirty()}
     let capacity:ReturnType<typeof evaluateTradeOrderCapacity>|undefined
     if(staticKey!==undefined){
      capacity=cachedStaticTradeCap.get(room.id)
@@ -247,7 +265,7 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   const previous=m.state
   m.state={...startManufacturing({formula,capacityWeight:previous.capacityWeight,paymentAuthorized:false}),lifetimeItems:previous.lifetimeItems,lifetimeBatches:previous.lifetimeBatches}
   delete m.pendingSwitch
-  actualProductsDirty=true
+  markProductsDirty()
   record('product-switched',{roomId:m.roomId,fromProduct,toProduct:target})
  }
  const synchronizeProducts=(frame:ProductionFrame)=>{
@@ -285,19 +303,9 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    if(target===t.product)continue
    const room=frame.config.rooms.find(r=>r.id===t.roomId)!
    if(!['lmd','orundum'].includes(target)||room.level<3){reject(t.roomId,target,'贸易订单类型切换需要三级设施及有效订单类型');continue}
-   const previous=t.product;t.product=target;actualProductsDirty=true
+   const previous=t.product;t.product=target;markProductsDirty()
    record('product-switched',{roomId:t.roomId,fromProduct:previous,toProduct:target})
   }
- }
- const actualProducts=()=>{
-  if(actualProductsDirty){
-   const next:Record<string,string>={}
-   for(let i=0;i<manufactureList.length;i++){const m=manufactureList[i]!;next[m.roomId]=manufacturingProductId(m.state.formula.id)}
-   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;next[t.roomId]=t.product}
-   cachedActualProducts=next
-   actualProductsDirty=false
-  }
-  return cachedActualProducts
  }
  const finish=(frame:ProductionFrame)=>{
   for(let i=0;i<tradeList.length;i++){const t=tradeList[i]!;if(t.active&&t.active.remainingBaseMinutes<=EPS){
@@ -337,12 +345,20 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    catch(error){t.disabled=true;unsupported('ORDER_DISTRIBUTION_UNSUPPORTED',`${t.roomId}：${String(error)}`)}
   }}
  }
+ let lastPowerRooms:AppConfig['rooms']|undefined
+ let cachedPowerRoomIds:string[]=[]
  const chargeRate=(f:ProductionFrame)=>{
+  const rooms=f.config.rooms
+  if(rooms!==lastPowerRooms){
+   lastPowerRooms=rooms
+   const ids:string[]=[]
+   for(let i=0;i<rooms.length;i++){const r=rooms[i]!;if(r.type==='power')ids.push(r.id)}
+   cachedPowerRoomIds=ids
+  }
   let bonus=0
-  const rooms=f.config.rooms,evals=f.evaluations
-  for(let i=0;i<rooms.length;i++){
-   const r=rooms[i]!
-   if(r.type==='power')bonus+=(evals[r.id]!.efficiencyPercent-100)/100
+  const evals=f.evaluations
+  for(let i=0;i<cachedPowerRoomIds.length;i++){
+   bonus+=(evals[cachedPowerRoomIds[i]!]!.efficiencyPercent-100)/100
   }
   return Math.max(0,1+bonus)/6
  }

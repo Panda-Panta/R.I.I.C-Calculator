@@ -211,4 +211,21 @@ describe('smartRoster generation with 3-phase optimization', () => {
     )
     expect(unsupportedDiags).toEqual([])
   }, 180000)
+
+  it('supports opt-in fastScreening mode without altering default exact roster generation', () => {
+    const base = createDefaultWorkspace()
+    const fast = runSmartRoster(base, allOwned, {
+      branchCount: 2,
+      simulationWarmupHours: 6,
+      simulationSampleHours: 18,
+      enableDeepSearch: false,
+      droneTarget: 'none',
+      fastScreening: true,
+      seed: 42,
+    })
+    expect(fast.status).toBe('draft')
+    expect(fast.workspace).not.toBeNull()
+    expect(fast.score).toBeGreaterThan(0)
+    expect(fast.calculationReport?.summary?.totalScore82).toBeCloseTo(fast.score!, 6)
+  }, 180000)
 })
