@@ -56,56 +56,183 @@ export function generateMowerDormTasks(batches:MowerDormBatch[],data:MowerSchedu
  mergeMowerReleaseDorm(result,data.mergeIntervalMinutes);return result
 }
 
+function hasOwnKeys(obj:Record<string,unknown>|undefined):boolean {
+ if(!obj)return false
+ for(const _ in obj)return true
+ return false
+}
+function hasClosingAutoFreeDorm(data:MowerSchedulingData,plan:MowerTaskPlan):boolean {
+ const dorms=data.dorms
+ let hasAutoFree=false
+ for(let i=0;i<dorms.length;i++){if(dorms[i]!.autoFree){hasAutoFree=true;break}}
+ if(!hasAutoFree)return false
+ for(const room in plan){
+  const row=plan[room]!,planRow=data.plan[room]
+  if(!planRow)continue
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(name===''||name==='Current'||name==='Free'||planRow[index]!==name)continue
+   for(let i=0;i<dorms.length;i++){
+    const b=dorms[i]!
+    if(b.autoFree&&b.position[0]===room&&b.position[1]===index)return true
+   }
+  }
+ }
+ return false
+}
 export function mowerArrangementResources(plan:MowerTaskPlan):{names:Set<string>;slots:Set<string>} {
- return {names:new Set(Object.values(plan).flat().filter(n=>!['Current','Free',''].includes(n))),slots:new Set(Object.entries(plan).flatMap(([room,row])=>row.flatMap((name,index)=>name!=='Current'?[alphaPosition(room,index)]:[])))}
+ const names=new Set<string>(),slots=new Set<string>()
+ for(const room in plan){
+  const row=plan[room]!
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(name!=='Current'){
+    slots.add(alphaPosition(room,index))
+    if(name!=='Free'&&name!=='')names.add(name)
+   }
+  }
+ }
+ return {names,slots}
 }
 export function mowerAfterPendingArrangements(plan:MowerTaskPlan,pending:MowerTask[]):number {
+ if(!pending.length)return -Infinity
  const resources=mowerArrangementResources(plan)
- return Math.max(-Infinity,...pending.filter(task=>{const other=mowerArrangementResources(task.plan);return [...resources.names].some(n=>other.names.has(n))||[...resources.slots].some(s=>other.slots.has(s))}).map(task=>task.timeMicros+1_000_000))
+ let max=-Infinity
+ for(let i=0;i<pending.length;i++){
+  const task=pending[i]!,tPlan=task.plan
+  let overlaps=false
+  for(const room in tPlan){
+   const row=tPlan[room]!
+   for(let index=0;index<row.length;index++){
+    const name=row[index]!
+    if(name!=='Current'){
+     if(resources.slots.has(alphaPosition(room,index))||(name!=='Free'&&name!==''&&resources.names.has(name))){overlaps=true;break}
+    }
+   }
+   if(overlaps)break
+  }
+  if(overlaps){const next=task.timeMicros+1_000_000;if(next>max)max=next}
+ }
+ return max
 }
 function generateAlphaDormTasks(batches:MowerDormBatch[],data:MowerSchedulingData,existing:MowerReturnTargets,pending:MowerTask[]):MowerTask[] {
  if(!batches.length)return []
- const shadow=projectMowerArrangements(data,[]),ordered=batches.map(b=>({...b,dorms:b.dorms.map(d=>({...d,position:[...d.position] as [string,number]}))})).sort((a,b)=>a.timeMicros-b.timeMicros)
+ const ordered=batches.length>1?batches.slice().sort((a,b)=>a.timeMicros-b.timeMicros):batches
+ let shadow:MowerSchedulingData=data,cloned=false
+ const resetBedIndices=new Set<number>()
+ let hasResetAutoFree=false
+ let deferredTransitions:Record<string,boolean>|undefined
+ const ensureShadow=()=>{
+  if(cloned)return
+  shadow=projectMowerArrangements(data,[])
+  cloned=true
+  if(resetBedIndices.size){
+   for(const idx of resetBedIndices)shadow.dorms[idx]!.reset()
+   resetBedIndices.clear()
+  }
+  if(deferredTransitions){
+   commitMowerGroupShifts(shadow,deferredTransitions)
+   deferredTransitions=undefined
+  }
+ }
+ if(hasOwnKeys(data.pendingGroupTransitions))ensureShadow()
+ let hasMultiOrIndep:boolean|undefined
+ const dataHasMultiOrIndep=()=>{
+  if(hasMultiOrIndep===undefined){
+   hasMultiOrIndep=false
+   const list=shadow.operatorList()
+   for(let i=0;i<list.length;i++){const op=list[i]!;if(op.multiGroup||op.independentRest){hasMultiOrIndep=true;break}}
+  }
+  return hasMultiOrIndep
+ }
+ const hasExisting=hasOwnKeys(existing)
+ let lastNonNullIndex=-1
+ for(let i=ordered.length-1;i>=0;i--){if(ordered[i]!.restInFull!==null){lastNonNullIndex=i;break}}
  const result:MowerTask[]=[],planned=new Set<string>(),now=data.nowMicros
- const releasePositions=new Map(data.dorms.filter(b=>b.name).map(b=>[b.name,b.position]))
  const add=(plan:MowerTaskPlan,type:typeof T.SHIFT_ON,time:number,metadata='')=>{const task=new MowerTask({plan,type,metadata});task.timeMicros=time;result.push(task)}
- for(const batch of ordered){
+ for(let batchIdx=0;batchIdx<ordered.length;batchIdx++){
+  const batch=ordered[batchIdx]!
   const plan:MowerTaskPlan={}
-  for(const bed of batch.dorms){
+  const batchDorms=batch.dorms
+  for(let dIdx=0;dIdx<batchDorms.length;dIdx++){
+   const bed=batchDorms[dIdx]!
    // A return can be postponed by backup dependencies after personal recovery completes.
    const op=shadow.operators[bed.name];if(!bed.name||!op||batch.restInFull!==null&&planned.has(op.name))continue
    if(!op.isHigh()||batch.restInFull===null){
     if(batch.restInFull===null&&shadow.skipIdleDormRelease(op.name))continue
     if(!shadow.plan[op.currentRoom]||op.currentIndex<0||op.currentIndex>=shadow.plan[op.currentRoom]!.length)continue
-    const projected=shadow.dorms.find(d=>d.name===op.name)
+    let projectedIdx=-1
+    const sDorms=shadow.dorms
+    for(let k=0;k<sDorms.length;k++){
+     if((cloned||!resetBedIndices.has(k))&&sDorms[k]!.name===op.name){projectedIdx=k;break}
+    }
+    const projected=projectedIdx>=0?sDorms[projectedIdx]!:undefined
     // A projected return can close a temporary bed before the physical return succeeds.
-    const position=projected?.position??(batch.restInFull===null?releasePositions.get(op.name):undefined)
+    let position=projected?.position
+    if(!position&&batch.restInFull===null){
+     const origDorms=data.dorms
+     for(let k=origDorms.length-1;k>=0;k--)if(origDorms[k]!.name===op.name){position=origDorms[k]!.position;break}
+    }
     if(!position)continue
-    const [room,index]=position;projected?.reset()
+    const [room,index]=position
+    if(projected){
+     if(cloned)projected.reset()
+     else{resetBedIndices.add(projectedIdx);if(projected.autoFree)hasResetAutoFree=true}
+    }
     const row=Array(shadow.plan[room]!.length).fill('Current');row[index]='Free'
     if(batch.restInFull===null){
      if(shadow.freeRoom){const releasePlan={[room]:row};add(releasePlan,T.RELEASE_DORM,Math.max(batch.timeMicros,now-1_000_000,mowerAfterPendingArrangements(releasePlan,pending)),op.name);if(!op.isHigh())planned.add(op.name)}
      continue
     }
     ;(plan[room]??=Array(row.length).fill('Current'))[index]='Free'
-   }else for(const name of op.group?shadow.shiftGroupMembers(op.group):[op.name]){
-    const member=shadow.operators[name]!
-    if(member.independentRest&&(name!==op.name||mowerRestingBindingGroups(shadow,member).length))continue
-    let room=member.room,index=member.index
-    const old=existing[name]
-    if(old){const [r,i]=old,native=shadow.plan[r]?.[i];if(native!==undefined&&(!plan[r]||['Current',name].includes(plan[r]![i]!))&&(native===name||!batch.dorms.some(d=>d.name===native))){room=r;index=i}}
-    const row=plan[room]??=Array(shadow.plan[room]!.length).fill('Current')
-    if(!['Current',name].includes(row[index]!)){room=member.room;index=member.index;plan[room]??=Array(shadow.plan[room]!.length).fill('Current')}
-    plan[room]![index]=name;planned.add(name)
+   }else{
+    const members=op.group?shadow.shiftGroupMembers(op.group):[op.name]
+    for(let m=0;m<members.length;m++){
+     const name=members[m]!
+     const member=shadow.operators[name]!
+     if(member.independentRest&&(name!==op.name||mowerRestingBindingGroups(shadow,member).length))continue
+     let room=member.room,index=member.index
+     const old=hasExisting?existing[name]:undefined
+     if(old){
+      const [r,i]=old,native=shadow.plan[r]?.[i]
+      if(native!==undefined&&(!plan[r]||plan[r]![i]==='Current'||plan[r]![i]===name)){
+       let nativeInBatch=false
+       if(native!==name){for(let b=0;b<batchDorms.length;b++)if(batchDorms[b]!.name===native){nativeInBatch=true;break}}
+       if(native===name||!nativeInBatch){room=r;index=i}
+      }
+     }
+     const row=plan[room]??=Array(shadow.plan[room]!.length).fill('Current')
+     if(row[index]!=='Current'&&row[index]!==name){room=member.room;index=member.index;plan[room]??=Array(shadow.plan[room]!.length).fill('Current')}
+     plan[room]![index]=name;planned.add(name)
+    }
    }
   }
-  if(!Object.keys(plan).length)continue
+  if(!hasOwnKeys(plan))continue
   if(batch.restInFull!==null){
    const transitions=mowerArrangementGroupTransitions(shadow,plan)
+   if(!cloned&&hasResetAutoFree&&dataHasMultiOrIndep())ensureShadow()
    if(!normalizeMowerSharedArrangement(shadow,plan,transitions))continue
-   for(const op of Object.values(shadow.operators))if(op.multiGroup&&mowerRestingBindingGroups(shadow,op,transitions).length)planned.delete(op.name)
-   commitMowerGroupShifts(shadow,transitions)
-   alphaRebalanceClosingDorms(shadow,plan,planned).forEach(n=>planned.add(n))
+   if(dataHasMultiOrIndep()){
+    const opList=shadow.operatorList()
+    for(let i=0;i<opList.length;i++){const op=opList[i]!;if(op.multiGroup&&mowerRestingBindingGroups(shadow,op,transitions).length)planned.delete(op.name)}
+   }
+   const closingAutoFree=hasClosingAutoFreeDorm(shadow,plan)
+   if(closingAutoFree){
+    ensureShadow()
+    commitMowerGroupShifts(shadow,transitions)
+    alphaRebalanceClosingDorms(shadow,plan,planned).forEach(n=>planned.add(n))
+   }else if(batchIdx<lastNonNullIndex){
+    if(dataHasMultiOrIndep()){
+     ensureShadow()
+     commitMowerGroupShifts(shadow,transitions)
+    }else if(hasOwnKeys(transitions)){
+     if(cloned)commitMowerGroupShifts(shadow,transitions)
+     else{
+      const dt=deferredTransitions??={}
+      for(const g in transitions)dt[g]=transitions[g]!
+     }
+    }
+   }
   }
   const earliest=mowerAfterPendingArrangements(plan,pending)
   if(batch.restInFull){add(plan,T.SHIFT_ON,Math.max(batch.timeMicros,now,earliest));continue}
@@ -115,27 +242,91 @@ function generateAlphaDormTasks(batches:MowerDormBatch[],data:MowerSchedulingDat
   for(let index=result.length-1;index>=0;index--){const next=result[index]!;if(next.timeMicros<batch.timeMicros)break;if(next.type===type){const task=new MowerTask({plan,type});task.timeMicros=Math.max(next.timeMicros,now-1_000_000,earliest);result.splice(index,0,task);inserted=true;break}}
   if(!inserted)add(plan,type,Math.max(batch.timeMicros-(batch.restInFull===null?0:toMowerMicros(8/60)),now-1_000_000,earliest))
  }
- return result.sort((a,b)=>a.timeMicros-b.timeMicros)
+ if(result.length>1)result.sort((a,b)=>a.timeMicros-b.timeMicros)
+ return result
 }
 
+function sortByTimeMicros(tasks:MowerTask[]):void {
+ const len=tasks.length
+ if(len<=1)return
+ let sorted=true
+ for(let i=1;i<len;i++){if(tasks[i-1]!.timeMicros>tasks[i]!.timeMicros){sorted=false;break}}
+ if(!sorted)tasks.sort((a,b)=>a.timeMicros-b.timeMicros)
+}
 /** Merge only ordinary releases, keeping each resident's original identity and bed. */
 export function mergeMowerAlphaReleases(tasks:MowerTask[],intervalMinutes:number,options:MowerTaskSchedulingOptions={}):void {
- const orders=options.adjustForRunOrders===false?tasks.filter(isMowerRunOrderTask):[]
+ if(tasks.length<=1)return
+ let hasRelease=false,hasOrder=false
+ const splitOrders=options.adjustForRunOrders===false
+ for(let i=0;i<tasks.length;i++){
+  const t=tasks[i]!
+  if(t.type===T.RELEASE_DORM)hasRelease=true
+  if(splitOrders&&isMowerRunOrderTask(t))hasOrder=true
+ }
+ if(!hasRelease&&!hasOrder){sortByTimeMicros(tasks);return}
+ const orders=hasOrder?tasks.filter(isMowerRunOrderTask):[]
  const mergeable=orders.length?tasks.filter(t=>!isMowerRunOrderTask(t)):tasks
- mergeable.sort((a,b)=>a.timeMicros-b.timeMicros)
+ sortByTimeMicros(mergeable)
+ if(!hasRelease){
+  tasks.splice(0,tasks.length,...mergeable,...orders)
+  sortByTimeMicros(tasks)
+  return
+ }
+ const intervalMicros=toMowerMicros(intervalMinutes/60)
  const chunks:MowerTask[][]=[],rooms=new Map<string,MowerTask>();let latest:number|undefined
- const flush=()=>{if(!rooms.size)return;const chunk=[...rooms].sort(([a],[b])=>a.localeCompare(b)).map(([,task])=>task);for(const task of chunk){task.releaseStartMicros??=task.timeMicros;task.timeMicros=latest!}chunks.push(chunk);rooms.clear()}
- for(const task of [...mergeable].reverse()){
-  const targets=task.releaseDormTargets(),entries=Object.entries(targets),rowEntries=Object.entries(task.plan)
-  const ordinary=task.type===T.RELEASE_DORM&&!task.strictMoodLimit&&!task.productShiftLocked&&rowEntries.length===1&&entries.length>0&&Object.values(task.plan).flat().every(n=>['Current','Free'].includes(n))&&entries.length===Object.values(task.plan).flat().filter(n=>n==='Free').length
+ const flush=()=>{if(!rooms.size)return;const chunk=[...rooms].sort(([a],[b])=>a.localeCompare(b)).map(([,task])=>task);for(let i=0;i<chunk.length;i++){const task=chunk[i]!;task.releaseStartMicros??=task.timeMicros;task.timeMicros=latest!}chunks.push(chunk);rooms.clear()}
+ for(let i=mergeable.length-1;i>=0;i--){
+  const task=mergeable[i]!
+  let ordinary=false,room=''
+  let targets:Record<string,[string,number]>|undefined
+  let entries:[string,[string,number]][]|undefined
+  if(task.type===T.RELEASE_DORM&&!task.strictMoodLimit&&!task.productShiftLocked){
+   let roomCount=0,freeCount=0,validNames=true
+   const plan=task.plan
+   for(const r in plan){
+    roomCount++
+    if(roomCount>1)break
+    room=r
+    const row=plan[r]!
+    for(let j=0;j<row.length;j++){
+     const n=row[j]!
+     if(n==='Free')freeCount++
+     else if(n!=='Current'){validNames=false;break}
+    }
+   }
+   if(roomCount===1&&validNames&&freeCount>0){
+    targets=task.releaseDormTargets()
+    entries=Object.entries(targets)
+    ordinary=entries.length===freeCount
+   }
+  }
   if(!ordinary){flush();chunks.push([task]);latest=undefined;continue}
-  const start=task.releaseStartMicros??task.timeMicros,room=rowEntries[0]![0];let batch=rooms.get(room),existing=batch?.releaseDormTargets()??{}
-  if(rooms.size&&(latest!==start&&latest!-start>=toMowerMicros(intervalMinutes/60)||entries.some(([name,position])=>existing[name]||Object.values(existing).some(p=>alphaPosition(...p)===alphaPosition(...position))))){flush();latest=undefined;batch=undefined;existing={}}
+  const start=task.releaseStartMicros??task.timeMicros
+  let batch=rooms.get(room),existing=batch?.releaseDormTargets()
+  if(rooms.size){
+   let conflict=latest!==start&&latest!-start>=intervalMicros
+   if(!conflict&&existing){
+    for(let e=0;e<entries!.length;e++){
+     const [name,position]=entries![e]!
+     if(existing[name]){conflict=true;break}
+     for(const exName in existing){
+      const p=existing[exName]!
+      if(p[0]===position[0]&&p[1]===position[1]){conflict=true;break}
+     }
+     if(conflict)break
+    }
+   }
+   if(conflict){flush();latest=undefined;batch=undefined;existing=undefined}
+  }
   if(!rooms.size)latest=task.timeMicros
   if(!batch){rooms.set(room,task);continue}
-  task.plan[room]!.forEach((name,index)=>{if(name==='Free')batch!.plan[room]![index]=name})
-  batch.releaseTargets={...targets,...existing};batch.metadata=Object.keys(batch.releaseTargets).join(',');batch.releaseStartMicros=Math.min(start,batch.releaseStartMicros??batch.timeMicros)
+  const srcRow=task.plan[room]!,dstRow=batch.plan[room]!
+  for(let j=0;j<srcRow.length;j++){if(srcRow[j]==='Free')dstRow[j]='Free'}
+  batch.releaseTargets={...targets!,...existing};batch.metadata=Object.keys(batch.releaseTargets).join(',');batch.releaseStartMicros=Math.min(start,batch.releaseStartMicros??batch.timeMicros)
  }
- flush();tasks.splice(0,tasks.length,...chunks.reverse().flat(),...orders)
- if(orders.length)tasks.sort((a,b)=>a.timeMicros-b.timeMicros)
+ flush()
+ tasks.length=0
+ for(let i=chunks.length-1;i>=0;i--){const c=chunks[i]!;for(let j=0;j<c.length;j++)tasks.push(c[j]!)}
+ for(let i=0;i<orders.length;i++)tasks.push(orders[i]!)
+ if(orders.length)sortByTimeMicros(tasks)
 }

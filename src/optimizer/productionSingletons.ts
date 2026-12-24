@@ -1,12 +1,15 @@
 import { inventoryOperatorRecords } from '../domain/operatorContext'
 import type { OperatorInventory } from '../domain/operatorInventory'
-import type { OperatorSkill } from '../domain/operators'
-import type { AppConfig } from '../domain/types'
+import type { OperatorRecord, OperatorSkill } from '../domain/operators'
+import { matchesRiicIdentity } from '../domain/riicIdentity'
+import { hasRiicTag } from '../domain/riicTags'
+import type { AppConfig, OutputRoom } from '../domain/types'
+import type { RiicGlobalContext } from '../engine/globalContext'
 import { evaluateOperators } from '../engine/operatorRules'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
 import { MOWER_OUTPUT_ROOM_IDS, type MowerRoomId, type RosterWorkspace } from '../domain/roster'
 import { projectRosterConfig } from './rosterProjection'
-import { projectControlOutput } from './controlImpact'
+import { projectControlOutputFast } from './controlImpact'
 
 /** Reference members for the combination catalog, not singleton admission or ranking.
  * User reference: 常用组合.md; 血猎 was explicitly corrected to 雪猎.
@@ -67,18 +70,66 @@ export function productionRoomId(roomId: MowerRoomId): string {
   return `B${floor}0${col}`
 }
 
+const singletonFreshContextCache = new WeakMap<OperatorRecord, boolean>()
+
+/** True iff inserting `op` into a manufacture/trading room can change any globalContext field read by evaluateOperators. */
+export function singletonChangesGlobalContext(op: OperatorRecord): boolean {
+  let cached = singletonFreshContextCache.get(op)
+  if (cached !== undefined) return cached
+  const id = op.charId
+  const name = op.name
+  cached =
+    id === 'char_391_rosmon' ||
+    id === 'char_4046_ebnhlz' ||
+    id === 'char_4055_bgsnow' ||
+    id === 'char_478_kirara' ||
+    id === 'char_455_nothin' ||
+    hasRiicTag(op, 'sees') ||
+    hasRiicTag(op, 'durin') ||
+    hasRiicTag(op, 'bubbleHunter') ||
+    matchesRiicIdentity(op, 'groupId', 'rhine') ||
+    matchesRiicIdentity(op, 'groupId', 'blacksteel') ||
+    matchesRiicIdentity(op, 'groupId', 'sui') ||
+    matchesRiicIdentity(op, 'groupId', 'elite') ||
+    name === '乌尔比安' ||
+    name === '伺夜' ||
+    name === '伊内丝' ||
+    name === 'W'
+  singletonFreshContextCache.set(op, cached)
+  return cached
+}
+
 /** Warm-up defaults to its theoretical cap. This is NOT a duty-cycle income estimate.
  * Room level, product, present supporters and actual unlocked skills still apply.
  * Excludes the universal 1% staffing bonus and room/global bonuses from a singleton's score.
  */
-export function singletonTheory(config: AppConfig, roomId: MowerRoomId, operatorId: string): number | undefined {
-  const room = config.rooms.find(r => r.id === productionRoomId(roomId))
+export function singletonTheory(
+  config: AppConfig,
+  roomId: MowerRoomId,
+  operatorId: string,
+  preparedContext?: RiicGlobalContext,
+  targetRoom?: OutputRoom,
+): number | undefined {
+  const room = targetRoom ?? config.rooms.find(r => r.id === productionRoomId(roomId))
   if (!room) return undefined
-  const result = evaluateOperators(room, config)
-  const contribution = result.operatorContributions.find(o => o.operatorId === operatorId)
-  if (!contribution || result.unquantifiedSkills.some(s => s.startsWith(`${contribution.operatorName}·`))) return undefined
+  const result = evaluateOperators(room, config, undefined, undefined, preparedContext)
+  let contribution: (typeof result.operatorContributions)[number] | undefined
+  for (let i = 0; i < result.operatorContributions.length; i++) {
+    const item = result.operatorContributions[i]!
+    if (item.operatorId === operatorId) {
+      contribution = item
+      break
+    }
+  }
+  if (!contribution) return undefined
+  const prefix = `${contribution.operatorName}·`
+  for (let i = 0; i < result.unquantifiedSkills.length; i++) {
+    if (result.unquantifiedSkills[i]!.startsWith(prefix)) return undefined
+  }
   return Number.isFinite(contribution.skillBonus) ? contribution.skillBonus : undefined
 }
+
+const NO_DETAILS = { includeDetails: false } as const
 
 /** Compare complete teams in the same room, including effects on their colleagues. */
 export function productionTeamTheory(workspace: RosterWorkspace, inventory: OperatorInventory, roomId: MowerRoomId): number | undefined {
@@ -86,7 +137,7 @@ export function productionTeamTheory(workspace: RosterWorkspace, inventory: Oper
   config.operatorRecords = inventoryOperatorRecords(inventory)
   const room = config.rooms.find(r => r.id === productionRoomId(roomId))
   if (!room) return undefined
-  const result = evaluateOperators(room, config)
+  const result = evaluateOperators(room, config, undefined, undefined, undefined, undefined, NO_DETAILS)
   if (result.unquantifiedSkills.length || !Number.isFinite(result.efficiencyPercent)) return undefined
   return result.efficiencyPercent - 100 - result.staffBonus
 }
@@ -95,7 +146,9 @@ export function productionTeamTheory(workspace: RosterWorkspace, inventory: Oper
 export function productionTeamHourlyOutput(workspace: RosterWorkspace, inventory: OperatorInventory, roomId: MowerRoomId): number | undefined {
   const config = projectRosterConfig(workspace)
   config.operatorRecords = inventoryOperatorRecords(inventory)
-  const room = projectControlOutput(config).rooms.find(r => r.roomId === productionRoomId(roomId))
+  const targetId = productionRoomId(roomId)
+  if (!config.rooms.some(r => r.id === targetId)) return undefined
+  const room = projectControlOutputFast(config, { selectedRoomIds: [targetId] }).rooms[0]
   if (!room || room.diagnostics.length) return undefined
   const daily = room.type === 'trading' ? (room.daily.orundum ?? room.daily.orderFaceValue) :
     (room.daily.fragments ?? (workspace.mainPlan.facilities[roomId].product === 'exp' ? room.daily.exp / 1000 : room.daily.goldValue / 500))
@@ -106,7 +159,7 @@ export function productionTeamHourlyOutput(workspace: RosterWorkspace, inventory
 export function productionWorkspaceHourlyScore(workspace: RosterWorkspace, inventory: OperatorInventory): number | undefined {
   const config = projectRosterConfig(workspace)
   config.operatorRecords = inventoryOperatorRecords(inventory)
-  const output = projectControlOutput(config)
+  const output = projectControlOutputFast(config)
   return output.complete && Number.isFinite(output.daily.score) ? output.daily.score / 24 : undefined
 }
 

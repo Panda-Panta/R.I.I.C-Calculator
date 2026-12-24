@@ -1,5 +1,6 @@
 import { inventoryOperatorRecords } from '../domain/operatorContext'
-import { compileOperatorInventory } from '../domain/operatorInventory'
+import { compileOperatorInventory, type OwnedOperatorInput } from '../domain/operatorInventory'
+import type { OperatorRecord } from '../domain/operators'
 import type { AppConfig, CalculationReport, SummaryOutput } from '../domain/types'
 import { createDefaultConfig } from '../domain/defaults'
 import { calculate } from '../engine/calculate'
@@ -39,6 +40,16 @@ export interface CalculationBridgeResult {
   error?: string
 }
 
+const calculationInventoryRecordsCache = new WeakMap<readonly OwnedOperatorInput[], Record<string, OperatorRecord>>()
+function cachedCalculationInventoryRecords(entries: readonly OwnedOperatorInput[]): Record<string, OperatorRecord> {
+  let cached = calculationInventoryRecordsCache.get(entries)
+  if (!cached) {
+    cached = inventoryOperatorRecords(compileOperatorInventory(entries))
+    calculationInventoryRecordsCache.set(entries, cached)
+  }
+  return cached
+}
+
 export function simulationReportToCalculationReport(
   workspace: RosterWorkspace,
   simReport: ScheduleSimulationReport,
@@ -74,7 +85,7 @@ export function simulationReportToCalculationReport(
 
   const compiledConfig = compileMainPlanToAppConfig(workspace.mainPlan, workspace, baseConfig)
   compiledConfig.productionWeights = normalizeProductionWeights(simReport.inputs.options.productionWeights)
-  if(simReport.inputs.options.operatorInventory)compiledConfig.operatorRecords=inventoryOperatorRecords(compileOperatorInventory(simReport.inputs.options.operatorInventory))
+  if(simReport.inputs.options.operatorInventory)compiledConfig.operatorRecords=cachedCalculationInventoryRecords(simReport.inputs.options.operatorInventory)
   if(simReport.inputs.options.jayeElite0 || baseConfig.jayeElite0)compiledConfig.jayeElite0=true
   const legacyReport = calculate(compiledConfig)
 

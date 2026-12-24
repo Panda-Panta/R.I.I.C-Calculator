@@ -15,10 +15,10 @@ import type {MowerBackupContext} from './mowerSourceRuntime'
 import { mowerReturnDelay, mowerRescueDelay } from './mowerTiming'
 import { applyFiammetta, type FiammettaPolicy } from './fiammettaPolicy'
 import type { RunOrderPolicy } from './types'
-import {MORALE_EPSILON,lower,upper,shiftThreshold,moraleDerivative,moraleRateSnapshot,nextRosterMoraleEventHours} from './rosterMorale'
+import {MORALE_EPSILON,lower,upper,shiftThreshold,moraleDerivative,moraleRateSnapshot,nextRosterMoraleEventHours,activeMoraleRatesCache,rosterMoraleEpoch} from './rosterMorale'
 
 export { compiledScheduleToRuntimeConfig, scheduleToRuntimeConfig, isShiftRunOperator } from './scheduleAdapter'
-export {MORALE_EPSILON,moraleDerivative,currentMoraleDerivatives} from './rosterMorale'
+export {MORALE_EPSILON,moraleDerivative,currentMoraleDerivatives,rosterMoraleEpoch} from './rosterMorale'
 
 export interface RuntimePosition {
   id: string; roomId: string; primary: string; candidates: string[]; group?: string
@@ -48,6 +48,8 @@ export interface RuntimeConfig {
   mowerDeviceTiming?: {roomReturnMicros:number}
   /** Explicit headless outer-clock adapter, never used to alter task timestamps. */
   mowerRunLoopClock?: {minimumClockStepMicros:number;notificationSleepMicros:number}
+  /** Fast-screening opt-in: collapses sub-second UI back/notification animation sleeps to 0. */
+  mowerFastZeroDelayUI?: boolean
   mowerSourceRules?: {workaholic:string[];exhaustRequire:string[];restInFull:string[];lowPriority:string[];refreshDrained:string[];refreshTrading?:string[];lingMode:number;standby?:string[];priorityReplacement?:string[];freeRoomExclusions?:string[]}
   fiammetta?: FiammettaPolicy; excludedCandidates?: string[]
   idleOperators?: string[]
@@ -159,11 +161,27 @@ export function nextCandidate(p: RuntimePosition, s: RuntimeState, reserved = ne
     && !Object.values(s.occupants).includes(id)
     && (s.config.mowerPolicy ? !s.config.positions.some(pos => pos.primary === id) : !Object.values(activeBeds).includes(id) && (s.morale[id] ?? 0) > lower(p) + MORALE_EPSILON))
 }
+const positionIndexCache = new WeakMap<RuntimePosition[], { len: number; byPrimary: Map<string, RuntimePosition>; restLimitByPrimary: Map<string, RuntimePosition>; hasRestMoodLimit: boolean }>()
+function getPositionIndex(positions: RuntimePosition[]) {
+  const len = positions.length
+  const cached = positionIndexCache.get(positions)
+  if (cached && cached.len === len) return cached
+  const byPrimary = new Map<string, RuntimePosition>()
+  const restLimitByPrimary = new Map<string, RuntimePosition>()
+  for (let i = 0; i < len; i++) {
+    const p = positions[i]!
+    if (!byPrimary.has(p.primary)) byPrimary.set(p.primary, p)
+    if (p.restMoodLimit && !restLimitByPrimary.has(p.primary)) restLimitByPrimary.set(p.primary, p)
+  }
+  const entry = { len, byPrimary, restLimitByPrimary, hasRestMoodLimit: restLimitByPrimary.size > 0 }
+  positionIndexCache.set(positions, entry)
+  return entry
+}
 function restMoodLimit(s: RuntimeState, id: string): number | undefined {
-  return s.config.mowerPolicy?.restMoodLimits?.[id] ?? s.config.positions.find(p => p.primary === id && p.restMoodLimit)?.upperLimit
+  return s.config.mowerPolicy?.restMoodLimits?.[id] ?? getPositionIndex(s.config.positions).restLimitByPrimary.get(id)?.upperLimit
 }
 function restTarget(s: RuntimeState, id: string): number {
-  return restMoodLimit(s,id) ?? s.config.positions.find(p => p.primary === id)?.upperLimit ?? 24
+  return restMoodLimit(s, id) ?? getPositionIndex(s.config.positions).byPrimary.get(id)?.upperLimit ?? 24
 }
 function refreshRecoveryCompletion(s: RuntimeState): void {
   if (!s.config.mowerPolicy) return
@@ -639,59 +657,145 @@ function updateMowerReturnDeadlines(s: RuntimeState, rates: RuntimeRates): void 
 }
 
 /** Planning events only. Skill boundaries and a substitute reaching 24 do not run Mower's planner. */
-export function nextRosterActionHours(s: RuntimeState, rates: RuntimeRates): number {
+export function nextRosterActionHours(s: RuntimeState, rates: RuntimeRates, preparedDerivatives?: Readonly<Record<string, number>>): number {
   if(s.config.mowerSourcePlan)return nextMowerSourceActionHours(s,rates)
-  if (!s.config.mowerPolicy) return nextRosterEventHours(s,rates)
+  if (!s.config.mowerPolicy) return nextRosterEventHours(s,rates,true,preparedDerivatives)
   updateMowerReturnDeadlines(s,rates)
   const deadlines=[s.nextPlanningTime ?? Infinity,s.nextFiammettaCheckTime ?? Infinity,...Object.values(s.returnDeadlines ?? {})]
   if (deadlines.some(t=>Number.isFinite(t) && t<=s.time+MORALE_EPSILON)) return 0
   let next=Math.min(Infinity,...deadlines.map(t=>t-s.time))
+  const deriv = (id: string) => preparedDerivatives !== undefined ? (preparedDerivatives[id] ?? 0) : moraleDerivative(s,id,rates)
   for (const id of s.config.beds.filter(b => b.managedRecovery !== false).map(b => s.bedOccupants[b.id]).filter((id): id is string => Boolean(id))) {
     const target = restMoodLimit(s,id)
     if (target === undefined) continue
     if ((s.morale[id] ?? 0) >= target - MORALE_EPSILON) return 0
-    const rate = moraleDerivative(s,id,rates)
+    const rate = deriv(id)
     if (rate > 0) next = Math.min(next,(target-(s.morale[id] ?? 0))/rate)
   }
   if (s.config.mowerPolicy.freeRoom) for (const id of s.config.beds.filter(b => b.managedRecovery !== false).map(b => s.bedOccupants[b.id]).filter((id): id is string => Boolean(id))) {
     if (s.backupBedOccupants?.has(id) || s.config.positions.some(p => p.primary === id && s.occupants[p.id] !== id)) continue
     const morale = s.morale[id] ?? 0
     if (morale >= 24 - MORALE_EPSILON) return 0
-    const rate = moraleDerivative(s,id,rates)
+    const rate = deriv(id)
     if (rate > 0) next = Math.min(next,(24-morale)/rate)
   }
   for (const p of s.config.positions) {
     if (p.dormitory || p.permanent || s.occupants[p.id]!==p.primary) continue
-    const rate=moraleDerivative(s,p.primary,rates)
+    const rate=deriv(p.primary)
     if (rate>=0) continue
     const t=(shiftThreshold(p,s,rates)-s.morale[p.primary]!)/rate
     if (t>MORALE_EPSILON) next=Math.min(next,t)
   }
   const fia=s.config.fiammetta?.operatorId
-  if (fia) { const rate=moraleDerivative(s,fia,rates);const t=(24-(s.morale[fia] ?? 24))/rate;if (rate>0 && t>MORALE_EPSILON) next=Math.min(next,t) }
+  if (fia) { const rate=deriv(fia);const t=(24-(s.morale[fia] ?? 24))/rate;if (rate>0 && t>MORALE_EPSILON) next=Math.min(next,t) }
   return next
 }
-export function nextRosterEventHours(s: RuntimeState, rates: RuntimeRates, includePlanning = true, preparedDerivatives?:Readonly<Record<string,number>>): number {
-  if (includePlanning && s.config.mowerPolicy&&!s.config.mowerSourcePlan) updateMowerReturnDeadlines(s,rates)
-  let next = includePlanning ? Math.min(s.config.mowerPolicy ? nextRosterActionHours(s,rates) : Infinity,...[s.nextPlanningTime ?? Infinity,s.nextFiammettaCheckTime ?? Infinity,...Object.values(s.returnDeadlines ?? {})].map(t => t-s.time).filter(t => t > MORALE_EPSILON)) : Infinity
-  return nextRosterMoraleEventHours(s,rates,next,preparedDerivatives)
+export function nextRosterEventHours(s: RuntimeState, rates: RuntimeRates, includePlanning = true, preparedDerivatives?:Readonly<Record<string,number>>, cap = Infinity): number {
+  if (includePlanning && s.config.mowerPolicy && !s.config.mowerSourcePlan) updateMowerReturnDeadlines(s, rates)
+  let next = cap
+  if (includePlanning) {
+    if (s.config.mowerPolicy) {
+      const action = nextRosterActionHours(s, rates, preparedDerivatives)
+      if (action < next) next = action
+    }
+    const time = s.time
+    if (s.nextPlanningTime !== undefined) {
+      const dt = s.nextPlanningTime - time
+      if (dt > MORALE_EPSILON && dt < next) next = dt
+    }
+    if (s.nextFiammettaCheckTime !== undefined) {
+      const dt = s.nextFiammettaCheckTime - time
+      if (dt > MORALE_EPSILON && dt < next) next = dt
+    }
+    const deadlines = s.returnDeadlines
+    if (deadlines) {
+      for (const k in deadlines) {
+        const dt = deadlines[k]! - time
+        if (dt > MORALE_EPSILON && dt < next) next = dt
+      }
+    }
+  }
+  return nextRosterMoraleEventHours(s, rates, next, preparedDerivatives)
 }
 export function advanceRoster(s: RuntimeState, hours: number, rates: RuntimeRates, preparedDerivatives?:Readonly<Record<string,number>>): void {
   if (!Number.isFinite(hours) || hours <= 0) throw new Error('Roster advance must be finite and positive')
-  const derivatives = preparedDerivatives??moraleRateSnapshot(s,rates).derivatives
-  if (s.config.mowerPolicy) for (const id of s.config.beds.filter(b => b.managedRecovery !== false).map(b => s.bedOccupants[b.id]).filter((id): id is string => Boolean(id))) {
-    const target = restTarget(s,id), before = s.morale[id] ?? 0, rate = derivatives[id] ?? 0
-    const targets = s.recoveryCompletionTargets ??= {}
-    if (targets[id] !== undefined && targets[id] !== target && s.recoveryCompletedAt) delete s.recoveryCompletedAt[id]
-    targets[id] = target
-    if (before >= target-MORALE_EPSILON) (s.recoveryCompletedAt ??= {})[id] ??= s.time
-    else if (rate > 0 && before+rate*hours >= target-MORALE_EPSILON) (s.recoveryCompletedAt ??= {})[id] = s.time+Math.max(0,(target-before)/rate)
+  const derivatives = preparedDerivatives ?? moraleRateSnapshot(s, rates).derivatives
+  const morale = s.morale
+  const policy = s.config.mowerPolicy
+  if (policy) {
+    const beds = s.config.beds
+    const bedsLen = beds.length
+    if (bedsLen > 0) {
+      const bedOccupants = s.bedOccupants
+      const restMoodLimits = policy.restMoodLimits
+      const posIdx = getPositionIndex(s.config.positions)
+      const byPrimary = posIdx.byPrimary
+      const restLimitByPrimary = posIdx.hasRestMoodLimit ? posIdx.restLimitByPrimary : undefined
+      const time = s.time
+      let targets = s.recoveryCompletionTargets
+      let completed = s.recoveryCompletedAt
+      for (let i = 0; i < bedsLen; i++) {
+        const bed = beds[i]!
+        if (bed.managedRecovery === false) continue
+        const id = bedOccupants[bed.id]
+        if (!id) continue
+        let target: number | undefined = restMoodLimits !== undefined ? restMoodLimits[id] : undefined
+        if (target === undefined && restLimitByPrimary !== undefined) target = restLimitByPrimary.get(id)?.upperLimit
+        if (target === undefined) target = byPrimary.get(id)?.upperLimit ?? 24
+        const before = morale[id] ?? 0
+        if (!targets) targets = s.recoveryCompletionTargets = {}
+        const prevTarget = targets[id]
+        if (prevTarget !== undefined && prevTarget !== target && completed) delete completed[id]
+        targets[id] = target
+        const thresh = target - MORALE_EPSILON
+        if (before >= thresh) {
+          if (!completed) completed = s.recoveryCompletedAt = {}
+          if (completed[id] === undefined) completed[id] = time
+        } else {
+          const rate = derivatives[id] ?? 0
+          if (rate > 0 && before + rate * hours >= thresh) {
+            if (!completed) completed = s.recoveryCompletedAt = {}
+            completed[id] = time + Math.max(0, (target - before) / rate)
+          }
+        }
+      }
+    }
   }
-  for (const id of Object.keys(s.morale)) {
-    const value = Math.max(0, Math.min(24, s.morale[id]! + derivatives[id]! * hours))
-    // Canonical physical endpoints prevent roundoff from changing full-rest pools
-    // and same-time return ordering. Do not snap internal skill thresholds.
-    s.morale[id] = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+  const active = activeMoraleRatesCache.get(derivatives)
+  if (active) {
+    const ids = active.ids
+    const rts = active.rates
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!
+      const prev = morale[id]!
+      const raw = prev + rts[i]! * hours
+      const value = raw <= 0 ? 0 : raw >= 24 ? 24 : raw
+      // Canonical physical endpoints prevent roundoff from changing full-rest pools
+      // and same-time return ordering. Do not snap internal skill thresholds.
+      const next = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+      if (next !== prev) morale[id] = next
+    }
+    const unsnapped = active.unsnappedZeroIds
+    for (let i = 0; i < unsnapped.length; i++) {
+      const id = unsnapped[i]!
+      const prev = morale[id]!
+      const value = prev <= 0 ? 0 : prev >= 24 ? 24 : prev
+      const next = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+      if (next !== prev) morale[id] = next
+    }
+  } else {
+    for (const id in morale) {
+      const prev = morale[id]!
+      const rate = derivatives[id]!
+      if (rate === 0 && (prev === 0 || prev === 24 || (prev > MORALE_EPSILON && prev < 24 - MORALE_EPSILON))) continue
+      const raw = prev + rate * hours
+      const value = raw <= 0 ? 0 : raw >= 24 ? 24 : raw
+      // Canonical physical endpoints prevent roundoff from changing full-rest pools
+      // and same-time return ordering. Do not snap internal skill thresholds.
+      const next = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+      if (next !== prev) morale[id] = next
+    }
   }
   s.time += hours
+  rosterMoraleEpoch.set(s, (rosterMoraleEpoch.get(s) ?? 0) + 1)
 }

@@ -8,7 +8,7 @@ export const alphaPosition=(room:string,index:number)=>room+'\0'+index
 /** Personal-cap candidates release recovery priority unless the post or policy retains them. */
 export function alphaFullDynamicCandidate(data:MowerSchedulingData,name:string):boolean{
  const op=data.operators[name]
- if(!op||op.isHigh()&&op.room.startsWith('dorm')||data.freeRoomExclusions.includes(name))return false
+ if(!op||op.isHigh()&&op.room.startsWith('dorm')||data.isFreeRoomExcludedName(name))return false
  const mood=mowerDormCandidateMood(data,name)
  return mood!==undefined&&mood>=op.upperLimit
 }
@@ -20,17 +20,17 @@ export function alphaFullDormFiller(data:MowerSchedulingData,name:string):boolea
 }
 export function alphaRestingTier(data:MowerSchedulingData,name:string,referencedReplacements?:ReadonlySet<string>):number{
  const op=data.operators[name]
- if(data.freeBlacklist.includes(name)||op?.workaholic)return 7
+ if(data.isFreeBlacklisted(name)||op?.workaholic)return 7
  if(alphaFullDynamicCandidate(data,name))return 6
- if(data.restingPriorityNames.includes(name))return 0
- if(data.standbyNames.includes(name))return 4
- const replacement=data.priorityReplacement.includes(name)?3:5
+ if(data.isRestingPriority(name))return 0
+ if(data.isStandbyListed(name))return 4
+ const replacement=data.isPriorityReplacement(name)?3:5
  if(op){
   if(op.room==='train'&&op.index===0||op.currentRoom==='train'&&op.currentIndex===0)return replacement
-  if(op.isHigh())return {high:1,low:2,standby:4}[op.restingPriority]
+  if(op.isHigh())return op.restingPriority==='high'?1:op.restingPriority==='low'?2:4
   if(op.restingFromTrain)return replacement
  }
- return (referencedReplacements?.has(name)??Object.values(data.operators).some(owner=>owner.nativeName!=='菲亚梅塔'&&(owner.replacement.includes(name)||owner.groupBindings.some(binding=>binding.replacement.includes(name)))))?replacement:6
+ return (referencedReplacements?referencedReplacements.has(name):data.hasReferencedReplacement(name))?replacement:6
 }
 export function alphaRestingKey(data:MowerSchedulingData,name:string):[number,number]{return [alphaRestingTier(data,name),(mowerDormCandidateMood(data,name)??24)-(data.operators[name]?.upperLimit??24)]}
 export const compareAlphaKeys=(a:readonly number[],b:readonly number[])=>a[0]!-b[0]!||a[1]!-b[1]!

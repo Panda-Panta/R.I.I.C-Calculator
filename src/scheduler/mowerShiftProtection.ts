@@ -6,8 +6,16 @@ import {mowerFindDormSlot} from './mowerDormAssignment'
 import {projectMowerArrangements} from './mowerObservations'
 import {MOWER_TASK_TYPES as T,toMowerMicros,type MowerTask,type MowerTaskPlan} from './mowerTaskQueue'
 
+function clonePlan(plan:MowerTaskPlan):MowerTaskPlan {
+ const out:MowerTaskPlan={}
+ for(const room in plan)out[room]=plan[room]!.slice()
+ return out
+}
+
 export function mowerProtectedShift(task:MowerTask):boolean {
- return [T.SHIFT_OFF,T.SHIFT_ON,T.EXHAUST_OFF,T.SELF_CORRECTION,T.RE_ORDER,T.FILL_DORM,T.NOT_SPECIFIC].includes(task.type)&&Object.keys(task.plan).length>0
+ if(task.type!==T.SHIFT_OFF&&task.type!==T.SHIFT_ON&&task.type!==T.EXHAUST_OFF&&task.type!==T.SELF_CORRECTION&&task.type!==T.RE_ORDER&&task.type!==T.FILL_DORM&&task.type!==T.NOT_SPECIFIC)return false
+ for(const _ in task.plan)return true
+ return false
 }
 export type MowerShiftBedPreparation=
  | {ready:true;plan:MowerTaskPlan;relocated:string[]}
@@ -16,7 +24,7 @@ export type MowerShiftBedPreparation=
 /** Preflight only: preserve unfinished primaries evicted by explicit dorm tasks.
  * The physical adapter still owns every room commit and recovery observation. */
 export function prepareMowerShiftBeds(data:MowerSchedulingData,task:MowerTask,pending:MowerTask[]):MowerShiftBedPreparation {
- const plan=structuredClone(task.plan)
+ const plan=clonePlan(task.plan)
  if(data.alpha)return {ready:true,plan,relocated:[]}
  if(!Object.keys(plan).some(room=>room.startsWith('dorm')))return {ready:true,plan,relocated:[]}
  // A partial physical arrangement vacates trailing slots; do not project them as Current.

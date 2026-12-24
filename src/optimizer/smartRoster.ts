@@ -44,6 +44,8 @@ export interface SmartRosterOptions {
   simulationSampleHours?: number
   /** Optional extra comparison. The default two-stage result needs no post-simulation search. */
   enableDeepSearch?: boolean
+  /** Opt-in high-speed screening mode (skips sub-second Mower UI sleeps & wake-only run-order micro-steps). Default false keeps 100% exact Mower clock parity. */
+  fastScreening?: boolean
   /** Compare bounded jointly generated main/conditional-backup configurations. */
   enableBackupGeneration?: boolean
   /** Bounded extra main-roster search after the fast, complete initial result. */
@@ -415,6 +417,8 @@ function* smartRosterSteps(
   })
 
   const cache = new CandidateSimulationCache()
+  const fastScreening = Boolean(options.fastScreening)
+  const sharedEntries = [...entries]
   const simulationJob = (workspace: RosterWorkspace, generatedBackup?: GeneratedBackupDescriptor): CandidateSimulationJob => {
     // Persist the policy in the candidate itself before caching and verification.
     if (!prepareWarmupPolicy(workspace)) throw new Error('暖机干员必须具有有效的主班耗尽休息策略')
@@ -425,7 +429,8 @@ function* smartRosterSteps(
     options: {
       warmupHours: options.simulationWarmupHours ?? 24,
       sampleHours: options.simulationSampleHours ?? 72,
-      maxStepHours: 0.25,
+      maxStepHours: fastScreening ? 0.5 : 0.25,
+      ...(fastScreening ? { fastScreening: true } : {}),
       productionWeights: normalizeProductionWeights(workspace.productionWeights),
       production: {
         outputMode: 'potential',
@@ -434,7 +439,7 @@ function* smartRosterSteps(
         droneRoomId: options.droneRoomId,
         seed,
       },
-      operatorInventory: [...entries],
+      operatorInventory: sharedEntries,
     },
     assumptions: {
       restingThreshold: 0.65,
@@ -599,7 +604,8 @@ function* smartRosterSteps(
           options: {
             warmupHours: options.simulationWarmupHours ?? 24,
             sampleHours: options.simulationSampleHours ?? 72,
-            maxStepHours: 0.25,
+            maxStepHours: fastScreening ? 0.5 : 0.25,
+            ...(fastScreening ? { fastScreening: true } : {}),
             productionWeights: normalizeProductionWeights(finalWorkspace.productionWeights),
             production: {
               outputMode: 'potential',

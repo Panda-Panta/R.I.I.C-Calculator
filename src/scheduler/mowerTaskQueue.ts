@@ -20,9 +20,16 @@ export const roundMowerMicros=(micros:number)=>{const base=Math.floor(micros),fr
 /** Python datetime/timedelta resolution. Do not use the morale epsilon for task ordering. */
 export const toMowerMicros=(hours:number)=>{const value=roundMowerMicros(hours*MICROSECONDS_PER_HOUR);if(!Number.isSafeInteger(value))throw new Error('Invalid Mower task time: '+String(hours));return value}
 export const fromMowerMicros=(micros:number)=>micros/MICROSECONDS_PER_HOUR
+const TASK_TYPE_SET=new Set<MowerTaskType>(Object.values(MOWER_TASK_TYPES))
+const TASK_TYPE_BY_DISPLAY=new Map<string,MowerTaskType>(Object.values(MOWER_TASK_TYPES).map(t=>[t.displayValue.toUpperCase(),t]))
+function hasOwnKeys(obj:Record<string,unknown>|undefined):boolean {
+ if(!obj)return false
+ for(const _ in obj)return true
+ return false
+}
 export function setMowerTaskType(value:MowerTaskType|string|null|undefined):MowerTaskType {
- if(value&&typeof value==='object'&&Object.values(MOWER_TASK_TYPES).includes(value))return value
- if(typeof value==='string')return Object.values(MOWER_TASK_TYPES).find(t=>t.displayValue.toUpperCase()===value.toUpperCase())??MOWER_TASK_TYPES.NOT_SPECIFIC
+ if(value&&typeof value==='object'&&TASK_TYPE_SET.has(value))return value
+ if(typeof value==='string')return TASK_TYPE_BY_DISPLAY.get(value.toUpperCase())??MOWER_TASK_TYPES.NOT_SPECIFIC
  return MOWER_TASK_TYPES.NOT_SPECIFIC
 }
 export type MowerTaskPlan=Record<string,string[]>
@@ -75,9 +82,29 @@ export class MowerTask {
  set time(value:number){this.timeMicros=toMowerMicros(value)}
  releaseDormTargets():Record<string,[string,number]> {
   if(this.type!==MOWER_TASK_TYPES.RELEASE_DORM)return {}
-  let targets=this.releaseTargets
-  if(!targets){const slots=Object.entries(this.plan).flatMap(([room,row])=>row.flatMap((name,index)=>name==='Free'?[[room,index] as [string,number]]:[]));if(slots.length!==1||!this.metadata||this.metadata.includes(','))return {};targets={[this.metadata]:slots[0]!}}
-  return Object.fromEntries(Object.entries(targets).filter(([, [room,index]])=>this.plan[room]?.[index]==='Free'))
+  const targets=this.releaseTargets
+  if(!targets){
+   let foundRoom='',foundIndex=-1,freeCount=0
+   const plan=this.plan
+   for(const room in plan){
+    const row=plan[room]!
+    for(let index=0;index<row.length;index++){
+     if(row[index]==='Free'){
+      freeCount++
+      if(freeCount>1)return {}
+      foundRoom=room;foundIndex=index
+     }
+    }
+   }
+   if(freeCount!==1||!this.metadata||this.metadata.includes(','))return {}
+   return {[this.metadata]:[foundRoom,foundIndex]}
+  }
+  const out:Record<string,[string,number]>={}
+  for(const name in targets){
+   const pos=targets[name]!
+   if(this.plan[pos[0]]?.[pos[1]]==='Free')out[name]=pos
+  }
+  return out
  }
  removeReleaseDormOperator(name:string):void {
   const targets=this.releaseDormTargets(),position=targets[name];delete targets[name]
@@ -92,15 +119,64 @@ export interface MowerTaskQuery {time?:number;type?:MowerTaskType;comparison?:'<
 export class MowerTaskQueue {
  tasks:MowerTask[]=[]
  /** The no-run-order default scheduling path uses stable time sorting, not type priority. */
- sort():void {this.tasks.sort((a,b)=>Number(!!a.executionFailure)-Number(!!b.executionFailure)||a.timeMicros-b.timeMicros)}
- find(query:MowerTaskQuery={}):MowerTask|undefined {
-  const time=query.time===undefined?undefined:toMowerMicros(query.time),comparison=query.comparison??'<'
-  return this.tasks.find(task=>!task.executionFailure&&(!query.ignoreRunOrders||!isMowerRunOrderTask(task))&&(comparison==='='?time!==undefined&&Math.abs(task.timeMicros-time)<1_500_000:time===undefined||(comparison==='>'?task.timeMicros>time:task.timeMicros<time))&&(!query.type||task.type===query.type)&&(!query.metadata||task.metadata.includes(query.metadata)))
+ sort():void {
+  const tasks=this.tasks,len=tasks.length
+  if(len<=1)return
+  let sorted=true
+  for(let i=1;i<len;i++){
+   const a=tasks[i-1]!,b=tasks[i]!
+   const fa=a.executionFailure?1:0,fb=b.executionFailure?1:0
+   if(fa>fb||(fa===fb&&a.timeMicros>b.timeMicros)){sorted=false;break}
+  }
+  if(!sorted)tasks.sort((a,b)=>(a.executionFailure?1:0)-(b.executionFailure?1:0)||a.timeMicros-b.timeMicros)
+ }
+ find(query?:MowerTaskQuery):MowerTask|undefined {
+  const tasks=this.tasks,len=tasks.length
+  if(!len)return undefined
+  if(!query){
+   for(let i=0;i<len;i++){const task=tasks[i]!;if(!task.executionFailure)return task}
+   return undefined
+  }
+  const time=query.time===undefined?undefined:toMowerMicros(query.time)
+  const comparison=query.comparison??'<'
+  const ignoreRunOrders=!!query.ignoreRunOrders
+  const type=query.type
+  const metadata=query.metadata
+  for(let i=0;i<len;i++){
+   const task=tasks[i]!
+   if(task.executionFailure)continue
+   if(ignoreRunOrders&&(task.type===MOWER_TASK_TYPES.RUN_ORDER||task.type===MOWER_TASK_TYPES.REFRESH_TIME))continue
+   if(type&&task.type!==type)continue
+   if(comparison==='='){if(time===undefined||Math.abs(task.timeMicros-time)>=1_500_000)continue}
+   else if(time!==undefined){if(comparison==='>'?!(task.timeMicros>time):!(task.timeMicros<time))continue}
+   if(metadata&&!task.metadata.includes(metadata))continue
+   return task
+  }
+  return undefined
  }
  /** infra_main removes every reference to the completed object, not every equal task. */
- consume(task:MowerTask):void {this.tasks=this.tasks.filter(t=>t!==task);delete task.backupRefreshRules}
+ consume(task:MowerTask):void {
+  if(this.tasks.includes(task))this.tasks=this.tasks.filter(t=>t!==task)
+  delete task.backupRefreshRules
+ }
  /** plan_metadata rebuilds these types; active arrangements and experimental locks retain identity. */
- removeDerived(experimental=false):void {this.tasks=this.tasks.filter(t=>t.backupGroupRequest||t.retainsExecution||t.backupShiftActive||Object.keys(t.groupShiftExpected??{}).length>0||![MOWER_TASK_TYPES.SHIFT_ON,MOWER_TASK_TYPES.RELEASE_DORM].includes(t.type)||experimental&&t.productShiftLocked)}
+ removeDerived(experimental=false):void {
+  const tasks=this.tasks,len=tasks.length
+  let keepCount=0
+  for(let i=0;i<len;i++){
+   const t=tasks[i]!
+   if(t.backupGroupRequest||t.retainsExecution||t.backupShiftActive||hasOwnKeys(t.groupShiftExpected)||(t.type!==MOWER_TASK_TYPES.SHIFT_ON&&t.type!==MOWER_TASK_TYPES.RELEASE_DORM)||(experimental&&t.productShiftLocked))keepCount++
+  }
+  if(keepCount===len)return
+  if(keepCount===0){this.tasks=[];return}
+  const kept=new Array<MowerTask>(keepCount)
+  let w=0
+  for(let i=0;i<len;i++){
+   const t=tasks[i]!
+   if(t.backupGroupRequest||t.retainsExecution||t.backupShiftActive||hasOwnKeys(t.groupShiftExpected)||(t.type!==MOWER_TASK_TYPES.SHIFT_ON&&t.type!==MOWER_TASK_TYPES.RELEASE_DORM)||(experimental&&t.productShiftLocked))kept[w++]=t
+  }
+  this.tasks=kept
+ }
  /** Default handle_error branch: any queued task strictly inside 2.5h suppresses a fallback. */
  ensureFallback(now:number,options:{adjustForRunOrders?:boolean}={}):MowerTask|undefined {
   if(this.find({time:now+2.5,ignoreRunOrders:options.adjustForRunOrders===false}))return undefined

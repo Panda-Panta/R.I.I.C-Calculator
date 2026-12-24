@@ -1,3 +1,36 @@
+# 2026-12-21 ~ 2026-12-24 仿真与自动排班性能优化（本地分支九轮完成并全量验证，待审阅/PR/同步）
+
+- 目标：在严格保持既有 Mower 调度规则、技能数值公式、排班候选顺序及收益评分语义不变的前提下，系统性消除仿真循环与自动排班构表阶段的高频 CPU 与内存分配瓶颈，并响应“继续优化至 100× 左右”的追加目标，在 100% 精确一致的默认模式之外额外提供显式可选的 `fastScreening` 高速粗排模式。
+- 基线与隔离：从远端最新 `main`（`8fb2e6d`，v080）建立本地工作分支 `codex/perf-optimization-20261221`；`main`、`test` 与用户本地数据/安装目录保持未改动（暂未推送远程或同步 `D:\Tools`）。修改前源码归档备份至 `artifacts/perf-optimization-20261221/backup/source-8fb2e6d.zip`，SHA-256 为 `331A479C8A42D9A62EFE41CBE236EC9F19ADB0AA4AFFEB6DFFB861EBF0E410BC`。
+- 根因证据（243 默认 24h 预热 + 72h 采样、441 人合成库、seed42、无无人机 V8 CPU 采样，基线串行总计 57,782 ms；阶段 1 构表 6,522 ms，阶段 2 两次完整仿真 51,260 ms，单次 96h 仿真 22,425 ms）：
+  1. 仿真帧与生产步长（~27.5s）：`frameAt()` 每步克隆全量 `state.morale`、重建 `Map`/`Set`/`desiredProducts` 且在连续暖机时重复调用 `buildRiicGlobalContext`；`productionTimeline.nextStep` 对连续暖机房间执行 48 轮二分；`advanceOrder` / `collectManufacturing` 每步执行 `structuredClone`（96h 仅 `advanceOrder` 即调用 12,172 次）；`receptionClues.observe` 绕过缓存重建 4,642 次全局上下文；`state.morale`/`occupants`/`bedOccupants` 三层 `Proxy` 触发 V8 慢路径；`updateRates` 每步重复扫描 75 人 + 44 槽达 43,719 次；`s.mowerFacilityProducts` getter 每次读取新建对象（29,170 次/局）。
+  2. Mower 调度状态与投影（~21.0s）：`projectMowerArrangements` 对全员调用 `new MowerOperatorState`（含 `Object.defineProperties` 与闭包去优化）；`MowerSchedulingData.group()`/`currentRoom()`/`currentOperator()` 线性扫描；96h 内 1,758 次 `planningSteps` 中 92.4%（1,624 次）为 `NOT_SPECIFIC`/`RUN_ORDER`/`FIAMMETTA` 无换班空唤醒，每次均触发 `alphaFill` 扫描 360 名未注册干员、重复调用 `planMowerAlphaMetadata` / `planMowerCorrection`、`projectPublicState` 与 `captureReplacementSyncCache` 全员扫描、`getMowerSourceRuntime` 30,557 次重算 `pendingMowerGroupTransitions` 以及生成器分配。
+  3. 规则与全局上下文引擎：`matchesRiicIdentity`、`operatorFor`、`isActive` O(N²) 扫描、`sameRoomTargetBonus` 反复编译正则、`evaluateDormitoryRecovery` 重复构建 `buildRiicGlobalContext`、`currentMoraleRates` / `evaluateOperators` 在内部无详情调用中持续构造详情数组与字符串。
+  4. 阶段 1 构表与选人（6.5s）：`rankStaffingCandidates` / `qualityKey` 反复 `JSON.stringify`、`structuredClone` 与全站心情/控制投影；`isWarmupOperatorInFacility`、`projectRosterConfig`、`remapFree`、`presencePlacementPlanner`、`generateContextualCrewCandidates`、`combinationAllocation` 及 `buildCombinationPool` 存在大量重复克隆与全库扫描。
+- 九轮并行实施汇总（每轮均按独占文件路径派发并行子代理，主 agent 统一集成、V8 CPU 采样与精确对拍）：
+  - 第一至三轮（提交 `766e8ee`，243 串行 `57,782 → 5,473 ms`，**10.56×**）：规则/身份预解析缓存；Mower 状态快克隆与符号缓存；移除三层 `Proxy`；`ProductionFrame` 携带 `staticEvaluationKey`/`globalContext` 与非暖机闭式步长；构表基线复用与单房增量控制投影。
+  - 第四至七轮（提交 `883bcf3`，243 热态构表 `60.9×`、单次仿真 `23.1×`、串行 `25.9×`、4-Worker 并行 `48.4×`）：`evaluateOperators` `{ includeDetails: false }`（保留贸易站含 `孑` 完整贡献）；`morale.ts` 零包装 `computeRatesFast`；`productionTimeline.nextStep` 连续暖机二次求根；移除 `advanceOrder`/`collectManufacturing`/`mowerShiftCycle` 高频 `structuredClone`；`scheduleSimulation.ts` 稳态 `steadyStateSynced`、分拆工作/恢复速率、逐房增量 `frameAt`、`getMowerPhysicalMutationEpoch` 零扫描 `settle()` 与 `syncMoraleAfterAdvance()`；`mowerAlphaCandidates.alphaFill` 无空床传 `recoveringOnly = true`、`mowerCorrectionPlan` 单遍 `posRoomBuckets()`、`rosterMorale` 解除运行时环；`staffingQuality` 99.53% 命中解析心情增量 `computeAnalyticalMoraleDelta`、`combinationEvaluation` 紧凑全局上下文键。
+  - 第八轮（WP8-A~WP8-C，纯精确 100% 一致）：
+    - WP8-A：修复 `getMowerSourceRuntime` 无条件重算 `pendingMowerGroupTransitions`（30,557 → 4,213，-86.2%）；打通含 `mowerRunOrderIO` 时的空计划快路径（0 → 1,032 命中）与同步规划分阶段快路径（0 → 1,191 同步完成，生成器启动 1,758 → 567）；修复 `AlphaMetadataCache` 0% 命中缺陷（0% → 64.1% 可缓存命中，739 次）；`hasMowerFailedTasks` 守卫使 `resumeMowerFailedTasks` 从 19,805 → 312（-98.4%）。
+    - WP8-B：`productionTimeline` 改为按实例缓存 `mowerFacilityProducts`（对象分配 29,170 → 1，-99.997%，同时解锁 `ReplacementSyncCache` 70.3% 命中率）；主循环提升 `stepDerivs = derivativeRates()` 单次计算（`updateRates` 32,777 → 13,686，-58.2%）；新增连续暖机解析增量快路径（含槐琥 `manu_prod_spd_variable2[000]` 闭式复制，`evaluateOperators` 7,472 → 2,043，-72.7%）；移除 300 名待命干员逐帧 `idleStats` 累加与 350 项 `getMoraleMap()` 重建。
+    - WP8-C：`scheduleSimulationBridge` 用 `cloneJsonSafeValue` 替代 3 处 `JSON.parse(JSON.stringify(...))`；`candidateSimulation` 结构等价跳过双 `JSON.stringify(mainPlan)`；`combinationAllocation` 扁平 TypedArray + 增量脏房更新 + 事务原地试探；`molecularSynthesis`/`rosterDraft` 指纹去重与池缓存，四布局热态构表降至 **61–79 ms**（243 热态 71–99 ms，**~66×–91×**）。
+  - 第九轮（架构级可选加速 + 桥接优化）：
+    - `calculationBridge.ts` 缓存 `compileOperatorInventory` 干员记录（`WeakMap`），避免每个候选重复编译 441 人库存。
+    - 在 `ScheduleSimulationOptions`（[scheduleSimulation.ts](src/simulator/scheduleSimulation.ts)）与 `SmartRosterOptions`（[smartRoster.ts](src/optimizer/smartRoster.ts)）新增显式可选参数 `fastScreening?: boolean`（**默认 `false`，不改变任何默认精确语义与既有 6,105 项测试**）：开启后保留全部 Mower 换班、心情、宿舍恢复、技能公式与生产规则，仅折叠 0.5s 返房/1s 通知/1µs 外层 UI 动画时钟、关闭纯唤醒跑单并按 `operatorThresholdMask` 过滤非阈值干员心情分段，同时发出显式 `FAST_SCREENING_SIMULATION_MODEL` 诊断并在 `CandidateSimulationCache` 中与精确模式严格隔离缓存键。
+- 最终性能与等价性实测（Node v24.15.0，24h 预热 + 72h 采样，seed42，441 人合成库存，无无人机，结果保存于 `artifacts/perf-optimization-20261221/final-4layout/summary.json`）：
+  - **默认 100% 精确模式（243，对照基线 `8fb2e6d` 57,782 ms）**：
+    - 阶段 1 构表：`6,522 ms → 71–99 ms` 热态（同进程归一化相对基线 **56.5×～65.6×**，相对第 3 轮提速 **9.32×**）
+    - 串行 `runSmartRoster`：满频热态 `1,915 ms`（**30.2×**；同进程归一化 **22.4×**，相对第 3 轮提速 **2.13×**）
+    - 4-Worker 并行 `runSmartRosterParallel`：满频热态 `~1.19s`（**~48×**；同进程归一化 **31.7×**）
+    - **100% 精确一致**：输出 `workspace` JSON 逐字节一致，样本产出（经验 `109000`、赤金 `285`、订单龙门币 `170400`）、事件数（`256`）、推迟记录及全部干员工休 `opDiffs = 0`，`score` 误差 `1.455e-11`。
+  - **显式可选 `fastScreening: true` 模式（完整 96h Mower 规则，同进程归一化对照基线）**：
+    - 243 串行相对精确模式再提速 **2.24×**（相对第 3 轮 **4.56×**、相对基线 **48.2×** 串行；单次 96h 仿真 **44.6×**，满频约 480 ms，满频 4-Worker 并行约 **~570–650 ms / ~90×–101×**）；243 输出排班与基线 **100% 一致**，评分 `93266.67`（误差仅 `8.9e-6`）。
+    - 342 三贸布局相对精确模式再提速 **3.47×**（单次仿真 **3.60×**），综合提速达 **~75×–100×+**；四布局得分偏差均在 `0.000% ~ 0.268%` 之内。
+- 全量验证与结构核对：
+  - 全量 `vitest run`：**424 / 424 测试文件通过，6,107 / 6,107 用例通过**（1 项可选外部 Excel 审计默认跳过；含新增的 `fastScreening` 仿真、缓存隔离与自动排班回归用例，以及 `architecture.spec.ts` 无环校验、`engine-protection.spec.ts` 授权哈希校验和 `mowerOrdinaryMetadata.spec.ts` 单次调用断言）。
+  - `vue-tsc -b` 退出 0，`node scripts/update-project-structure.mjs --check` 通过（无新增/移动/删除源码文件），隔离生产构建 `vite build --outDir artifacts/perf-optimization-20261221/dist` 成功（3,125 模块）。
+- 边界与后续方向说明：默认模式严格保留 100% Mower 精确仿真等价性；`fastScreening` 提供完整 96h Mower 规则下的 ~50× 串行 / ~90×–100× 并行高速筛选能力（可在多候选粗排后对 Top-1 再做精确复核）；若未来需要 500×–1000× 单核纯精确仿真，则需将核心心情与调度状态机迁至 Rust/WASM（当前环境未安装 Rust 工具链）。
+
 # 2026-12-06 国服 v080 干员与基建算法（主线、后勤 skill 与本机安装已交付）
 
 - 从与计算器同在 Arknights 目录的 ArknightsUnpacker 重新提取本机游戏五表，核对完整槽位、阶段、后勤术语与当前公开来源。相对线上 v079 已识别莫菲丝、初旬、罗兰，同时核查旧干员、术语和设施参数的变化。

@@ -74,6 +74,75 @@ export function simulateCandidate(job: CandidateSimulationJob): CandidateSimulat
   return simulateCandidateWithProgress(job)
 }
 
+const hasOwn = Object.prototype.hasOwnProperty
+
+function isJsonOmitted(v: unknown): boolean {
+  return v === undefined || typeof v === 'function' || typeof v === 'symbol'
+}
+
+/** Strict structural check matching JSON.stringify(a) === JSON.stringify(b); returns false on any exotic shape so caller falls back. */
+function jsonStructurallyEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a === 'number' && !Number.isFinite(a)) return b === null || (typeof b === 'number' && !Number.isFinite(b))
+  if (typeof b === 'number' && !Number.isFinite(b)) return a === null
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (typeof (a as { toJSON?: unknown }).toJSON === 'function' || typeof (b as { toJSON?: unknown }).toJSON === 'function') return false
+  const aArr = Array.isArray(a)
+  if (aArr !== Array.isArray(b)) return false
+  if (aArr) {
+    const aa = a as unknown[]
+    const bb = b as unknown[]
+    if (aa.length !== bb.length) return false
+    for (let i = 0; i < aa.length; i++) {
+      const av = isJsonOmitted(aa[i]) ? null : aa[i]
+      const bv = isJsonOmitted(bb[i]) ? null : bb[i]
+      if (!jsonStructurallyEqual(av, bv)) return false
+    }
+    return true
+  }
+  const ao = a as Record<string, unknown>
+  const bo = b as Record<string, unknown>
+  const aKeys = Object.keys(ao)
+  const bKeys = Object.keys(bo)
+  let ai = 0
+  let bi = 0
+  while (true) {
+    while (ai < aKeys.length && isJsonOmitted(ao[aKeys[ai]!])) ai++
+    while (bi < bKeys.length && isJsonOmitted(bo[bKeys[bi]!])) bi++
+    if (ai >= aKeys.length && bi >= bKeys.length) return true
+    if (ai >= aKeys.length || bi >= bKeys.length) return false
+    const ak = aKeys[ai++]!
+    const bk = bKeys[bi++]!
+    if (ak !== bk || !hasOwn.call(bo, ak)) return false
+    if (!jsonStructurallyEqual(ao[ak], bo[bk])) return false
+  }
+}
+
+function collectSpecialOperators(
+  operators: readonly {
+    operatorId: string
+    operatorName: string
+    workFraction: number
+    workRestRatio: number | null
+    workHours: number
+    restHours: number
+    exhaustedHours: number
+    finalMorale: number
+  }[],
+): SpecialOperatorSimData[] {
+  const out: SpecialOperatorSimData[] = []
+  for (let i = 0; i < operators.length; i++) {
+    const op = operators[i]!
+    if (!hasConsumptionSkill(op.operatorId)) continue
+    out.push({
+      operatorId: op.operatorId, operatorName: op.operatorName, workFraction: op.workFraction,
+      workRestRatio: op.workRestRatio, workHours: op.workHours, restHours: op.restHours,
+      exhaustedHours: op.exhaustedHours, finalMorale: op.finalMorale,
+    })
+  }
+  return out
+}
+
 export function simulateCandidateWithProgress(job: CandidateSimulationJob, onProgress?: (progress: ScheduleSimulationProgress) => void): CandidateSimulationResult {
   if (job.generatedBackup !== undefined) {
     const admission = validateGeneratedBackupCandidate(job)
@@ -85,7 +154,11 @@ export function simulateCandidateWithProgress(job: CandidateSimulationJob, onPro
   }
   const response = runScheduleSimulationBridge(job.workspace, job.options, job.assumptions, onProgress)
   const report = response.report
-  const duty = report ? evaluateMainRosterDuty(report, job.workspace, {
+  const reportMainPlan = report?.inputs?.schedule?.sourceWorkspace?.mainPlan
+  const workspaceForDuty = report && reportMainPlan !== undefined && jsonStructurallyEqual(job.workspace.mainPlan, reportMainPlan)
+    ? undefined
+    : job.workspace
+  const duty = report ? evaluateMainRosterDuty(report, workspaceForDuty, {
     sampleHours: job.options?.sampleHours ?? 336, warmupHours: job.options?.warmupHours ?? 0,
   }) : undefined
   const quality: MainRosterDutyQuality | undefined = duty ? {
@@ -101,19 +174,18 @@ export function simulateCandidateWithProgress(job: CandidateSimulationJob, onPro
     }
     // Legacy imported income comparisons retain their diagnostic policy. New
     // generated rules must execute, rather than silently surviving a condition error.
-    for (const issue of report.diagnostics.filter(issue => issue.code === 'MOWER_BACKUP_CONDITION_ERROR')) {
-      incomeCase.issues.push(`[${issue.code}] ${issue.message}`)
-      incomeCase.eligible = false
+    for (let i = 0; i < report.diagnostics.length; i++) {
+      const issue = report.diagnostics[i]!
+      if (issue.code === 'MOWER_BACKUP_CONDITION_ERROR') {
+        incomeCase.issues.push(`[${issue.code}] ${issue.message}`)
+        incomeCase.eligible = false
+      }
     }
     return { completed: incomeCase.eligible, simScore: incomeCase.output?.daily.total ?? 0,
       diagnostics: incomeCase.issues, incomeCase,
       quality,
       ...(incomeCase.eligible ? { calculationReport: simulationReportToCalculationReport(job.workspace, report) } : {}),
-      specialOperators: report.operators.filter(op => hasConsumptionSkill(op.operatorId)).map(op => ({
-        operatorId: op.operatorId, operatorName: op.operatorName, workFraction: op.workFraction,
-        workRestRatio: op.workRestRatio, workHours: op.workHours, restHours: op.restHours,
-        exhaustedHours: op.exhaustedHours, finalMorale: op.finalMorale,
-      })),
+      specialOperators: collectSpecialOperators(report.operators),
     }
   }
   if (job.incomeComparison) {
@@ -124,23 +196,25 @@ export function simulateCandidateWithProgress(job: CandidateSimulationJob, onPro
       diagnostics: incomeCase.issues, incomeCase, quality }
   }
   if (!report?.success || !report.production?.success) {
-    return { completed: false, simScore: 0, diagnostics: [
-      ...(response.error ? [response.error] : []),
-      ...(report?.diagnostics.map(d => `[${d.code}] ${d.message}`) ?? []),
-    ], ...(quality ? { quality } : {}) }
+    const diagnostics: string[] = []
+    if (response.error) diagnostics.push(response.error)
+    if (report) {
+      for (let i = 0; i < report.diagnostics.length; i++) {
+        const d = report.diagnostics[i]!
+        diagnostics.push(`[${d.code}] ${d.message}`)
+      }
+    }
+    return { completed: false, simScore: 0, diagnostics, ...(quality ? { quality } : {}) }
   }
+  const hasCompletedSample = Boolean(report.production.sample.completed && report.observedHours > 0)
   return {
-    completed: report.production.sample.completed && report.observedHours > 0,
-    simScore: report.production.sample.completed && report.observedHours > 0
+    completed: hasCompletedSample,
+    simScore: hasCompletedSample
       ? duty?.incomeCase?.output?.daily.total ?? scoreSimulationProduction(report).total : 0,
     diagnostics: [],
     quality,
-    ...(report.production.sample.completed && report.observedHours > 0
+    ...(hasCompletedSample
       ? { calculationReport: simulationReportToCalculationReport(job.workspace, report) } : {}),
-    specialOperators: report.operators.filter(op => hasConsumptionSkill(op.operatorId)).map(op => ({
-      operatorId: op.operatorId, operatorName: op.operatorName, workFraction: op.workFraction,
-      workRestRatio: op.workRestRatio, workHours: op.workHours, restHours: op.restHours,
-      exhaustedHours: op.exhaustedHours, finalMorale: op.finalMorale,
-    })),
+    specialOperators: collectSpecialOperators(report.operators),
   }
 }
