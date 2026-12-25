@@ -722,7 +722,7 @@ export function advanceRoster(s: RuntimeState, hours: number, rates: RuntimeRate
   const derivatives = preparedDerivatives ?? moraleRateSnapshot(s, rates).derivatives
   const morale = s.morale
   const policy = s.config.mowerPolicy
-  if (policy) {
+  if (policy && !s.config.mowerSourcePlan) {
     const beds = s.config.beds
     const bedsLen = beds.length
     if (bedsLen > 0) {
@@ -769,18 +769,16 @@ export function advanceRoster(s: RuntimeState, hours: number, rates: RuntimeRate
       const id = ids[i]!
       const prev = morale[id]!
       const raw = prev + rts[i]! * hours
-      const value = raw <= 0 ? 0 : raw >= 24 ? 24 : raw
       // Canonical physical endpoints prevent roundoff from changing full-rest pools
       // and same-time return ordering. Do not snap internal skill thresholds.
-      const next = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+      const next = raw <= MORALE_EPSILON ? 0 : raw >= 24 - MORALE_EPSILON ? 24 : raw
       if (next !== prev) morale[id] = next
     }
     const unsnapped = active.unsnappedZeroIds
     for (let i = 0; i < unsnapped.length; i++) {
       const id = unsnapped[i]!
       const prev = morale[id]!
-      const value = prev <= 0 ? 0 : prev >= 24 ? 24 : prev
-      const next = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+      const next = prev <= MORALE_EPSILON ? 0 : prev >= 24 - MORALE_EPSILON ? 24 : prev
       if (next !== prev) morale[id] = next
     }
   } else {
@@ -789,13 +787,59 @@ export function advanceRoster(s: RuntimeState, hours: number, rates: RuntimeRate
       const rate = derivatives[id]!
       if (rate === 0 && (prev === 0 || prev === 24 || (prev > MORALE_EPSILON && prev < 24 - MORALE_EPSILON))) continue
       const raw = prev + rate * hours
-      const value = raw <= 0 ? 0 : raw >= 24 ? 24 : raw
-      // Canonical physical endpoints prevent roundoff from changing full-rest pools
-      // and same-time return ordering. Do not snap internal skill thresholds.
-      const next = value <= MORALE_EPSILON ? 0 : value >= 24 - MORALE_EPSILON ? 24 : value
+      const next = raw <= MORALE_EPSILON ? 0 : raw >= 24 - MORALE_EPSILON ? 24 : raw
       if (next !== prev) morale[id] = next
     }
   }
   s.time += hours
   rosterMoraleEpoch.set(s, (rosterMoraleEpoch.get(s) ?? 0) + 1)
+}
+
+/**
+ * Fused hot-loop advance for scheduleSimulation when state.morale is synced with dense arrays.
+ * Returns bitmask: bit 0 = any morale changed, bit 1 = any morale band changed.
+ */
+export function advanceRosterSynced(
+  s: RuntimeState,
+  hours: number,
+  activeIds: readonly string[],
+  activeRates: readonly number[],
+  advIdx: Int32Array,
+  lastMoraleVals: number[],
+  lastMoraleMasks: number[],
+  lastMoraleBands: number[],
+  computeBand: (mask: number, value: number) => number,
+): number {
+  if (!Number.isFinite(hours) || hours <= 0) throw new Error('Roster advance must be finite and positive')
+  const morale = s.morale
+  const len = activeIds.length
+  let flags = 0
+  for (let i = 0; i < len; i++) {
+    const idx = advIdx[i]!
+    const prev = lastMoraleVals[idx]!
+    const raw = prev + activeRates[i]! * hours
+    const next = raw <= MORALE_EPSILON ? 0 : raw >= 24 - MORALE_EPSILON ? 24 : raw
+    if (next !== prev) {
+      morale[activeIds[i]!] = next
+      lastMoraleVals[idx] = next
+      flags |= 1
+      const mask = lastMoraleMasks[idx]!
+      if (mask === 0) {
+        const band = (next > 0 ? 1 : 0) | (next >= 24 - MORALE_EPSILON ? 2 : 0)
+        if (band !== lastMoraleBands[idx]) {
+          lastMoraleBands[idx] = band
+          flags |= 2
+        }
+      } else {
+        const band = computeBand(mask, next)
+        if (band !== lastMoraleBands[idx]) {
+          lastMoraleBands[idx] = band
+          flags |= 2
+        }
+      }
+    }
+  }
+  s.time += hours
+  rosterMoraleEpoch.set(s, (rosterMoraleEpoch.get(s) ?? 0) + 1)
+  return flags
 }

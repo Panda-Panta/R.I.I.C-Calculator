@@ -1,4 +1,33 @@
-# 2026-12-21 ~ 2026-12-24 仿真与自动排班性能优化（本地分支九轮完成并全量验证，待审阅/PR/同步）
+# 2026-12-25 仿真与自动排班性能优化第二波（两轮完成并全量验证，待审阅/PR/同步）
+
+- 目标：在 PR #49（`cb499e1`）已合并主线的基础上继续深挖剩余热点，同步加速 **100% 精确默认模式**（单次 96h 仿真与 `simulationReportToCalculationReport` 桥接报告）、**`fastScreening` 高速粗排模式**（将热态 96h 仿真进一步压低并接入 UI 显式可选开关）以及多候选深度搜索（`enableDeepSearch` / `enableMainOptimization` / `enableBackupGeneration`），保持 100% Mower 精确语义与全部既有测试通过。
+- 基线与隔离：从最新 `main`（`cb499e1`）创建本地工作分支 `codex/perf-optimization-20261225`；`main`、`test` 及 `D:\Tools\R.I.I.C-Calculator` 保持不动（未推送远程、未合并、未同步安装目录）。修改前完整源码归档备份至 `artifacts/perf-optimization-20261225/backup/source-cb499e1.zip`，SHA-256 为 `7D89B39282B29C57F1B49D901E5C243251B60B522702C703A370DE2DC8C96719`。
+- 两轮并行实施汇总（7 个路径完全互斥子代理，主 agent 统一集成、更新授权哈希与全量验证）：
+  - **第一轮（WP10-A ~ WP10-D）**：
+    - WP10-A（`src/engine/morale.ts`, `src/engine/shiftRoster.ts`，不动 `src/engine/calculate.ts`）：为 `ShiftRoster` 增加单调版本、`occupancyIntKey`、分房快照与零拷贝缓存；为 2,880h `simulateMorale()` 实现多层占位/阈值状态记忆化、全局上下文/烟火缓存与 `Float64Array` 动态心情，典型 243 替补场景提速 **28.8×～58×**，实际 243 桥接报告热态降至 **~11.8–12.9 ms** 且 `calculate()` 100% 逐位一致；同步更新 [engine-protection.spec.ts](src/workbench/__tests__/engine-protection.spec.ts) 中 `morale.ts` 授权 LF SHA-256 为 `4ece2100e5ed3de9a68eaaf77c96b7d35d63cf50cf55e37b7e3324a484ab69b1`。
+    - WP10-B（`mowerGroupConfirmation.ts`, `mowerShiftCycle.ts`, `mowerDormRecovery.ts`, `mowerAlphaDorm.ts`, `mowerAlphaMetadata.ts`）：空 `groupShiftExpected` 快退；`ensureMowerDormRecovery` 先检单回干员再按需延迟收集 `reserved`；`prepareMowerShiftCycle` 新增 `projectPlanInPlace` 消除每轮 75 人深克隆；`alphaPrioritizeRecovery` 零克隆快路径与 `Int32Array(9)` 配额；`alphaMetaLastQueue` 跳过一次性预演队列的 22 数组缓存捕获。
+    - WP10-C（`mowerSourceRuntime.ts`, `scheduleSimulation.ts`, `productionTimeline.ts`）：拆分 `MowerPhysicalMutationEpochs`（`occ`/`bed`/`morale`/`config`），`confirmPhysicalRoom` 永不触发 75 人 `syncMoraleFull`；增量 `ensureThresholdMasks` 与 `getOpFlags` 位掩码；增量 `projectBaseConfig` 复用未变更房间与数组；满命中 `dormRecoveryCache` 零分配复用 `cachedRecovery`；`productionTimeline` 热路径去闭包并在 `fastScreening` 跳过非订单事件推送。
+    - WP10-D（`settings.ts`, `useSmartRosterGeneration.ts`, `SmartRosterConfigModal.vue` 及对应单测）：为一键智能排班新增默认关闭（`false`）的显式可选 `fastScreening` 界面开关并透传至 Worker，不改变默认精确模式、存储键与既有单测契约（新增 16 项单测）。
+  - **第二轮（WP11-A ~ WP11-C）**：
+    - WP11-A（`mowerGroupPredecessors.ts`, `mowerSelection.ts`, `mowerCorrection.ts`, `mowerDormMood.ts`, `mowerDormPolicy.ts`, `mowerAlphaDorm.ts`）：`mowerGroupShiftPredecessors` 空待办直接返回跳过 `footprint(structuredClone)`；`prepareMowerDormSelection` 非宿舍零分配快路径；`mowerDormCandidateMood` 标量内联去元组分配；`alphaCorrectGroupDorms` 按 `groupKeys()` 遍历去全员 `Map`；`mowerCorrectionPlan` 提升闭包、去默认 `Set`/数组分配并跳空扫描。
+    - WP11-B（`mowerOperatorState.ts`, `mowerSchedulingData.ts`, `mowerObservations.ts`）：统一 `MowerOperatorState` V8 隐藏类并共享不可变替换/绑定数组；`MowerSchedulingData` 以空原型字典 + O(1) 增量 `posByRoom` 与 `DormPosIndex` 消除重复 75 人重建；`projectMowerArrangements` 复用模块级暂存数组与房间桶定位（168h 精确自耗时 -48.9%、GC -54.1%）。
+    - WP11-C（`rosterMorale.ts`, `rosterRuntime.ts`, `productionTimeline.ts`, `scheduleSimulation.ts`）：`nextRosterMoraleEventHours` 精确下界跳过（调用 -66.8%～-99.99%，零 ULP 漂移）；融合 `advanceRosterSynced` 与延迟 `moraleStep`（调用 -92.3%）；分离工作/恢复缓存失效与 `occMapRevision`；`productionTimeline` 跳过冗余二次 `settleFacilities`、原地推进制造/订单并在 `fastScreening` 合并连续无人机账本（240h 九副表 `gladiia-exact` 100% `isDeepStrictEqual` 逐位一致）。
+- 最终性能与等价性实测（Node v24.15.0，24h 预热 + 72h 采样，seed42，441 人合成库存，无无人机，详见 `artifacts/perf-optimization-20261225/summary.json`）：
+  - **默认 100% 精确模式（243，同进程归一化对照原始基线 `8fb2e6d` 57,782 ms）**：
+    - 串行 `runSmartRoster`：**37.5×～47.1×**（较第一波 22.4× 再提速 **1.67×～2.10×**；满频约 ~1.2–1.5s）
+    - 4-Worker 并行 `runSmartRosterParallel`：**50.9×～78.9×**（满频约 ~0.73–1.1s）
+    - 桥接报告 `simulationReportToCalculationReport`：热态 **11.8–12.9 ms**（较第一波 ~30–60 ms 再降 ~3×–5×）
+    - **100% 精确一致**：串行与并行输出 `workspace` 与原始 `8fb2e6d` 基线逐字节一致，`opDiffs = 0`、事件数 `256`、样本产出 `{ exp: 109000, gold: 285, orderLmd: 170400 }`、`scoreDiff = 1.455e-11`；168h `backupPlans.long.spec.ts` 由 27.3s 降至 15.7s、`mowerScreenshotParity.spec.ts` 由 41.9s 降至 22.5s、`mowerGladiiaFatigue.long.spec.ts` 仅 6.9s。
+  - **显式可选 `fastScreening: true` 模式（243 / 252-3赤金 / 252-4赤金 / 342）**：
+    - 243 串行：**85.1×～112.1×**（较第一波 48.2× 再提速 **1.77×～2.33×**，单线程串行已突破 **100×** 级别）
+    - 243 4-Worker 并行：**107.9×～157.6×**（节流下 740–937 ms、满频约 ~370–500 ms）
+    - 243 输出排班与基线 100% 一致（`scoreDiff = 8.9e-6`）；252-3赤金、252-4赤金输出排班与精确模式 100% 一致（分差 0.12%），342 相对精确模式再提速 `2.49×`；四布局串并行输出 100% 一致。
+  - CPU 热点已充分扁平化：精确与快速模式中单一函数自耗时均已降至 `<= 6.1%`。
+- 全量验证与结构核对：
+  - `node node_modules/vue-tsc/bin/vue-tsc.js -b` 退出 0，`node scripts/update-project-structure.mjs --check` 通过（无新增/移动/删除源码文件），隔离生产构建 `vite build --outDir artifacts/perf-optimization-20261225/dist` 成功（3,125 模块，28.12s）。
+  - 全量 `vitest run`：**424 / 424 测试文件通过，6,123 / 6,123 用例通过**（1 项可选外部 Excel 审计默认跳过；含 `engine-protection.spec.ts`、`architecture.spec.ts`、`mowerGladiiaFatigue.long.spec.ts`、`backupPlans.long.spec.ts`、`mowerScreenshotParity.spec.ts`、`SmartRosterConfigModal.spec.ts`、`useSmartRosterGeneration.spec.ts`）。
+
+# 2026-12-21 ~ 2026-12-24 仿真与自动排班性能优化（已通过 PR #49 合并至主线 `cb499e1`）
 
 - 目标：在严格保持既有 Mower 调度规则、技能数值公式、排班候选顺序及收益评分语义不变的前提下，系统性消除仿真循环与自动排班构表阶段的高频 CPU 与内存分配瓶颈，并响应“继续优化至 100× 左右”的追加目标，在 100% 精确一致的默认模式之外额外提供显式可选的 `fastScreening` 高速粗排模式。
 - 基线与隔离：从远端最新 `main`（`8fb2e6d`，v080）建立本地工作分支 `codex/perf-optimization-20261221`；`main`、`test` 与用户本地数据/安装目录保持未改动（暂未推送远程或同步 `D:\Tools`）。修改前源码归档备份至 `artifacts/perf-optimization-20261221/backup/source-8fb2e6d.zip`，SHA-256 为 `331A479C8A42D9A62EFE41CBE236EC9F19ADB0AA4AFFEB6DFFB861EBF0E410BC`。

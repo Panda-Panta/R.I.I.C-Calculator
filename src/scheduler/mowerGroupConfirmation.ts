@@ -17,19 +17,34 @@ export interface MowerGroupConfirmationOptions {
  /** The existing mastery/facility adapter may suppress only its protected positions. */
  suppressFacilityArrangement?:(plan:MowerTaskPlan)=>void
 }
-const explicit=(name:string)=>!['Current','Free',''].includes(name)
-function position(key:string):[string,number]{const separator=key.lastIndexOf('\0');return [key.slice(0,separator),Number(key.slice(separator+1))]}
+const explicit=(name:string)=>name!=='Current'&&name!=='Free'&&name!==''
+function hasOwnKeys(obj:Record<string,unknown>|undefined):boolean {
+ if(!obj)return false
+ for(const _ in obj)return true
+ return false
+}
 function expectedPlan(data:MowerSchedulingData,targets:MowerGroupExpectedTargets):MowerTaskPlan {
- const plan:MowerTaskPlan={}
- for(const [key,name] of Object.entries(targets)){
-  const [room,index]=position(key),slots=data.plan[room]
+ const plan:MowerTaskPlan={},dataPlan=data.plan
+ for(const key in targets){
+  const sep=key.lastIndexOf('\0')
+  const room=key.slice(0,sep),index=Number(key.slice(sep+1)),slots=dataPlan[room]
   if(!slots||!Number.isInteger(index)||index<0||index>=slots.length)continue
-  ;(plan[room]??=Array(slots.length).fill('Current'))[index]=name
+  let row=plan[room]
+  if(!row){row=new Array<string>(slots.length).fill('Current');plan[room]=row}
+  row[index]=targets[key]!
  }
  return plan
 }
 function targetsIn(plan:MowerTaskPlan):MowerGroupExpectedTargets {
- return Object.fromEntries(Object.entries(plan).flatMap(([room,row])=>row.flatMap((name,index)=>explicit(name)?[[alphaPosition(room,index),name]]:[])))
+ const out:MowerGroupExpectedTargets={}
+ for(const room in plan){
+  const row=plan[room]!
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(explicit(name))out[alphaPosition(room,index)]=name
+  }
+ }
+ return out
 }
 /** A fixed dorm post remains fixed even when its resident reaches a personal cap. */
 function dynamicPosition(data:MowerSchedulingData,room:string,index:number,name:string,transitions:Record<string,boolean>):boolean {
@@ -44,94 +59,184 @@ function dynamicPosition(data:MowerSchedulingData,room:string,index:number,name:
 }
 function cancelRecoveryTargets(data:MowerSchedulingData,task:MowerGroupConfirmationTask,plan:MowerTaskPlan,transitions:Record<string,boolean>):void {
  const expected=task.groupShiftExpected??={}
- for(const [room,row] of Object.entries(plan)){
+ for(const room in plan){
   if(!room.startsWith('dorm'))continue
-  row.forEach((name,index)=>{
-   if(!explicit(name)||task.simpleDormFill&&data.currentOperator(room,index)?.name===name||!dynamicPosition(data,room,index,name,transitions))return
-   if(alphaRestingTier(data,name)!==7&&!data.restMoodComplete(name))return
+  const row=plan[room]!,taskRow=task.plan[room]
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(!explicit(name)||task.simpleDormFill&&data.currentOperator(room,index)?.name===name||!dynamicPosition(data,room,index,name,transitions))continue
+   if(alphaRestingTier(data,name)!==7&&!data.restMoodComplete(name))continue
    const key=alphaPosition(room,index)
    if(expected[key]===name){
     delete expected[key]
-    if(task.plan[room]?.[index]===name)task.plan[room]![index]='Free'
+    if(taskRow?.[index]===name)taskRow[index]='Free'
    }
    row[index]='Free'
-  })
+  }
  }
 }
 function suppress(task:MowerGroupConfirmationTask,plan:MowerTaskPlan,options:MowerGroupConfirmationOptions):void {
- for(const index of task.trainingSkippedSlots??[])if(index<(plan.train?.length??0))plan.train![index]='Current'
+ const skipped=task.trainingSkippedSlots
+ if(skipped&&skipped.length){
+  const train=plan.train
+  if(train){
+   const len=train.length
+   for(let i=0;i<skipped.length;i++){const index=skipped[i]!;if(index<len)train[index]='Current'}
+  }
+ }
  options.suppressFacilityArrangement?.(plan)
 }
 
 /** Synchronize legal cancellation before capacity/selection checks, without recreating completed rooms. */
 export function prepareMowerGroupExecutionTargets(data:MowerSchedulingData,task:MowerGroupConfirmationTask,options:MowerGroupConfirmationOptions={}):void {
- const plan=expectedPlan(data,task.groupShiftExpected??{}),original=mowerArrangementGroupTransitions(data,plan)
- const transitions={...task.groupShiftTransitions,...mowerArrangementGroupTransitions(data,task.plan)}
+ if(!hasOwnKeys(task.groupShiftExpected)){
+  if(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement)suppress(task,task.plan,options)
+  if(!task.groupShiftExpected)task.groupShiftExpected={}
+  return
+ }
+ const plan=expectedPlan(data,task.groupShiftExpected!)
+ const original=mowerArrangementGroupTransitions(data,plan)
+ const transitions:Record<string,boolean>={}
+ for(const g in task.groupShiftTransitions)transitions[g]=task.groupShiftTransitions[g]!
+ const planTransitions=mowerArrangementGroupTransitions(data,task.plan)
+ for(const g in planTransitions)transitions[g]=planTransitions[g]!
  cancelRecoveryTargets(data,task,plan,transitions)
- suppress(task,task.plan,options);suppress(task,plan,options)
+ if(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement){
+  suppress(task,task.plan,options);suppress(task,plan,options)
+ }
  const remaining=mowerArrangementGroupTransitions(data,plan)
- for(const group of Object.keys(original))if(!(group in remaining))delete task.groupShiftTransitions[group]
- for(const [group,resting] of Object.entries(remaining))if(resting!==original[group])task.groupShiftTransitions[group]=resting
+ for(const group in original)if(!(group in remaining))delete task.groupShiftTransitions[group]
+ for(const group in remaining){const resting=remaining[group]!;if(resting!==original[group])task.groupShiftTransitions[group]=resting}
  task.groupShiftExpected=targetsIn(plan)
 }
 
 /** Called after the full arrangement has been normalized and accepted for physical execution. */
 export function rememberMowerGroupTargets(data:MowerSchedulingData,task:MowerGroupConfirmationTask,options:MowerGroupConfirmationOptions={}):void {
- if(Object.keys(task.groupShiftTransitions).length){
-  const expected=task.groupShiftExpected??={}
-  for(const [room,row] of Object.entries(task.plan))row.forEach((name,index)=>{
-   if(name==='Current')return
-   const key=alphaPosition(room,index);delete expected[key]
-   if(explicit(name)){
-    for(const [other,occupant] of Object.entries(expected))if(occupant===name)delete expected[other]
-    expected[key]=name
+ if(hasOwnKeys(task.groupShiftTransitions)){
+  const expected=task.groupShiftExpected??={},taskPlan=task.plan
+  for(const room in taskPlan){
+   const row=taskPlan[room]!
+   for(let index=0;index<row.length;index++){
+    const name=row[index]!
+    if(name==='Current')continue
+    const key=alphaPosition(room,index);delete expected[key]
+    if(explicit(name)){
+     for(const other in expected)if(expected[other]===name)delete expected[other]
+     expected[key]=name
+    }
    }
-  })
+  }
  }
  prepareMowerGroupExecutionTargets(data,task,options)
 }
 
 /** Final dorm compaction may move a surviving target; temporary single-recovery lists must not call this. */
 export function relocateMowerGroupTargets(task:MowerGroupConfirmationTask,room:string,agents:readonly string[]):void {
- const expected=task.groupShiftExpected??={},relocated:MowerGroupExpectedTargets={}
- for(const [key,name] of Object.entries(expected)){
-  if(position(key)[0]!==room)continue
+ const expected=task.groupShiftExpected
+ if(!expected||!hasOwnKeys(expected))return
+ const roomLen=room.length
+ let relocated:MowerGroupExpectedTargets|undefined
+ for(const key in expected){
+  if(key.lastIndexOf('\0')!==roomLen||!key.startsWith(room))continue
+  const name=expected[key]!
   const index=agents.indexOf(name)
   if(index<0)continue
-  delete expected[key];relocated[alphaPosition(room,index)]=name
+  delete expected[key]
+  ;(relocated??={})[alphaPosition(room,index)]=name
  }
- Object.assign(expected,relocated)
+ if(relocated)for(const key in relocated)expected[key]=relocated[key]!
 }
 
 /** Restore final targets after incidental padding/recovery reordering; train is selected one slot at a time. */
 export function enforceMowerGroupTargets(data:MowerSchedulingData,task:MowerGroupConfirmationTask,room:string,agents:string[],options:MowerGroupConfirmationOptions={}):boolean {
  if(room==='train')return false
- const requiredPlan=expectedPlan(data,task.groupShiftExpected??{})
- suppress(task,requiredPlan,options)
- const required=requiredPlan[room]?.flatMap((name,index)=>explicit(name)?[[index,name] as const]:[])??[]
- if(!required.length)return false
- const assignments=new Map(required),names=new Set(required.map(([,name])=>name))
- const conflicts=required.some(([index,name])=>agents[index]!==name&&!(agents[index]==='Current'&&data.currentOperator(room,index)?.name===name))
- const duplicate=agents.some((name,index)=>names.has(name)&&assignments.get(index)!==name)
+ const expected=task.groupShiftExpected
+ if(!hasOwnKeys(expected))return false
+ const roomLen=room.length
+ let hasRoomKey=false
+ for(const key in expected){
+  if(key.lastIndexOf('\0')===roomLen&&key.startsWith(room)){hasRoomKey=true;break}
+ }
+ if(!hasRoomKey)return false
+ const requiredPlan=expectedPlan(data,expected!)
+ if(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement)suppress(task,requiredPlan,options)
+ const reqRow=requiredPlan[room]
+ if(!reqRow)return false
+ const requiredIdx:number[]=[],requiredNames:string[]=[]
+ for(let index=0;index<reqRow.length;index++){
+  const name=reqRow[index]!
+  if(explicit(name)){requiredIdx.push(index);requiredNames.push(name)}
+ }
+ const reqLen=requiredIdx.length
+ if(!reqLen)return false
+ let conflicts=false
+ for(let i=0;i<reqLen;i++){
+  const index=requiredIdx[i]!,name=requiredNames[i]!,agent=agents[index]
+  if(agent!==name&&!(agent==='Current'&&data.currentOperator(room,index)?.name===name)){conflicts=true;break}
+ }
+ let duplicate=false
+ if(!conflicts){
+  for(let index=0;index<agents.length;index++){
+   const name=agents[index]!
+   if(requiredNames.includes(name)&&reqRow[index]!==name){duplicate=true;break}
+  }
+ }
  if(!conflicts&&!duplicate)return false
- const row=task.plan[room]??=[...agents]
- for(const target of [agents,row]){
-  target.forEach((name,index)=>{if(names.has(name)&&assignments.get(index)!==name)target[index]='Free'})
-  for(const [index,name] of required){while(target.length<=index)target.push('Current');target[index]=name}
+ const row=task.plan[room]??=agents.slice()
+ for(let t=0;t<2;t++){
+  const target=t===0?agents:row
+  for(let index=0;index<target.length;index++){
+   const name=target[index]!
+   if(requiredNames.includes(name)&&reqRow[index]!==name)target[index]='Free'
+  }
+  for(let i=0;i<reqLen;i++){
+   const index=requiredIdx[i]!,name=requiredNames[i]!
+   while(target.length<=index)target.push('Current')
+   target[index]=name
+  }
  }
  return true
 }
 
 /** Actual personal-cap departure also cancels the same dynamic target in other retained tasks. */
 export function cancelMowerReleasedGroupTargets(data:MowerSchedulingData,tasks:readonly MowerGroupConfirmationTask[],name:string):void {
- for(const task of tasks){
-  const selected=Object.fromEntries(Object.entries(task.groupShiftExpected??{}).filter(([,target])=>target===name))
-  if(!Object.keys(selected).length)continue
-  const plan=expectedPlan(data,selected),pending=Object.keys(selected).filter(key=>{const [room,index]=position(key);return task.plan[room]?.[index]===name})
-  cancelRecoveryTargets(data,task,plan,{...task.groupShiftTransitions,...mowerArrangementGroupTransitions(data,task.plan)})
-  const changedRooms=new Set<string>()
-  for(const key of pending)if(!(key in (task.groupShiftExpected??{}))){const [room,index]=position(key);task.plan[room]![index]='Current';changedRooms.add(room)}
-  for(const room of changedRooms)if(task.plan[room]!.every(target=>target==='Current'))delete task.plan[room]
+ for(let t=0;t<tasks.length;t++){
+  const task=tasks[t]!,expected=task.groupShiftExpected
+  if(!hasOwnKeys(expected))continue
+  let selected:MowerGroupExpectedTargets|undefined
+  for(const key in expected)if(expected[key]===name)(selected??={})[key]=name
+  if(!selected)continue
+  const plan=expectedPlan(data,selected)
+  const pendingKeys:string[]=[]
+  for(const key in selected){
+   const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=Number(key.slice(sep+1))
+   if(task.plan[room]?.[index]===name)pendingKeys.push(key)
+  }
+  const transitions:Record<string,boolean>={}
+  for(const g in task.groupShiftTransitions)transitions[g]=task.groupShiftTransitions[g]!
+  const planTransitions=mowerArrangementGroupTransitions(data,task.plan)
+  for(const g in planTransitions)transitions[g]=planTransitions[g]!
+  cancelRecoveryTargets(data,task,plan,transitions)
+  if(pendingKeys.length){
+   const currentExpected=task.groupShiftExpected
+   let changedRooms:Set<string>|undefined
+   for(let i=0;i<pendingKeys.length;i++){
+    const key=pendingKeys[i]!
+    if(!currentExpected||!(key in currentExpected)){
+     const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=Number(key.slice(sep+1))
+     task.plan[room]![index]='Current'
+     ;(changedRooms??=new Set()).add(room)
+    }
+   }
+   if(changedRooms){
+    for(const room of changedRooms){
+     const row=task.plan[room]!
+     let allCurrent=true
+     for(let i=0;i<row.length;i++)if(row[i]!=='Current'){allCurrent=false;break}
+     if(allCurrent)delete task.plan[room]
+    }
+   }
+  }
  }
 }
 
@@ -143,13 +248,20 @@ export interface MowerGroupConfirmationResult {
 /** Failure retains only missing work and leaves task time/group state untouched. */
 export function completeMowerGroupConfirmation(data:MowerSchedulingData,task:MowerGroupConfirmationTask):MowerGroupConfirmationResult {
  const missing:MowerTaskPlan={},differences:MowerGroupConfirmationResult['differences']=[]
- for(const [key,name] of Object.entries(task.groupShiftExpected??{})){
-  const [room,index]=position(key),actual=data.currentOperator(room,index)?.name??''
-  if(actual===name)continue
-  ;(missing[room]??=Array(data.plan[room]?.length??index+1).fill('Current'))[index]=name
-  differences.push({room,index,expected:name,actual})
+ const expected=task.groupShiftExpected
+ if(hasOwnKeys(expected)){
+  const dataPlan=data.plan
+  for(const key in expected){
+   const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=Number(key.slice(sep+1))
+   const name=expected[key]!,actual=data.currentOperator(room,index)?.name??''
+   if(actual===name)continue
+   let row=missing[room]
+   if(!row){row=new Array<string>(dataPlan[room]?.length??index+1).fill('Current');missing[room]=row}
+   row[index]=name
+   differences.push({room,index,expected:name,actual})
+  }
+  if(differences.length){task.plan=missing;return {complete:false,missing,differences}}
  }
- if(differences.length){task.plan=missing;return {complete:false,missing,differences}}
  commitMowerGroupShifts(data,task.groupShiftTransitions)
  task.groupShiftExpected={}
  return {complete:true,missing,differences}

@@ -4,21 +4,29 @@ import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {mowerRestingBindingGroups,mowerSharedReplacements,mowerSameGroupPrimaryReplacement} from './mowerSharedGroups'
 // Decision state for the pinned Mower port. Reservations do not imply physical occupancy.
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88 (MIT, Copyright 2021 Nano).
-import {MowerOperatorState,OPERATOR_OWNER,mowerOperatorConstructEpoch,mowerReplacementCandidates,hasRestingMood,restingMood,type MowerMoodPolicy,type MowerOperatorOwner} from './mowerOperatorState'
+import {MowerOperatorState,OPERATOR_OWNER,EMPTY_DORM_MOOD_PEERS,cloneOperatorForOwner,mowerOperatorConstructEpoch,mowerReplacementCandidates,hasRestingMood,restingMood,type MowerMoodPolicy,type MowerOperatorOwner} from './mowerOperatorState'
 import {type MowerTaskPlan,toMowerMicros} from './mowerTaskQueue'
 export interface MowerDateTimeValue {timeMicros:number}
 export class MowerDormState {
  constructor(public position:[string,number],public name='',public timeMicros?:number,public autoFree=false){}
  reset(){this.name='';this.timeMicros=undefined}
 }
-interface RoomPositionBucket {epoch:number;first:(MowerOperatorState|undefined)[];last:(string|undefined)[]}
-interface DormPosIndex {dorms:MowerDormState[];dormsLen:number;byRoom:Map<string,([number,MowerDormState]|undefined)[]>}
+export interface RoomPositionBucket {epoch:number;first:(MowerOperatorState|undefined)[];last:(string|undefined)[]}
+interface RoomPositionReader {get(room:string):RoomPositionBucket|undefined}
+interface PosIndexView {byRoom:Record<string,RoomPositionBucket|undefined>;epoch:number;hasCollision:boolean}
+interface PosRoomBucketsView {byRoom:RoomPositionReader;epoch:number}
+interface DormPosEntry {entry:[number,MowerDormState];isGroup:boolean;next:DormPosEntry|undefined}
+interface DormPosIndex {dorms:MowerDormState[];dormsLen:number;groupDorms:MowerDormState[];groupDormsLen:number;byRoom:Record<string,(DormPosEntry|undefined)[]|undefined>}
 interface ArraySetCache {arr:readonly string[];len:number;set:Set<string>}
 interface SchedulingDataCache {
- opList:MowerOperatorState[]|undefined
+ opList:MowerOperatorState[]
  syncedConstructEpoch:number
- posByRoom:Map<string,RoomPositionBucket>|undefined
+ posByRoom:Record<string,RoomPositionBucket|undefined>
+ posByRoomReader:RoomPositionReader|undefined
+ posRoomBucketsView:PosRoomBucketsView|undefined
+ posIndexView:PosIndexView
  posIndexDirty:boolean
+ posHasCollision:boolean
  posEpoch:number
  dormPosIndex:DormPosIndex|undefined
  groupCache:Map<string,string[]>|undefined
@@ -32,11 +40,9 @@ interface SchedulingDataCache {
  freeRoomExclusions:ArraySetCache|undefined
 }
 const DATA_CACHE=Symbol('MowerSchedulingData.cache')
-function createDataCache():SchedulingDataCache{
- return {opList:undefined,syncedConstructEpoch:-1,posByRoom:undefined,posIndexDirty:true,posEpoch:0,dormPosIndex:undefined,groupCache:undefined,shiftGroupCache:undefined,hasMultiGroup:false,referencedReplacements:undefined,freeBlacklist:undefined,restingPriority:undefined,standbyNames:undefined,priorityReplacement:undefined,freeRoomExclusions:undefined}
-}
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
 const EMPTY_STRING_ARRAY:readonly string[]=[]
+const EMPTY_PENDING_TRANSITIONS:Record<string,boolean>=Object.freeze({})
 const DATA_FAST_CLONE=Symbol('MowerSchedulingData.cloneForProjection')
 let dataCloneSource:MowerSchedulingData|undefined
 function cachedArrayHas(arr:readonly string[],name:string,cache:ArraySetCache|undefined,save:(next:ArraySetCache)=>void):boolean {
@@ -80,9 +86,9 @@ export class MowerSchedulingData implements MowerOperatorOwner {
  alpha:boolean;priorityReplacement:string[];freeRoomExclusions:string[];dormOrder:string[]
  standbyNames:string[]
  plan:Record<string,string[]>;operators:Record<string,MowerOperatorState>;dorms:MowerDormState[];nowMicros:number;partyTime?:MowerDateTimeValue|boolean|null;runOrderRooms:Record<string,Record<string,never>>
- recoveryOrderVersion=0
- /** @internal */ posMutationEpoch=0
- /** @internal */ idleDormRefreshEpoch=0
+ recoveryOrderVersion:number
+ /** @internal */ posMutationEpoch:number
+ /** @internal */ idleDormRefreshEpoch:number
  policy:MowerMoodPolicy;freeRoom:boolean;powerPlantCount:number;planConditions:boolean[];backupGroup:string
  urgentRecoverySupporters:Record<string,string[]>
  groupRecoveryFullMembers:Record<string,string[]>
@@ -97,8 +103,6 @@ export class MowerSchedulingData implements MowerOperatorOwner {
  reservedProductReplacements:Set<string>;reservedProductBeds:Map<string,string>;emergencyDormAgents:Set<string>
  private [DATA_CACHE]:SchedulingDataCache
  constructor(o:MowerSchedulingDataOptions){
-  const cache=createDataCache()
-  this[DATA_CACHE]=cache
   if((o as unknown)===DATA_FAST_CLONE){
    const src=dataCloneSource!
    dataCloneSource=undefined
@@ -108,8 +112,8 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    const alpha=src.alpha
    this.backupGroupTasks=src.backupGroupTasks
    this.backupExplicitTasks=src.backupExplicitTasks
-   this.dormIsolation=src.dormIsolation
    this.adjustForRunOrders=src.adjustForRunOrders
+   this.dormIsolation=src.dormIsolation
    this.alpha=alpha
    this.priorityReplacement=src.priorityReplacement
    this.freeRoomExclusions=src.freeRoomExclusions
@@ -117,21 +121,36 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    this.standbyNames=src.standbyNames
    this.plan=src.plan
    const srcOps=src.operators
-   const newOps:Record<string,MowerOperatorState>={}
-   const newOpList:MowerOperatorState[]=[]
+   const newOps:Record<string,MowerOperatorState>=Object.create(null)
+   const newOpList=new Array<MowerOperatorState>(len)
+   const byRoom:Record<string,RoomPositionBucket|undefined>=Object.create(null)
+   let outLen=0
    let deletedAny=false
+   let hasCollision=false
    for(let i=0;i<len;i++){
     const orig=srcList[i]!
-    if(srcOps[orig.name]!==orig){deletedAny=true;continue}
-    const cloned=orig.clone()
-    cloned.alpha=alpha
-    cloned[OPERATOR_OWNER]=this
-    newOps[orig.name]=cloned
-    newOpList.push(cloned)
+    const name=orig.name
+    if(srcOps[name]!==orig){deletedAny=true;continue}
+    const cloned=cloneOperatorForOwner(orig,this,alpha)
+    newOps[name]=cloned
+    newOpList[outLen++]=cloned
+    const cr=cloned.currentRoom
+    if(cr){
+     const ci=cloned.currentIndex
+     if(ci>=0){
+      let bucket=byRoom[cr]
+      if(bucket===undefined){
+       bucket={epoch:1,first:[],last:[]}
+       byRoom[cr]=bucket
+      }
+      if(bucket.first[ci]===undefined)bucket.first[ci]=cloned
+      else hasCollision=true
+      bucket.last[ci]=name
+     }
+    }
    }
+   if(deletedAny)newOpList.length=outLen
    this.operators=newOps
-   cache.opList=newOpList
-   cache.syncedConstructEpoch=mowerOperatorConstructEpoch
    const srcDorms=src.dorms
    const dormsLen=srcDorms.length
    const newDorms=new Array<MowerDormState>(dormsLen)
@@ -140,6 +159,9 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    this.nowMicros=src.nowMicros
    this.partyTime=src.partyTime
    this.runOrderRooms=src.runOrderRooms
+   this.recoveryOrderVersion=0
+   this.posMutationEpoch=0
+   this.idleDormRefreshEpoch=0
    this.policy=src.policy
    this.freeRoom=src.freeRoom
    this.powerPlantCount=src.powerPlantCount
@@ -149,92 +171,234 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    const srcUrs=src.urgentRecoverySupporters
    for(const k in srcUrs)urs[k]=srcUrs[k]!.slice()
    this.urgentRecoverySupporters=urs
-   const grrm:Record<string,number>={}
-   const srcGrrm=src.groupRecoveryReturnMicros
-   for(const k in srcGrrm)grrm[k]=srcGrrm[k]!
-   this.groupRecoveryReturnMicros=grrm
    const grfm:Record<string,string[]>={}
    const srcGrfm=src.groupRecoveryFullMembers
    for(const k in srcGrfm)grfm[k]=srcGrfm[k]!.slice()
    this.groupRecoveryFullMembers=grfm
+   this.groupRecoveryReturnMicros={...src.groupRecoveryReturnMicros}
    const srcGroupDorms=src.groupDorms
    const groupDormsLen=srcGroupDorms.length
-   const newGroupDorms=new Array<MowerDormState>(groupDormsLen)
-   for(let i=0;i<groupDormsLen;i++){const b=srcGroupDorms[i]!;newGroupDorms[i]=new MowerDormState(b.position,b.name,b.timeMicros)}
+   let newGroupDorms:MowerDormState[]
+   if(groupDormsLen===0){
+    newGroupDorms=[]
+   }else{
+    newGroupDorms=new Array<MowerDormState>(groupDormsLen)
+    for(let i=0;i<groupDormsLen;i++){const b=srcGroupDorms[i]!;newGroupDorms[i]=new MowerDormState(b.position,b.name,b.timeMicros)}
+   }
    this.groupDorms=newGroupDorms
-   this.pendingGroupTransitions={}
-   const gs:Record<string,boolean>={}
-   const srcGs=src.groupShiftState
-   for(const k in srcGs)gs[k]=srcGs[k]!
-   this.groupShiftState=gs
+   this.pendingGroupTransitions=EMPTY_PENDING_TRANSITIONS
+   this.groupShiftState={...src.groupShiftState}
    this.groupMoodGapThresholdMinutes=src.groupMoodGapThresholdMinutes
    this.groupRestInFullOnMoodGap=src.groupRestInFullOnMoodGap
-   this.groupMoodGapExclusions=src.groupMoodGapExclusions.length?src.groupMoodGapExclusions.slice():[]
    this.groupMoodGapMaxExtraWaitHours=src.groupMoodGapMaxExtraWaitHours
+   this.groupMoodGapExclusions=src.groupMoodGapExclusions.length?src.groupMoodGapExclusions.slice():[]
    this.mergeIntervalMinutes=src.mergeIntervalMinutes
-   this.waitingRecoveryNames=src.waitingRecoveryNames.size?new Set(src.waitingRecoveryNames):new Set()
+   this.waitingRecoveryNames=src.waitingRecoveryNames
    this.busyRestingNames=src.busyRestingNames
    this.excludedCandidates=src.excludedCandidates
    this.restingPriorityNames=src.restingPriorityNames
    this.freeBlacklist=src.freeBlacklist
    this.recentShiftOnByRestUnit=src.recentShiftOnByRestUnit
    this.unregisteredIdleNames=src.unregisteredIdleNames
-   this.dormMoodEstimates=src.dormMoodEstimates.size?new Map(src.dormMoodEstimates):new Map()
+   this.dormMoodEstimates=src.dormMoodEstimates.size?new Map(src.dormMoodEstimates):src.dormMoodEstimates
    this.idleDormSearchExhausted=src.idleDormSearchExhausted
    this.idleDormSearchStoppedAtMicros=src.idleDormSearchStoppedAtMicros
    this.reservedProductReplacements=src.reservedProductReplacements
    this.reservedProductBeds=src.reservedProductBeds
    this.emergencyDormAgents=src.emergencyDormAgents
-   // Copy-on-write: share validated immutable caches from source.
-   if(!deletedAny&&srcCache.opList&&srcCache.opList.length===len){
-    cache.groupCache=srcCache.groupCache
-    cache.shiftGroupCache=srcCache.shiftGroupCache
-    cache.hasMultiGroup=srcCache.hasMultiGroup
-    cache.referencedReplacements=srcCache.referencedReplacements
+   const canShareOpCaches=!deletedAny&&srcCache.opList!==undefined&&srcCache.opList.length===len
+   this[DATA_CACHE]={
+    opList:newOpList,
+    syncedConstructEpoch:mowerOperatorConstructEpoch,
+    posByRoom:byRoom,
+    posByRoomReader:undefined,
+    posRoomBucketsView:undefined,
+    posIndexView:{byRoom,epoch:1,hasCollision},
+    posIndexDirty:false,
+    posHasCollision:hasCollision,
+    posEpoch:1,
+    dormPosIndex:undefined,
+    groupCache:canShareOpCaches?srcCache.groupCache:undefined,
+    shiftGroupCache:canShareOpCaches?srcCache.shiftGroupCache:undefined,
+    hasMultiGroup:canShareOpCaches?srcCache.hasMultiGroup:false,
+    referencedReplacements:canShareOpCaches?srcCache.referencedReplacements:undefined,
+    freeBlacklist:srcCache.freeBlacklist,
+    restingPriority:srcCache.restingPriority,
+    standbyNames:srcCache.standbyNames,
+    priorityReplacement:srcCache.priorityReplacement,
+    freeRoomExclusions:srcCache.freeRoomExclusions,
    }
-   cache.freeBlacklist=srcCache.freeBlacklist
-   cache.restingPriority=srcCache.restingPriority
-   cache.standbyNames=srcCache.standbyNames
-   cache.priorityReplacement=srcCache.priorityReplacement
-   cache.freeRoomExclusions=srcCache.freeRoomExclusions
    return
   }
   this.backupGroupTasks=o.backupGroupTasks??[]
   this.backupExplicitTasks=o.backupExplicitTasks??[]
-  this.dormIsolation=(o.dormIsolation??[]).map(group=>[...group])
   this.adjustForRunOrders=o.adjustForRunOrders
-  this.alpha=o.alpha??false;this.priorityReplacement=o.priorityReplacement??[];this.freeRoomExclusions=o.freeRoomExclusions??[];this.dormOrder=o.dormOrder??[]
+  this.dormIsolation=o.dormIsolation?.length?o.dormIsolation.map(group=>group.slice()):[]
+  const alpha=o.alpha??false
+  this.alpha=alpha
+  this.priorityReplacement=o.priorityReplacement??[]
+  this.freeRoomExclusions=o.freeRoomExclusions??[]
+  this.dormOrder=o.dormOrder??[]
   this.standbyNames=o.standbyNames??[]
-  this.plan=o.plan;this.operators=o.operators;this.dorms=o.dorms;this.nowMicros=o.nowMicros;this.partyTime=o.partyTime;this.runOrderRooms=o.runOrderRooms??{}
+  this.plan=o.plan
+  this.operators=o.operators
+  this.dorms=o.dorms
+  this.nowMicros=o.nowMicros
+  this.partyTime=o.partyTime
+  this.runOrderRooms=o.runOrderRooms??{}
+  this.recoveryOrderVersion=0
+  this.posMutationEpoch=0
+  this.idleDormRefreshEpoch=0
   const initialOps:MowerOperatorState[]=[]
-  for(const key in this.operators){
-   const op=this.operators[key]
+  const byRoom:Record<string,RoomPositionBucket|undefined>=Object.create(null)
+  let hasCollision=false
+  const ops=this.operators
+  for(const key in ops){
+   const op=ops[key]
    if(!op)continue
-   op.alpha=this.alpha
+   op.alpha=alpha
    op[OPERATOR_OWNER]=this
    initialOps.push(op)
+   const cr=op.currentRoom
+   if(cr){
+    const ci=op.currentIndex
+    if(ci>=0){
+     let bucket=byRoom[cr]
+     if(bucket===undefined){
+      bucket={epoch:1,first:[],last:[]}
+      byRoom[cr]=bucket
+     }
+     if(bucket.first[ci]===undefined)bucket.first[ci]=op
+     else hasCollision=true
+     bucket.last[ci]=op.name
+    }
+   }
   }
-  cache.opList=initialOps
-  cache.syncedConstructEpoch=mowerOperatorConstructEpoch
-  this.policy={restingThreshold:.65,rescueThreshold:.75,experimentalDormLogic:false,...o.policy,alpha:this.alpha}
+  this.policy={restingThreshold:.65,rescueThreshold:.75,experimentalDormLogic:false,...o.policy,alpha}
   if(o.policy?.groupRestingThresholds)this.policy.groupRestingThresholds={...o.policy.groupRestingThresholds}
-  this.freeRoom=o.freeRoom??false;this.powerPlantCount=o.powerPlantCount??2;this.planConditions=o.planConditions??[];this.backupGroup=o.backupGroup??'default'
-  this.urgentRecoverySupporters=Object.fromEntries(Object.entries(o.urgentRecoverySupporters??{}).map(([name,supporters])=>[name,[...supporters]]))
-  this.groupRecoveryReturnMicros={...o.groupRecoveryReturnMicros}
-  this.groupRecoveryFullMembers=Object.fromEntries(Object.entries(o.groupRecoveryFullMembers??{}).map(([group,names])=>[group,[...names]]))
-  this.groupDorms=o.groupDorms??initialOps.filter(op=>op.room.startsWith('dorm')&&op.group&&(op.multiGroup?op.groupBindings:[{group:op.group,replacement:op.replacement}]).some(binding=>!binding.replacement.includes('Free')&&binding.replacement.some(name=>mowerSameGroupPrimaryReplacement(this,op,name,binding.group)&&!this.operators[name]!.room.startsWith('dorm')))).map(op=>new MowerDormState([op.room,op.index]))
-  this.pendingGroupTransitions={...o.pendingGroupTransitions};this.groupShiftState={...o.groupShiftState};this.groupMoodGapThresholdMinutes=o.groupMoodGapThresholdMinutes??60
+  this.freeRoom=o.freeRoom??false
+  this.powerPlantCount=o.powerPlantCount??2
+  this.planConditions=o.planConditions??[]
+  this.backupGroup=o.backupGroup??'default'
+  const urs:Record<string,string[]>={}
+  if(o.urgentRecoverySupporters)for(const k in o.urgentRecoverySupporters)urs[k]=o.urgentRecoverySupporters[k]!.slice()
+  this.urgentRecoverySupporters=urs
+  const grfm:Record<string,string[]>={}
+  if(o.groupRecoveryFullMembers)for(const k in o.groupRecoveryFullMembers)grfm[k]=o.groupRecoveryFullMembers[k]!.slice()
+  this.groupRecoveryFullMembers=grfm
+  this.groupRecoveryReturnMicros=o.groupRecoveryReturnMicros?{...o.groupRecoveryReturnMicros}:{}
+  if(o.groupDorms){
+   this.groupDorms=o.groupDorms
+  }else{
+   const gd:MowerDormState[]=[]
+   for(let i=0;i<initialOps.length;i++){
+    const op=initialOps[i]!
+    if(!op.group||op.room.charCodeAt(0)!==100||!op.room.startsWith('dorm'))continue
+    let matched=false
+    if(op.multiGroup){
+     const bindings=op.groupBindings
+     for(let j=0;j<bindings.length;j++){
+      const b=bindings[j]!,rep=b.replacement
+      if(rep.includes('Free'))continue
+      for(let k=0;k<rep.length;k++){
+       const name=rep[k]!
+       if(mowerSameGroupPrimaryReplacement(this,op,name,b.group)&&!ops[name]!.room.startsWith('dorm')){matched=true;break}
+      }
+      if(matched)break
+     }
+    }else{
+     const rep=op.replacement
+     if(!rep.includes('Free')){
+      for(let k=0;k<rep.length;k++){
+       const name=rep[k]!
+       if(mowerSameGroupPrimaryReplacement(this,op,name,op.group)&&!ops[name]!.room.startsWith('dorm')){matched=true;break}
+      }
+     }
+    }
+    if(matched)gd.push(new MowerDormState([op.room,op.index]))
+   }
+   this.groupDorms=gd
+  }
+  this.pendingGroupTransitions=o.pendingGroupTransitions?{...o.pendingGroupTransitions}:{}
+  this.groupShiftState=o.groupShiftState?{...o.groupShiftState}:{}
+  this.groupMoodGapThresholdMinutes=o.groupMoodGapThresholdMinutes??60
   this.groupRestInFullOnMoodGap=o.groupRestInFullOnMoodGap??true
-  this.groupMoodGapExclusions=[...(o.groupMoodGapExclusions??[])]
-  this.groupMoodGapMaxExtraWaitHours=o.groupMoodGapMaxExtraWaitHours??0;this.mergeIntervalMinutes=o.mergeIntervalMinutes??10
-  this.waitingRecoveryNames=new Set(o.waitingRecoveryNames)
-  this.busyRestingNames=o.busyRestingNames??new Set();this.excludedCandidates=o.excludedCandidates??new Set()
-  this.restingPriorityNames=o.restingPriorityNames??[];this.freeBlacklist=o.freeBlacklist??[]
+  this.groupMoodGapMaxExtraWaitHours=o.groupMoodGapMaxExtraWaitHours??0
+  this.groupMoodGapExclusions=o.groupMoodGapExclusions?.length?o.groupMoodGapExclusions.slice():[]
+  this.mergeIntervalMinutes=o.mergeIntervalMinutes??10
+  this.waitingRecoveryNames=o.waitingRecoveryNames?.size?new Set(o.waitingRecoveryNames):new Set()
+  this.busyRestingNames=o.busyRestingNames??new Set()
+  this.excludedCandidates=o.excludedCandidates??new Set()
+  this.restingPriorityNames=o.restingPriorityNames??[]
+  this.freeBlacklist=o.freeBlacklist??[]
   this.recentShiftOnByRestUnit=o.recentShiftOnByRestUnit??new Map()
-  this.unregisteredIdleNames=o.unregisteredIdleNames??[];this.dormMoodEstimates=new Map(o.dormMoodEstimates);this.idleDormSearchExhausted=o.idleDormSearchExhausted??false;this.idleDormSearchStoppedAtMicros=o.idleDormSearchStoppedAtMicros
-  this.reservedProductReplacements=o.reservedProductReplacements??new Set();this.reservedProductBeds=o.reservedProductBeds??new Map();this.emergencyDormAgents=o.emergencyDormAgents??new Set()
+  this.unregisteredIdleNames=o.unregisteredIdleNames??[]
+  this.dormMoodEstimates=o.dormMoodEstimates?.size?new Map(o.dormMoodEstimates):new Map()
+  this.idleDormSearchExhausted=o.idleDormSearchExhausted??false
+  this.idleDormSearchStoppedAtMicros=o.idleDormSearchStoppedAtMicros
+  this.reservedProductReplacements=o.reservedProductReplacements??new Set()
+  this.reservedProductBeds=o.reservedProductBeds??new Map()
+  this.emergencyDormAgents=o.emergencyDormAgents??new Set()
+  this[DATA_CACHE]={
+   opList:initialOps,
+   syncedConstructEpoch:mowerOperatorConstructEpoch,
+   posByRoom:byRoom,
+   posByRoomReader:undefined,
+   posRoomBucketsView:undefined,
+   posIndexView:{byRoom,epoch:1,hasCollision},
+   posIndexDirty:false,
+   posHasCollision:hasCollision,
+   posEpoch:1,
+   dormPosIndex:undefined,
+   groupCache:undefined,
+   shiftGroupCache:undefined,
+   hasMultiGroup:false,
+   referencedReplacements:undefined,
+   freeBlacklist:undefined,
+   restingPriority:undefined,
+   standbyNames:undefined,
+   priorityReplacement:undefined,
+   freeRoomExclusions:undefined,
+  }
  }
  /** @internal */ _invalidatePositionIndex():void{this[DATA_CACHE].posIndexDirty=true;this.posMutationEpoch++}
+ /** @internal */ _onOperatorPositionChanged(op:MowerOperatorState,oldRoom:string,oldIndex:number,newRoom:string,newIndex:number):void{
+  this.posMutationEpoch++
+  const c=this[DATA_CACHE]
+  if(c.posIndexDirty)return
+  if(c.posHasCollision){c.posIndexDirty=true;return}
+  const byRoom=c.posByRoom
+  const epoch=c.posEpoch
+  if(oldRoom&&oldIndex>=0){
+   const b=byRoom[oldRoom]
+   if(b!==undefined&&b.epoch===epoch){
+    if(b.first[oldIndex]===op){
+     b.first[oldIndex]=undefined
+     b.last[oldIndex]=undefined
+    }else{
+     c.posIndexDirty=true
+     return
+    }
+   }
+  }
+  if(newRoom&&newIndex>=0){
+   let b=byRoom[newRoom]
+   if(b===undefined){
+    b={epoch,first:[],last:[]}
+    byRoom[newRoom]=b
+   }else if(b.epoch!==epoch){
+    b.epoch=epoch
+    b.first.length=0
+    b.last.length=0
+   }
+   if(b.first[newIndex]===undefined){
+    b.first[newIndex]=op
+    b.last[newIndex]=op.name
+   }else{
+    c.posIndexDirty=true
+   }
+  }
+ }
  /** @internal */ _invalidateGroupCache():void{const c=this[DATA_CACHE];c.groupCache=undefined;c.shiftGroupCache=undefined}
  /** @internal */ _invalidateReplacementCache():void{this[DATA_CACHE].referencedReplacements=undefined}
  /** @internal */ _invalidateAllOperatorCaches():void{const c=this[DATA_CACHE];c.groupCache=undefined;c.shiftGroupCache=undefined;c.referencedReplacements=undefined}
@@ -274,33 +438,44 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   dataCloneSource=this
   return new MowerSchedulingData(DATA_FAST_CLONE as unknown as MowerSchedulingDataOptions)
  }
- private _ensurePosIndex():Map<string,RoomPositionBucket>{
+ private _ensurePosIndex():Record<string,RoomPositionBucket|undefined>{
   const list=this._syncOperators()
   const c=this[DATA_CACHE]
-  if(!c.posIndexDirty&&c.posByRoom)return c.posByRoom
+  if(!c.posIndexDirty)return c.posByRoom
   c.posIndexDirty=false
   const epoch=++c.posEpoch
-  let byRoom=c.posByRoom
-  if(!byRoom){byRoom=new Map();c.posByRoom=byRoom}
+  const byRoom=c.posByRoom
+  let hasCollision=false
   for(let i=0;i<list.length;i++){
    const op=list[i]!
    const room=op.currentRoom
    if(!room)continue
    const idx=op.currentIndex
    if(idx<0)continue
-   let bucket=byRoom.get(room)
-   if(!bucket){
+   let bucket=byRoom[room]
+   if(bucket===undefined){
     bucket={epoch,first:[],last:[]}
-    byRoom.set(room,bucket)
+    byRoom[room]=bucket
    }else if(bucket.epoch!==epoch){
     bucket.epoch=epoch
     bucket.first.length=0
     bucket.last.length=0
    }
    if(bucket.first[idx]===undefined)bucket.first[idx]=op
+   else hasCollision=true
    bucket.last[idx]=op.name
   }
+  c.posHasCollision=hasCollision
+  const view=c.posIndexView
+  view.epoch=epoch
+  view.hasCollision=hasCollision
   return byRoom
+ }
+ /** @internal Direct position index view for scheduler internals. Do not mutate. */
+ _getValidPosIndex():PosIndexView{
+  const c=this[DATA_CACHE]
+  if(c.posIndexDirty||c.syncedConstructEpoch!==mowerOperatorConstructEpoch)this._ensurePosIndex()
+  return c.posIndexView
  }
  private _ensureGroupCache():Map<string,string[]>{
   const list=this._syncOperators()
@@ -431,10 +606,22 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   return this[DATA_CACHE].hasMultiGroup
  }
  /** @internal Direct access to room position buckets for single-pass room lookups. */
- posRoomBuckets():{byRoom:Map<string,RoomPositionBucket>;epoch:number}{
+ posRoomBuckets():PosRoomBucketsView{
   const c=this[DATA_CACHE]
-  const byRoom=!c.posIndexDirty&&c.posByRoom&&c.opList&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
-  return {byRoom,epoch:c.posEpoch}
+  const byRoom=!c.posIndexDirty&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
+  let view=c.posRoomBucketsView
+  if(!view){
+   let reader=c.posByRoomReader
+   if(!reader){
+    reader={get(room:string){return byRoom[room]}}
+    c.posByRoomReader=reader
+   }
+   view={byRoom:reader,epoch:c.posEpoch}
+   c.posRoomBucketsView=view
+  }else{
+   view.epoch=c.posEpoch
+  }
+  return view
  }
  currentOperator(room:string,index:number):MowerOperatorState|undefined{
   if(!room||index<0){
@@ -443,30 +630,30 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    return undefined
   }
   const c=this[DATA_CACHE]
-  const byRoom=!c.posIndexDirty&&c.posByRoom&&c.opList&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
-  const bucket=byRoom.get(room)
-  if(!bucket||bucket.epoch!==c.posEpoch)return undefined
+  const byRoom=!c.posIndexDirty&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
+  const bucket=byRoom[room]
+  if(bucket===undefined||bucket.epoch!==c.posEpoch)return undefined
   const op=bucket.first[index]
-  if(op&&this.operators[op.name]!==op){
+  if(op!==undefined&&this.operators[op.name]!==op){
    this._syncOperators(true)
-   const b2=this._ensurePosIndex().get(room)
-   return b2&&b2.epoch===c.posEpoch?b2.first[index]:undefined
+   const b2=this._ensurePosIndex()[room]
+   return b2!==undefined&&b2.epoch===c.posEpoch?b2.first[index]:undefined
   }
   return op
  }
  /** @internal Read-only view of last-write occupant names per slot (sparse/undefined for vacant). Do not mutate. */
  currentRoomLast(room:string):readonly (string|undefined)[]|undefined{
   const c=this[DATA_CACHE]
-  const byRoom=!c.posIndexDirty&&c.posByRoom&&c.opList&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
-  const bucket=byRoom.get(room)
-  if(!bucket||bucket.epoch!==c.posEpoch)return undefined
+  const byRoom=!c.posIndexDirty&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
+  const bucket=byRoom[room]
+  if(bucket===undefined||bucket.epoch!==c.posEpoch)return undefined
   const last=bucket.last,ops=this.operators
   for(let i=0;i<last.length;i++){
    const n=last[i]
    if(n&&!ops[n]){
     this._syncOperators(true)
-    const b2=this._ensurePosIndex().get(room)
-    return b2&&b2.epoch===c.posEpoch?b2.last:undefined
+    const b2=this._ensurePosIndex()[room]
+    return b2!==undefined&&b2.epoch===c.posEpoch?b2.last:undefined
    }
   }
   return last
@@ -481,9 +668,9 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    for(let i=0;i<list.length;i++){const op=list[i]!;if(op.currentRoom===''&&op.currentIndex>=0&&op.currentIndex<len)names[op.currentIndex]=op.name}
   }else{
    const c=this[DATA_CACHE]
-   const byRoom=!c.posIndexDirty&&c.posByRoom&&c.opList&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
-   const bucket=byRoom.get(room)
-   let last=bucket&&bucket.epoch===c.posEpoch?bucket.last:undefined
+   const byRoom=!c.posIndexDirty&&c.syncedConstructEpoch===mowerOperatorConstructEpoch?c.posByRoom:this._ensurePosIndex()
+   const bucket=byRoom[room]
+   let last=bucket!==undefined&&bucket.epoch===c.posEpoch?bucket.last:undefined
    if(last){
     let stale=false
     const ops=this.operators
@@ -494,8 +681,8 @@ export class MowerSchedulingData implements MowerOperatorOwner {
     }
     if(stale){
      this._syncOperators(true)
-     const b2=this._ensurePosIndex().get(room)
-     last=b2&&b2.epoch===c.posEpoch?b2.last:undefined
+     const b2=this._ensurePosIndex()[room]
+     last=b2!==undefined&&b2.epoch===c.posEpoch?b2.last:undefined
      if(last)for(let i=0;i<len;i++)names[i]=last[i]??''
      else for(let i=0;i<len;i++)names[i]=''
     }
@@ -517,52 +704,69 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   if(owner.multiGroup&&!groups.length)groups.push(owner.group)
   return !mowerSharedReplacements(owner,groups).includes('Free')&&groups.some(group=>mowerSameGroupPrimaryReplacement(this,owner,name,group))
  }
- private _recoveryRegularDorm(bed:MowerDormState,name:string):boolean{
-  const [room,index]=bed.position,native=this.plan[room]?.[index]
+ /** @internal Regular dorm recovery check for a bed known to belong only to `this.dorms`. */
+ _recoveryRegularDorm(bed:MowerDormState,name:string):boolean{
+  const pos=bed.position,room=pos[0],index=pos[1],native=this.plan[room]?.[index]
   return native==='Free'||bed.autoFree&&name!==native&&(!this.operators[native??'']?.multiGroup||this.effectiveFreeSlot(bed))
+ }
+ /** @internal Fast recovery check for a bed known to belong to `this.dorms`. */
+ _recoveryRegularOrGroupDorm(bed:MowerDormState,name:string):boolean{
+  const gd=this.groupDorms
+  if(gd.length>0&&gd.includes(bed))return this._recoveryGroupDorm(bed,name)
+  return this._recoveryRegularDorm(bed,name)
+ }
+ /** @internal Fast recovery check for a bed known to belong to `this.groupDorms`. */
+ _recoveryGroupDormBed(bed:MowerDormState,name:string):boolean{
+  return this._recoveryGroupDorm(bed,name)
  }
  getDormByName(name:string):[number,MowerDormState]|undefined {
   const op=this.operators[name];if(!op)return undefined
   const room=op.currentRoom,idx=op.currentIndex
   if(!room||idx<0||room.charCodeAt(0)!==100||!room.startsWith('dorm'))return undefined
-  const dorms=this.dorms,groupDorms=this.groupDorms,hasGroupDorms=groupDorms.length>0
-  if(!hasGroupDorms){
-   const c=this[DATA_CACHE]
-   let dpi=c.dormPosIndex
-   if(!dpi||dpi.dorms!==dorms||dpi.dormsLen!==dorms.length){
-    const byRoom=new Map<string,([number,MowerDormState]|undefined)[]>()
-    for(let i=0;i<dorms.length;i++){
-     const bed=dorms[i]!
-     const br=bed.position[0],bi=bed.position[1]
-     let arr=byRoom.get(br)
-     if(!arr){arr=[];byRoom.set(br,arr)}
-     if(arr[bi]===undefined)arr[bi]=[i,bed]
-    }
-    dpi={dorms,dormsLen:dorms.length,byRoom}
-    c.dormPosIndex=dpi
+  const dorms=this.dorms,groupDorms=this.groupDorms,dormsLen=dorms.length,gdLen=groupDorms.length
+  const c=this[DATA_CACHE]
+  let dpi=c.dormPosIndex
+  if(!dpi||dpi.dorms!==dorms||dpi.dormsLen!==dormsLen||dpi.groupDorms!==groupDorms||dpi.groupDormsLen!==gdLen){
+   const byRoom:Record<string,(DormPosEntry|undefined)[]|undefined>=Object.create(null)
+   const gdSet=gdLen>4?new Set(groupDorms):undefined
+   const append=(br:string,bi:number,entry:[number,MowerDormState],isGroup:boolean)=>{
+    let arr=byRoom[br]
+    if(arr===undefined){arr=[];byRoom[br]=arr}
+    const node:DormPosEntry={entry,isGroup,next:undefined}
+    const existing=arr[bi]
+    if(existing===undefined){arr[bi]=node}
+    else{let tail=existing;while(tail.next!==undefined)tail=tail.next;tail.next=node}
    }
-   const entry=dpi.byRoom.get(room)?.[idx]
-   if(entry){
-    const bed=entry[1]
-    if(bed.position[0]===room&&bed.position[1]===idx){
-     return this._recoveryRegularDorm(bed,name)?entry:undefined
-    }
-   }
-   // Fallback if bed.position was mutated in place
-   for(let i=0;i<dorms.length;i++){
+   for(let i=0;i<dormsLen;i++){
     const bed=dorms[i]!
-    if(bed.position[0]===room&&bed.position[1]===idx&&this._recoveryRegularDorm(bed,name))return [i,bed]
+    const isGroup=gdLen>0&&(gdSet!==undefined?gdSet.has(bed):groupDorms.includes(bed))
+    append(bed.position[0],bed.position[1],[i,bed],isGroup)
    }
-   return undefined
+   for(let i=0;i<gdLen;i++){
+    const bed=groupDorms[i]!
+    append(bed.position[0],bed.position[1],[dormsLen+i,bed],true)
+   }
+   dpi={dorms,dormsLen,groupDorms,groupDormsLen:gdLen,byRoom}
+   c.dormPosIndex=dpi
   }
-  for(let i=0;i<dorms.length;i++){
+  const arr=dpi.byRoom[room]
+  let node=arr!==undefined?arr[idx]:undefined
+  let movedInPlace=false
+  while(node!==undefined){
+   const bed=node.entry[1]
+   if(bed.position[0]!==room||bed.position[1]!==idx){movedInPlace=true;break}
+   if(node.isGroup?this._recoveryGroupDorm(bed,name):this._recoveryRegularDorm(bed,name))return node.entry
+   node=node.next
+  }
+  if(!movedInPlace)return undefined
+  // Fallback only if a bed's position tuple was mutated in place after indexing.
+  for(let i=0;i<dormsLen;i++){
    const bed=dorms[i]!
-   if(bed.position[0]===room&&bed.position[1]===idx&&(groupDorms.includes(bed)?this._recoveryGroupDorm(bed,name):this._recoveryRegularDorm(bed,name)))return [i,bed]
+   if(bed.position[0]===room&&bed.position[1]===idx&&(gdLen>0&&groupDorms.includes(bed)?this._recoveryGroupDorm(bed,name):this._recoveryRegularDorm(bed,name)))return [i,bed]
   }
-  const offset=dorms.length
-  for(let i=0;i<groupDorms.length;i++){
+  for(let i=0;i<gdLen;i++){
    const bed=groupDorms[i]!
-   if(bed.position[0]===room&&bed.position[1]===idx&&this._recoveryGroupDorm(bed,name))return [offset+i,bed]
+   if(bed.position[0]===room&&bed.position[1]===idx&&this._recoveryGroupDorm(bed,name))return [dormsLen+i,bed]
   }
   return undefined
  }
@@ -698,9 +902,9 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   if(!names){
    this.dormMoodEstimates.clear()
    const list=this.operatorList()
-   for(let i=0;i<list.length;i++){const op=list[i]!;op.dormMoodFallback='';op.dormMoodPeers={};op.idleRestCheck=undefined}
+   for(let i=0;i<list.length;i++){const op=list[i]!;op.dormMoodFallback='';op.dormMoodPeers=EMPTY_DORM_MOOD_PEERS;op.idleRestCheck=undefined}
   }else{
-   for(const name of names){this.dormMoodEstimates.delete(name);const op=this.operators[name];if(op){op.dormMoodFallback='';op.dormMoodPeers={};op.idleRestCheck=undefined}}
+   for(const name of names){this.dormMoodEstimates.delete(name);const op=this.operators[name];if(op){op.dormMoodFallback='';op.dormMoodPeers=EMPTY_DORM_MOOD_PEERS;op.idleRestCheck=undefined}}
   }
   return true
  }

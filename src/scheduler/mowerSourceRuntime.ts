@@ -64,12 +64,28 @@ import {nextMowerMoodPlanningWake,type MowerPlanningWake} from './mowerPlanningW
 import {mowerProtectedShift,prepareMowerShiftBeds} from './mowerShiftProtection'
 import {mowerHeldRestGroups,MowerForcedRestBlocked,syncMowerBackupGroupTasks} from './mowerBackupGroupTasks'
 export interface MowerBackupContext {appendEmptyTask:boolean;restoreOnDeactivate:boolean;customTimeMicros?:number}
-const mowerPhysicalMutationEpochMap=new WeakMap<RuntimeState,number>()
-export function getMowerPhysicalMutationEpoch(s:RuntimeState):number {
- return mowerPhysicalMutationEpochMap.get(s)??0
+export interface MowerPhysicalMutationEpochs {
+ occ:number
+ bed:number
+ morale:number
+ config:number
 }
-function bumpMowerPhysicalMutationEpoch(s:RuntimeState):void {
- mowerPhysicalMutationEpochMap.set(s,(mowerPhysicalMutationEpochMap.get(s)??0)+1)
+const mowerPhysicalMutationEpochsMap=new WeakMap<RuntimeState,MowerPhysicalMutationEpochs>()
+export function getMowerPhysicalMutationEpochs(s:RuntimeState):MowerPhysicalMutationEpochs {
+ let e=mowerPhysicalMutationEpochsMap.get(s)
+ if(!e){e={occ:0,bed:0,morale:0,config:0};mowerPhysicalMutationEpochsMap.set(s,e)}
+ return e
+}
+export function getMowerPhysicalMutationEpoch(s:RuntimeState):number {
+ const e=mowerPhysicalMutationEpochsMap.get(s)
+ return e?e.occ+e.bed+e.morale+e.config:0
+}
+function bumpMowerAllPhysicalEpochs(s:RuntimeState):void {
+ const e=getMowerPhysicalMutationEpochs(s)
+ e.occ++;e.bed++;e.morale++;e.config++
+}
+function bumpMowerMoraleEpoch(s:RuntimeState):void {
+ getMowerPhysicalMutationEpochs(s).morale++
 }
 export interface MowerSourceRuntime {
  lastArrangedRoom?:string
@@ -223,6 +239,41 @@ function namesContains(names:readonly string[],value:string):boolean {
  for(let i=0;i<names.length;i++)if(names[i]===value)return true
  return false
 }
+function planContainsName(plan:MowerTaskPlan|undefined,name:string):boolean {
+ if(!plan)return false
+ for(const room in plan){
+  const row=plan[room]!
+  for(let i=0;i<row.length;i++)if(row[i]===name)return true
+ }
+ return false
+}
+function findFirstTask(queue:MowerTaskQueue,ignoreRunOrders:boolean):MowerTask|undefined {
+ const tasks=queue.tasks
+ for(let i=0;i<tasks.length;i++){
+  const task=tasks[i]!
+  if(task.executionFailure)continue
+  if(ignoreRunOrders&&(task.type===T.RUN_ORDER||task.type===T.REFRESH_TIME))continue
+  return task
+ }
+ return undefined
+}
+const roomSlotNamesCache=new Map<string,string[]>()
+function getRoomSlots(room:string,minLen:number):string[] {
+ let slots=roomSlotNamesCache.get(room)
+ if(!slots){
+  const len=minLen>5?minLen:5
+  slots=new Array<string>(len)
+  const prefix=room+'_'
+  for(let i=0;i<len;i++)slots[i]=prefix+i
+  roomSlotNamesCache.set(room,slots)
+ }else if(slots.length<minLen){
+  const prefix=room+'_'
+  for(let i=slots.length;i<minLen;i++)slots.push(prefix+i)
+ }
+ return slots
+}
+const confirmTargetIsBedScratch:boolean[]=[]
+const confirmConcreteNamesScratch:string[]=[]
 function isReplacementSyncCacheValid(cache:ReplacementSyncCache,s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):boolean {
  if(!cache.valid)return false
  const data=source.data
@@ -342,15 +393,19 @@ function getBedSlotSet(beds:RuntimeConfig['beds']):Set<string>{
  bedSlotSetCache.set(beds,{len,set})
  return set
 }
-const validIdleCache=new WeakMap<string[],{len:number;valid:string[]}>()
-function getValidAvailableIdle(arr:string[]|undefined):string[]{
- if(!arr||!arr.length)return []
+const validIdleCache=new WeakMap<string[],{len:number;valid:string[];set:Set<string>}>()
+function getValidAvailableIdleEntry(arr:string[]|undefined):{valid:string[];set:Set<string>}|undefined{
+ if(!arr||!arr.length)return undefined
  const len=arr.length,cached=validIdleCache.get(arr)
- if(cached&&cached.len===len)return cached.valid
- const valid:string[]=[]
- for(let i=0;i<len;i++){const n=arr[i]!;if(OPERATOR_MAP.has(n))valid.push(n)}
- validIdleCache.set(arr,{len,valid})
- return valid
+ if(cached&&cached.len===len)return cached
+ const valid:string[]=[],set=new Set<string>()
+ for(let i=0;i<len;i++){const n=arr[i]!;if(OPERATOR_MAP.has(n)){valid.push(n);set.add(n)}}
+ const entry={len,valid,set}
+ validIdleCache.set(arr,entry)
+ return entry
+}
+function getValidAvailableIdle(arr:string[]|undefined):string[]{
+ return getValidAvailableIdleEntry(arr)?.valid??[]
 }
 export function makeMowerSchedulingData(s:RuntimeState,previous?:{data:MowerSchedulingData}):MowerSchedulingData {
  const config=s.config,source=Object.fromEntries(mowerPlanEntries(config.mowerSourcePlan!)),rules=config.mowerSourceRules!,operators:Record<string,MowerOperatorState>={}
@@ -398,7 +453,7 @@ export function makeMowerSchedulingData(s:RuntimeState,previous?:{data:MowerSche
  data.waitingRecoveryNames=new Set(previous?.data.waitingRecoveryNames)
  data.dormMoodEstimates=new Map(previous?.data.dormMoodEstimates);data.idleDormSearchExhausted=previous?.data.idleDormSearchExhausted??false;data.idleDormSearchStoppedAtMicros=previous?.data.idleDormSearchStoppedAtMicros
  data.reservedProductReplacements=previous?.data.reservedProductReplacements??new Set();data.reservedProductBeds=previous?.data.reservedProductBeds??new Map();data.emergencyDormAgents=previous?.data.emergencyDormAgents??new Set()
- bumpMowerPhysicalMutationEpoch(s)
+ bumpMowerAllPhysicalEpochs(s)
  return data
 }
 function syncPendingGroupTransitions(source:MowerSourceRuntime,force=false):void {
@@ -569,9 +624,9 @@ function nextMowerDecisionMicros(s:RuntimeState,rates:RuntimeRates):number {
  return Math.min(queued,conditionWake,Number.isFinite(moraleHours)?data.nowMicros+Math.max(1,toMowerMicros(moraleHours)):Infinity)
 }
 function physicalRoom(s:RuntimeState,room:string,length:number):string[] {
- const names=new Array<string>(length),occ=s.occupants,beds=s.bedOccupants,prefix=room+'_'
+ const names=new Array<string>(length),occ=s.occupants,beds=s.bedOccupants,slots=getRoomSlots(room,length)
  for(let i=0;i<length;i++){
-  const slot=prefix+i
+  const slot=slots[i]!
   names[i]=slot in beds?beds[slot]!:(occ[slot]??'')
  }
  return names
@@ -631,16 +686,34 @@ function syncReplacementChecks(s:RuntimeState,rates:RuntimeRates,existingSource?
 function currentRoomChanged(s:RuntimeState,op:MowerOperatorState,startedWorking=false,existingSource?:MowerSourceRuntime):void {
  const source=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),{data,queue}=source
  if(source.firstInit||data.operators[op.name]!==op)return
- if(data.alpha&&startedWorking)for(const task of [...queue.tasks]){
-  if(task===source.activeTask||task.type!==T.SHIFT_ON||![task.plan,task.backupShiftIntent??{}].some(plan=>Object.values(plan).some(row=>row.includes(op.name))))continue
-  if(task.backupShiftIntent&&!task.backupShiftActive){task.plan=clonePlan(task.backupShiftIntent);delete task.backupShiftIntent;delete task.backupShiftConditions;delete task.backupGroup}
-  task.plan=Object.fromEntries(Object.entries(task.plan).filter(([,row])=>row.some(name=>name!==op.name&&name!=='Current')).map(([room,row])=>[room,row.map(name=>name===op.name?'Current':name)]))
-  if(!Object.values(task.plan).flat().some(name=>!['Current','Free',''].includes(name)))queue.consume(task)
+ if(data.alpha&&startedWorking){
+  const qTasks=queue.tasks
+  let matched:MowerTask[]|undefined
+  for(let i=0;i<qTasks.length;i++){
+   const task=qTasks[i]!
+   if(task===source.activeTask||task.type!==T.SHIFT_ON)continue
+   if(planContainsName(task.plan,op.name)||planContainsName(task.backupShiftIntent,op.name))(matched??=[]).push(task)
+  }
+  if(matched){
+   for(let i=0;i<matched.length;i++){
+    const task=matched[i]!
+    if(task.backupShiftIntent&&!task.backupShiftActive){task.plan=clonePlan(task.backupShiftIntent);delete task.backupShiftIntent;delete task.backupShiftConditions;delete task.backupGroup}
+    task.plan=Object.fromEntries(Object.entries(task.plan).filter(([,row])=>row.some(name=>name!==op.name&&name!=='Current')).map(([room,row])=>[room,row.map(name=>name===op.name?'Current':name)]))
+    if(!Object.values(task.plan).flat().some(name=>!['Current','Free',''].includes(name)))queue.consume(task)
+   }
+  }
  }
- const current={drained:s.config.mowerSourceRules!.refreshDrained.includes(op.name),trading:op.refreshOrderRooms},previous=source.activeTask?.backupRefreshRules?.[op.name]
- const refresh=previous?mergeMowerBackupRefreshRule(previous,current):current
- if(s.config.mowerRunOrderEnabled!==false&&refresh.trading[0])for(const room of refresh.trading[1].length?refresh.trading[1]:Object.keys(data.runOrderRooms))refreshMowerRunOrderTime(queue,data.nowMicros,room)
- if(!refresh.drained)return
+ const rulesDrained=s.config.mowerSourceRules!.refreshDrained
+ const curDrained=rulesDrained.length>0&&rulesDrained.includes(op.name)
+ const curTrading=op.refreshOrderRooms
+ const previous=source.activeTask?.backupRefreshRules?.[op.name]
+ let drained=curDrained,trading=curTrading
+ if(previous){
+  const merged=mergeMowerBackupRefreshRule(previous,{drained:curDrained,trading:curTrading})
+  drained=merged.drained;trading=merged.trading
+ }
+ if(s.config.mowerRunOrderEnabled!==false&&trading[0])for(const room of trading[1].length?trading[1]:Object.keys(data.runOrderRooms))refreshMowerRunOrderTime(queue,data.nowMicros,room)
+ if(!drained)return
  markSyncDirty(source)
  invalidateMowerReplacementChecks(data,queue)
  const solved=new Set<string>()
@@ -662,14 +735,20 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
  markSyncDirty(source)
  readTimes=mowerRoomReadIndexes(data,room,task,readTimes)
  const isDormRoom=room.startsWith('dorm')
- const hasDormInTaskPlan=Boolean(data.alpha&&task&&(()=>{for(const r in task.plan)if(r.startsWith('dorm'))return true;return false})())
- const firstTask=queue.find({ignoreRunOrders:data.adjustForRunOrders===false})
+ let hasDormInTaskPlan=false
+ if(data.alpha&&task){
+  const plan=task.plan
+  for(const r in plan)if(r.startsWith('dorm')){hasDormInTaskPlan=true;break}
+ }
+ const firstTask=findFirstTask(queue,data.adjustForRunOrders===false)
+ const onRoomChanged=(changed:MowerOperatorState,started?:boolean)=>currentRoomChanged(s,changed,started,source)
+ const idleSet=getValidAvailableIdleEntry(s.config.availableIdleOperators)?.set
  for(let index=0;index<names.length;index++){
   const name=names[index]!
   let op=data.operators[name]
-  if(!op&&name&&s.config.availableIdleOperators?.includes(name)&&OPERATOR_MAP.has(name)){
+  if(!op&&name&&idleSet?.has(name)){
    const rules=s.config.mowerSourceRules!
-   if(s.morale[name]===undefined){s.morale[name]=mowerInitialMorale(name,s.config.initialMorale?.[name]??24);bumpMowerPhysicalMutationEpoch(s)}
+   if(s.morale[name]===undefined){s.morale[name]=mowerInitialMorale(name,s.config.initialMorale?.[name]??24);bumpMowerMoraleEpoch(s)}
    markPhysicalDirty(source)
    op=new MowerOperatorState({name,nativeName:OPERATOR_MAP.get(name)!.name,room:'',index:-1,operatorType:'low',restingPriority:'low',mood:24,lowerLimit:0,upperLimit:s.config.mowerPolicy?.restMoodLimits?.[name]??24,restMoodLimit:s.config.mowerPolicy?.restMoodLimits?.[name]!==undefined,workaholic:rules.workaholic.includes(name),exhaustRequire:rules.exhaustRequire.includes(name),restInFull:rules.restInFull.includes(name)})
    op.refreshOrderRooms=mowerRefreshTradingSpec(op.nativeName,(rules.refreshTrading??[]).map(entry=>OPERATOR_MAP.get(entry)?.name??entry))
@@ -678,19 +757,24 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
    op.alpha=data.alpha
   }
   if(!op)continue
-  const departing=departingPlan!==undefined&&index<departingPlan.length&&departingPlan[index]!=='Current'&&!departingPlan.includes(name)
+  const departing=departingPlan!==undefined&&index<departingPlan.length&&departingPlan[index]!=='Current'&&!namesContains(departingPlan,name)
   const read=departing&&task?.type!==T.FIAMMETTA||shouldMowerReadMood(data,name,room,index,readTimes,task,firstTask)
   const prevRoom=op.currentRoom,prevIndex=op.currentIndex
   const displayedMood=read?s.morale[name]!:op.currentMood(data.nowMicros)
-  const missing=mowerUpdateDetail(data,name,read?s.morale[name]!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,(changed,started)=>currentRoomChanged(s,changed,started,source))
+  const missing=mowerUpdateDetail(data,name,read?s.morale[name]!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,onRoomChanged)
   if(read)op.moodIsPrediction=false
   if(read&&departing&&!isDormRoom)(measuredWorkDepartures??=new Set()).add(name)
   if(hasDormInTaskPlan)recordMowerDormAdmissionSingle(data,task!,name,prevRoom,prevIndex)
   if(data.alpha&&read&&task?.idleDormSearchNames[room]?.includes(name)){task.idleDormSearchNames[room]=task.idleDormSearchNames[room]!.filter(n=>n!==name);if(s.morale[name]!>=op.upperLimit)data.stopIdleDormSearch()}
   if(missing!==undefined&&!readTimes.includes(missing))readTimes.push(missing)
   if(readTimes.includes(index)){
-   const mood=s.morale[name]!,rate=physicalRate(s,rates,name,room),remaining=isDormRoom?24-mood:mood
-   const due=displayedMood===24||(room==='meeting'||room==='factory')&&!read?data.nowMicros:rate!==0?data.nowMicros+toMowerMicros(Math.max(0,remaining/Math.abs(rate))):data.nowMicros
+   let due:number
+   if(displayedMood===24||(room==='meeting'||room==='factory')&&!read){
+    due=data.nowMicros
+   }else{
+    const mood=s.morale[name]!,rate=physicalRate(s,rates,name,room),remaining=isDormRoom?24-mood:mood
+    due=rate!==0?data.nowMicros+toMowerMicros(Math.max(0,remaining/Math.abs(rate))):data.nowMicros
+   }
    mowerRefreshDormTime(data,room,index,name,due,TRUE_EXHAUST_ROOMS)
   }
  }
@@ -875,34 +959,89 @@ function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime):v
 /** Concrete game confirmation seam: a partial list leaves trailing slots empty. */
 function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingSource?:MowerSourceRuntime):void {
  const workSlots=getWorkSlotSet(s.config.positions),bedSlots=getBedSlotSet(s.config.beds)
- const occ=s.occupants,beds=s.bedOccupants,prefix=room+'_'
+ const occ=s.occupants,beds=s.bedOccupants,prefix=room+'_',prefixLen=prefix.length,p0=prefix.charCodeAt(0)
  const nLen=names.length
+ const roomSlots=getRoomSlots(room,nLen)
+ const source=existingSource??(s.config.mowerAlpha?getMowerSourceRuntime(s):s.mowerSource)
+ const alphaData=s.config.mowerAlpha?source!.data:undefined
+ let cLen=0
+ for(let i=0;i<nLen;i++){
+  const slot=roomSlots[i]!
+  confirmTargetIsBedScratch[i]=bedSlots.has(slot)||Boolean(alphaData?.dynamicDormPosition(room,i))
+  const name=names[i]!
+  if(name!==''&&name!=='Free'&&name!=='Current')confirmConcreteNamesScratch[cLen++]=name
+ }
+ const c0=cLen>0?confirmConcreteNamesScratch[0]:''
+ const c1=cLen>1?confirmConcreteNamesScratch[1]:''
+ const c2=cLen>2?confirmConcreteNamesScratch[2]:''
+ const c3=cLen>3?confirmConcreteNamesScratch[3]:''
+ const c4=cLen>4?confirmConcreteNamesScratch[4]:''
+ const matchConcrete=(val:string):boolean=>{
+  if(cLen===0)return false
+  if(val===c0)return true
+  if(cLen===1)return false
+  if(val===c1)return true
+  if(cLen===2)return false
+  if(val===c2)return true
+  if(cLen===3)return false
+  if(val===c3)return true
+  if(cLen===4)return false
+  if(val===c4)return true
+  for(let i=5;i<cLen;i++)if(confirmConcreteNamesScratch[i]===val)return true
+  return false
+ }
+ let occChanged=false,bedChanged=false
  let removedNames:string[]|undefined,removedSlots:string[]|undefined
  for(const slot in occ){
   const val=occ[slot]!
-  if(slot.startsWith(prefix)||(val!==''&&val!=='Free'&&val!=='Current'&&namesContains(names,val))){
+  const inRoom=slot.length>prefixLen&&slot.charCodeAt(0)===p0&&slot.startsWith(prefix)
+  if(inRoom){
+   const idx=slot.length===prefixLen+1?slot.charCodeAt(prefixLen)-48:Number(slot.slice(prefixLen))
+   if(idx>=0&&idx<nLen&&names[idx]===val&&val!=='Free'&&!confirmTargetIsBedScratch[idx])continue
    if(workSlots.has(slot)){
     if(!removedNames){removedNames=[val];removedSlots=[slot]}
     else{removedNames.push(val);removedSlots!.push(slot)}
    }
    delete occ[slot]
+   occChanged=true
+  }else if(cLen>0&&matchConcrete(val)){
+   if(workSlots.has(slot)){
+    if(!removedNames){removedNames=[val];removedSlots=[slot]}
+    else{removedNames.push(val);removedSlots!.push(slot)}
+   }
+   delete occ[slot]
+   occChanged=true
   }
  }
  for(const slot in beds){
   const val=beds[slot]!
-  if(slot.startsWith(prefix)||(val!==''&&val!=='Free'&&val!=='Current'&&namesContains(names,val)))delete beds[slot]
+  const inRoom=slot.length>prefixLen&&slot.charCodeAt(0)===p0&&slot.startsWith(prefix)
+  if(inRoom){
+   const idx=slot.length===prefixLen+1?slot.charCodeAt(prefixLen)-48:Number(slot.slice(prefixLen))
+   if(idx>=0&&idx<nLen&&names[idx]===val&&val!=='Free'&&confirmTargetIsBedScratch[idx])continue
+   delete beds[slot]
+   bedChanged=true
+  }else if(cLen>0&&matchConcrete(val)){
+   delete beds[slot]
+   bedChanged=true
+  }
  }
- const source=existingSource??(s.config.mowerAlpha?getMowerSourceRuntime(s):s.mowerSource)
- if(source)markPhysicalDirty(source)
- bumpMowerPhysicalMutationEpoch(s)
- const alphaData=s.config.mowerAlpha?source!.data:undefined
  for(let index=0;index<nLen;index++){
   const name=names[index]!
   if(name!=='Free'){
-   const slot=prefix+index
-   if(bedSlots.has(slot)||alphaData?.dynamicDormPosition(room,index))beds[slot]=name
-   else occ[slot]=name
+   const slot=roomSlots[index]!
+   if(confirmTargetIsBedScratch[index]){
+    if(beds[slot]!==name){beds[slot]=name;bedChanged=true}
+   }else{
+    if(occ[slot]!==name){occ[slot]=name;occChanged=true}
+   }
   }
+ }
+ if(occChanged||bedChanged){
+  if(source)markPhysicalDirty(source)
+  const epochs=getMowerPhysicalMutationEpochs(s)
+  if(occChanged)epochs.occ++
+  if(bedChanged)epochs.bed++
  }
  if(removedNames){
   for(let i=0;i<removedNames.length;i++){
@@ -910,7 +1049,7 @@ function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingS
    let curSlot:string|undefined
    for(let j=0;j<nLen;j++){
     if(names[j]===name){
-     const sl=prefix+j
+     const sl=roomSlots[j]!
      if(occ[sl]===name&&workSlots.has(sl))curSlot=sl
     }
    }
@@ -959,7 +1098,7 @@ function freeCandidateNames(s:RuntimeState,data:MowerSchedulingData,forbidden:Se
 function recordMowerAlphaDormCard(s:RuntimeState,data:MowerSchedulingData,task:MowerTask,room:string,name:string):void {
  if(!data.alpha||!room.startsWith('dorm'))return
  const peers=mowerAlphaDormCandidates(data).filling
- if(s.morale[name]===undefined){s.morale[name]=mowerInitialMorale(name,s.config.initialMorale?.[name]??24);bumpMowerPhysicalMutationEpoch(s)}
+ if(s.morale[name]===undefined){s.morale[name]=mowerInitialMorale(name,s.config.initialMorale?.[name]??24);bumpMowerMoraleEpoch(s)}
  const op=data.operators[name]??=new MowerOperatorState({alpha:true,name,nativeName:OPERATOR_MAP.get(name)?.name??name})
  op.dormMoodFallback=room;op.dormMoodPeers=Object.fromEntries(peers.filter(n=>n!==name&&data.operators[n]).map(n=>[n,data.operators[n]!.timeStampMicros]))
  ;(task.idleDormSearchNames[room]??=[]).push(name)
@@ -982,15 +1121,56 @@ function selectConcreteNames(s:RuntimeState,room:string,names:string[],task:Mowe
  }
  return selected
 }
+function collectRefreshDormIndexes(data:MowerSchedulingData,room:string,resolved:readonly string[]):number[] {
+ invalidateMowerDormTime(data,room)
+ const indexes:number[]=[]
+ const dorms=data.dorms,groupDorms=data.groupDorms
+ for(let i=0;i<dorms.length;i++){
+  const bed=dorms[i]!
+  if(bed.position[0]!==room)continue
+  const idx=bed.position[1],name=resolved[idx]
+  if(name&&data.recoveryDorm(bed,name))indexes.push(idx)
+ }
+ for(let i=0;i<groupDorms.length;i++){
+  const bed=groupDorms[i]!
+  if(bed.position[0]!==room)continue
+  const idx=bed.position[1],name=resolved[idx]
+  if(name&&data.recoveryDorm(bed,name))indexes.push(idx)
+ }
+ return indexes
+}
+function freePlanIndexes(data:MowerSchedulingData,room:string):number[] {
+ const row=data.plan[room]!,out:number[]=[]
+ for(let i=0;i<row.length;i++)if(row[i]==='Free')out.push(i)
+ return out
+}
+function buildArrangeForbidden(s:RuntimeState,resolved:readonly string[],task:MowerTask,trainee:string|undefined):Set<string> {
+ const set=new Set<string>(resolved)
+ const plan=task.plan
+ for(const r in plan){const row=plan[r]!;for(let i=0;i<row.length;i++)set.add(row[i]!)}
+ const bl=s.config.freeBlacklist
+ if(bl)for(let i=0;i<bl.length;i++)set.add(bl[i]!)
+ if(trainee)set.add(trainee)
+ return set
+}
+function stringArraysEqual(a:readonly string[],b:readonly string[]):boolean {
+ if(a.length!==b.length)return false
+ for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false
+ return true
+}
 function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[],getTime:boolean,task:MowerTask,chooseError=0,sharedRestoration:MowerTaskPlan={},existingSource?:MowerSourceRuntime):Generator<MowerRoomReturn,MowerTaskPlan|void,void> {
  const source=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),{data}=source
  if(data.alpha)prepareMowerGroupExecutionTargets(data,task)
  // refresh_current_room uses cached positions when all requested slots are known.
  const requested:number[]=[]
  for(let i=0;i<names.length;i++)if(names[i]==='Current')requested.push(i)
- const cached=()=>data.currentRoom(room,true)!
  if(data.currentRoom(room,false,requested)===undefined)observeRoom(s,rates,room,task,[],undefined,undefined,EMPTY_STRING_SET,source)
- const current=cached(),resolved=names.map((name,index)=>name==='Current'?current[index]||'Free':name||'Free'),fia=s.config.fiammetta?.operatorId
+ const current=data.currentRoom(room,true)!,fia=s.config.fiammetta?.operatorId
+ const resolved=new Array<string>(names.length)
+ for(let i=0;i<names.length;i++){
+  const name=names[i]!
+  resolved[i]=name==='Current'?(current[i]||'Free'):(name||'Free')
+ }
  // Moving an explicit operator vacates their old Current slot before dorm recovery ordering.
  for(let index=0;index<names.length;index++){
   if(names[index]!=='Current')continue
@@ -1005,88 +1185,63 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
  names.splice(0,names.length,...resolved)
  // Restoration is reserved for Fiammetta; ideal runners never enter a trade room.
  let restoration:MowerTaskPlan|undefined,fiammettaCharge=false
- if(room in data.runOrderRooms&&task.type!==T.RUN_ORDER&&
-   (resolved.length!==current.length||resolved.some((name,index)=>name!==current[index])))
+ if(room in data.runOrderRooms&&task.type!==T.RUN_ORDER&&!stringArraysEqual(resolved,current))
   refreshMowerRunOrderTime(source.queue,data.nowMicros,room)
  // Native captures both Fia restoration rooms before exact-noop detection (7525-7533).
- if(fia&&resolved.length===2&&resolved.includes(fia)&&chooseError===0){
+ const hasFiaInResolved=!!fia&&namesContains(resolved,fia)
+ if(hasFiaInResolved&&resolved.length===2&&chooseError===0){
   const target=data.operators[resolved[0]!]!
-  restoration={[room]:[...current],[target.room]:data.currentRoom(target.room,true)!}
+  restoration={[room]:current.slice(),[target.room]:data.currentRoom(target.room,true)!}
   Object.assign(sharedRestoration,restoration)
  }
  // Native final dorm confirmation invalidates every timer because co-residents change recovery rates.
- const fiaArrangement=task.type===T.FIAMMETTA&&!!fia&&resolved.includes(fia)
- const refreshDormIndexes=()=>{
-  invalidateMowerDormTime(data,room)
-  const indexes:number[]=[]
-  const dorms=data.dorms,groupDorms=data.groupDorms
-  for(let i=0;i<dorms.length;i++){
-   const bed=dorms[i]!
-   if(bed.position[0]!==room)continue
-   const idx=bed.position[1],name=resolved[idx]
-   if(name&&data.recoveryDorm(bed,name))indexes.push(idx)
-  }
-  for(let i=0;i<groupDorms.length;i++){
-   const bed=groupDorms[i]!
-   if(bed.position[0]!==room)continue
-   const idx=bed.position[1],name=resolved[idx]
-   if(name&&data.recoveryDorm(bed,name))indexes.push(idx)
-  }
-  return indexes
- }
+ const fiaArrangement=task.type===T.FIAMMETTA&&hasFiaInResolved
  // Native admission resolves the final roster before recovery ordering and no-op detection.
  const isDormRoom=room.startsWith('dorm')
  if(isDormRoom){prepareMowerDormSelection(data,resolved,room,false,false,task);relocateMowerGroupTargets(task,room,resolved);enforceMowerGroupTargets(data,task,room,resolved);names.splice(0,names.length,...resolved)}
- const resumingRecovery=task.dormRecoveryRestore.includes(room)
- const ensureRecovery=()=>ensureMowerDormRecovery(data,source.queue,task,room,resolved,{
-  arrangeTemporary:retained=>{
-   const selected=selectConcreteNames(s,room,retained,task,true,source)
-   retained.splice(0,retained.length,...selected)
-   const confirmed=[...selected,...Array(data.plan[room]!.length-selected.length).fill('')]
-   // Observe departures before temporary single-target ordering removes them.
-   // Completion is valid only after observing this exact intermediate roster.
-   observeRoom(s,rates,room,task,[],confirmed,undefined,EMPTY_STRING_SET,source)
-   confirmPhysicalRoom(s,room,selected,source)
-   observeRoom(s,rates,room,task,[],undefined,confirmed,EMPTY_STRING_SET,source)
-  }
- })
- let recoveryOrdered=ensureRecovery()
- const afterRecovery=cached()
- if(resolved.length===afterRecovery.length&&resolved.every((name,index)=>name===afterRecovery[index])){
-  if(data.alpha&&isDormRoom&&!fiaArrangement&&getTime)observeRoom(s,rates,room,task,refreshDormIndexes(),undefined,undefined,EMPTY_STRING_SET,source)
+ const resumingRecovery=isDormRoom&&task.dormRecoveryRestore.includes(room)
+ const runEnsureRecovery=isDormRoom&&task.type!==T.FIAMMETTA
+  ?()=>ensureMowerDormRecovery(data,source.queue,task,room,resolved,{
+   arrangeTemporary:retained=>{
+    const selected=selectConcreteNames(s,room,retained,task,true,source)
+    retained.splice(0,retained.length,...selected)
+    const confirmed=[...selected,...Array(data.plan[room]!.length-selected.length).fill('')]
+    // Observe departures before temporary single-target ordering removes them.
+    // Completion is valid only after observing this exact intermediate roster.
+    observeRoom(s,rates,room,task,[],confirmed,undefined,EMPTY_STRING_SET,source)
+    confirmPhysicalRoom(s,room,selected,source)
+    observeRoom(s,rates,room,task,[],undefined,confirmed,EMPTY_STRING_SET,source)
+   }
+  })
+  :undefined
+ let recoveryOrdered=runEnsureRecovery?runEnsureRecovery():false
+ const afterRecovery=data.currentRoom(room,true)!
+ if(stringArraysEqual(resolved,afterRecovery)){
+  if(data.alpha&&isDormRoom&&!fiaArrangement&&getTime)observeRoom(s,rates,room,task,collectRefreshDormIndexes(data,room,resolved),undefined,undefined,EMPTY_STRING_SET,source)
   return restoration
  }
  // Native get_agent_from_room(departing_plan) reads departures before selection.
  const observedWorkDepartures=data.alpha&&task.type!==T.RUN_ORDER&&task.type!==T.FIAMMETTA&&room!=='train'?observeRoom(s,rates,room,task,[],resolved,undefined,EMPTY_STRING_SET,source):EMPTY_STRING_SET
- if(task.type===T.FIAMMETTA&&fia&&resolved.length===2&&resolved.includes(fia)){
+ if(fiaArrangement&&resolved.length===2){
   fiammettaCharge=true
   restoration=sharedRestoration
-
  }
- const freePlanIndexes=()=>{const row=data.plan[room]!,out:number[]=[];for(let i=0;i<row.length;i++)if(row[i]==='Free')out.push(i);return out}
- let readTimes=recoveryOrdered?freePlanIndexes():mowerArrangementReadIndexes(data,room,resolved,getTime,task)
+ let readTimes=recoveryOrdered?freePlanIndexes(data,room):mowerArrangementReadIndexes(data,room,resolved,getTime,task)
  // Default get_free_list; the UI chooses eligible idle cards in ascending physical mood.
  // Account-specific tie order is the provided roster registration order.
- const trainee=data.currentOperator('train',0)?.name
- const buildForbidden=()=>{
-  const set=new Set<string>(resolved)
-  for(const r in task.plan){const row=task.plan[r]!;for(let i=0;i<row.length;i++)set.add(row[i]!)}
-  const bl=s.config.freeBlacklist
-  if(bl)for(let i=0;i<bl.length;i++)set.add(bl[i]!)
-  if(trainee)set.add(trainee)
-  return set
- }
- if(isDormRoom&&resolved.includes('Free')){
+ let traineeLoaded=false,trainee:string|undefined
+ const getTrainee=()=>{if(!traineeLoaded){trainee=data.currentOperator('train',0)?.name;traineeLoaded=true}return trainee}
+ if(isDormRoom&&namesContains(resolved,'Free')){
   let ordinary:MowerOperatorState[]|undefined
   for(let index=0;index<resolved.length;index++)if(resolved[index]==='Free'){
-   const current=data.currentOperator(room,index)
-   if(current?.workshop&&current.currentMood(data.nowMicros)<current.upperLimit&&!resolved.includes(current.name)){
+   const cur=data.currentOperator(room,index)
+   if(cur?.workshop&&cur.currentMood(data.nowMicros)<cur.upperLimit&&!namesContains(resolved,cur.name)){
     if(!ordinary){
-     const free=freeCandidateNames(s,data,buildForbidden())
+     const free=freeCandidateNames(s,data,buildArrangeForbidden(s,resolved,task,getTrainee()))
      ordinary=free.map(n=>data.operators[n]).filter((op):op is MowerOperatorState=>!!op&&!op.workshop&&op.currentMood(data.nowMicros)<=22).sort((a,b)=>a.currentMood(data.nowMicros)-b.currentMood(data.nowMicros))
     }
     const eligible=ordinary.findIndex(op=>!data.alpha||mowerDormCapacityAllows(data,op.name,[room,index],{...task.plan,[room]:resolved},undefined,task.groupShiftTransitions))
-    const next=(eligible<0?undefined:ordinary.splice(eligible,1)[0])??current;resolved[index]=next.name
+    const next=(eligible<0?undefined:ordinary.splice(eligible,1)[0])??cur;resolved[index]=next.name
    }
   }
  }
@@ -1095,8 +1250,8 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
  if(data.alpha&&!recoveryOrdered)relocateMowerGroupTargets(task,room,resolved)
  if(data.alpha)enforceMowerGroupTargets(data,task,room,resolved)
  names.splice(0,names.length,...resolved)
- if(resolved.includes('Free')){
-  const free=freeCandidateNames(s,data,buildForbidden())
+ if(namesContains(resolved,'Free')){
+  const free=freeCandidateNames(s,data,buildArrangeForbidden(s,resolved,task,getTrainee()))
   for(let index=0;index<resolved.length;index++)if(resolved[index]==='Free'){
    const card=takeMowerFreeCard(data,free,room,index,resolved,task)
    if(!card)throw new MowerArrangementError('Mower Free selection needs an owned idle operator: '+room+'_'+index)
@@ -1107,31 +1262,31 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
  names.splice(0,names.length,...resolved)
  // Ideal selection knows the concrete Free cards before confirmation. Establish
  // their real recovery order now, so an identical following backup can reuse it.
- if(data.adjustForRunOrders===false&&!resumingRecovery&&isDormRoom){
-  recoveryOrdered=ensureRecovery()
+ if(data.adjustForRunOrders===false&&!resumingRecovery&&runEnsureRecovery){
+  recoveryOrdered=runEnsureRecovery()
   // A temporary observation may prove a card has already reached its custom
   // recovery limit. Such completed cards are excluded from subsequent picks.
   while(recoveryOrdered){
-   const prepared=[...resolved];prepareMowerDormSelection(data,prepared,room,true,false,task);enforceMowerGroupTargets(data,task,room,prepared)
-   if(prepared.every((name,index)=>name===resolved[index]))break
+   const prepared=resolved.slice();prepareMowerDormSelection(data,prepared,room,true,false,task);enforceMowerGroupTargets(data,task,room,prepared)
+   if(stringArraysEqual(prepared,resolved))break
    const selected=selectConcreteNames(s,room,prepared,task,true,source)
    for(let index=0;index<prepared.length;index++)if(prepared[index]==='Free')recordMowerAlphaDormCard(s,data,task,room,selected[index]!)
    resolved.splice(0,resolved.length,...selected);names.splice(0,names.length,...resolved)
-   recoveryOrdered=ensureRecovery()
+   recoveryOrdered=runEnsureRecovery()
   }
-  if(recoveryOrdered)readTimes=freePlanIndexes()
+  if(recoveryOrdered)readTimes=freePlanIndexes(data,room)
  }
  if(fiammettaCharge&&fia){
   const target=resolved[0]!,old=s.morale[target]!
   if(old>=24-1e-8&&s.morale[fia]!>=24-1e-8)throw new MowerShiftPreviewError('菲亚梅塔与实际充能目标均已满心情，保留充能任务，等待相关实测或安排更新')
   s.morale[target]=24;s.morale[fia]=old;s.lastFiammettaTime=s.time
-  bumpMowerPhysicalMutationEpoch(s);markPhysicalDirty(source)
+  bumpMowerMoraleEpoch(s);markPhysicalDirty(source)
   s.events.push({time:s.time,type:'fiammetta',operators:[fia,target],moraleBefore:[24,old],moraleAfter:[old,24]})
   data.operators[fia]!.timeStampMicros=undefined;data.operators[target]!.timeStampMicros=undefined
  }
  confirmPhysicalRoom(s,room,resolved,source)
 
- observeRoom(s,rates,room,task,data.alpha&&isDormRoom&&!fiaArrangement?refreshDormIndexes():readTimes,undefined,undefined,observedWorkDepartures,source)
+ observeRoom(s,rates,room,task,data.alpha&&isDormRoom&&!fiaArrangement?collectRefreshDormIndexes(data,room,resolved):readTimes,undefined,undefined,observedWorkDepartures,source)
  return restoration
 }
 /** Actual agent_arrange_room: four attempts, three back(0.5) retry boundaries. */
@@ -1298,7 +1453,7 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
  const perf=getSourcePerf(source)
  const startEpoch=perf.syncEpoch
  let publicDirty=!existed||prevConfig!==s.config||s.completedRest===undefined
- if(prevConfig&&prevConfig!==s.config){markPhysicalDirty(source);bumpMowerPhysicalMutationEpoch(s)}
+ if(prevConfig&&prevConfig!==s.config){markPhysicalDirty(source);bumpMowerAllPhysicalEpochs(s)}
  if(continueMowerStartup(s,rates,source)){markPhysicalDirty(source);projectPublicState(s,source);return}
  if(hasOwnKeys(source.data.urgentRecoverySupporters))reconcileMowerUrgentRecovery(source.data)
  if(resumeMowerGroupPredecessors(source))publicDirty=true
@@ -1369,7 +1524,7 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
   const changed=onPhase(phase)
   const generated=s.mowerBackupGenerated??[];delete s.mowerBackupContext
   if(source.config!==s.config||generated.length)getMowerSourceRuntime(s)
-  if(changed||previousConfig!==s.config){markPhysicalDirty(source);bumpMowerPhysicalMutationEpoch(s)}
+  if(changed||previousConfig!==s.config){markPhysicalDirty(source);bumpMowerAllPhysicalEpochs(s)}
   for(const task of generated)if(!queue.tasks.includes(task))queue.tasks.push(task)
   if(previousConfig!==s.config&&queue.tasks.some(t=>t.type===T.SHIFT_ON||t.type===T.RELEASE_DORM))planMowerMetadata(source.data,queue,dependencyReturn)
   if(s.mowerSource!==source||source.config!==s.config)throw new Error('Mower source config identity lost')
@@ -1541,7 +1696,7 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
       }
       throw error
      }finally{queue.tasks.push(...independentTasks)}
-     if(task.backupShiftConditions){model.activate(task.backupShiftConditions,task);bumpMowerPhysicalMutationEpoch(s);markPhysicalDirty(source);data=getMowerSourceRuntime(s).data;task.backupShiftActive=true}
+     if(task.backupShiftConditions){model.activate(task.backupShiftConditions,task);bumpMowerAllPhysicalEpochs(s);markPhysicalDirty(source);data=getMowerSourceRuntime(s).data;task.backupShiftActive=true}
     }
     if(!running&&mowerProtectedShift(task)){
      const prepared=prepareMowerShiftBeds(data,task,queue.tasks)

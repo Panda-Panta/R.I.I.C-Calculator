@@ -38,6 +38,8 @@ export interface SmartRosterConfig {
   simulationSampleHours: number
   simulationWarmupHours: number
   enableDeepSearch: boolean
+  /** Explicit opt-in for accelerated screening simulation; absent legacy preferences keep exact clock simulation. */
+  fastScreening?: boolean
   /** Missing legacy preferences leave conditional backup generation disabled. */
   enableBackupGeneration?: boolean
   /** Explicit opt-ins; absent legacy preferences keep the fast generation path. */

@@ -23,14 +23,15 @@ describe('Engine Protection & Calculation Equivalence', () => {
     // gate synergy providers by skill stage, and require Texas beside Lappland.
     // v079 added Frozen River's trade/dorm skills. v080 adds Morpheus's dream
     // trade bonus and checks built facilities before assigning support morale.
-    // Authorized 2026-12-21..23 performance optimizations pre-parse skill regexes,
+    // Authorized 2026-12-21..25 performance optimizations pre-parse skill regexes,
     // compile morale skill metadata, accept optional preparedContext/includeDetails
-    // flags, and add zero-wrapper fast paths in morale.ts and operatorRules.ts
-    // without changing any formulas or numerical outputs.
+    // flags, add zero-wrapper fast paths in morale.ts and operatorRules.ts, and
+    // memoize invariant occupancy/threshold states inside simulateMorale() without
+    // changing any formulas or numerical outputs.
     // The 48-hour v079 roster comparison and the default report below cover old inputs.
     // Hashes are normalized to LF.
     expect(fileSha256('engine/calculate.ts')).toBe('34739fc18ac6f96af10dda40d03e3b0fe92a698b8556dd4dfd905998ce345c4a')
-    expect(fileSha256('engine/morale.ts')).toBe('41c0a43245c42f4a42ca5015fd639e22914ea084fb5fec45092e1db604751cf8')
+    expect(fileSha256('engine/morale.ts')).toBe('4ece2100e5ed3de9a68eaaf77c96b7d35d63cf50cf55e37b7e3324a484ab69b1')
     expect(fileSha256('engine/operatorRules.ts')).toBe('3e05e2259de584c8faed7f7689b866e2a0b3325d8d95a1a800ce22be40144d6f')
   })
 

@@ -52,6 +52,21 @@
             />
           </div>
         </div>
+        <div class="checkbox-row">
+          <label class="checkbox-label" for="fast-screening">
+            <input
+              id="fast-screening"
+              v-model="form.fastScreening"
+              type="checkbox"
+              class="mower-checkbox"
+              data-test="fast-screening"
+            />
+            <span class="checkbox-text">
+              <strong>高速粗排筛选（fastScreening）</strong>
+              <small class="checkbox-hint" data-test="fast-screening-description">保留全部 Mower 换班与技能规则，折叠亚秒级 UI 动画步进与纯唤醒跑单以提速 2–3×；默认关闭以保持 100% 精确时钟一致。</small>
+            </span>
+          </label>
+        </div>
       </fieldset>
 
       <fieldset class="config-fieldset">
@@ -233,6 +248,7 @@ export const DEFAULT_CONFIG: SmartRosterConfig = {
   simulationSampleHours: 72,
   simulationWarmupHours: 24,
   enableDeepSearch: false,
+  fastScreening: false,
   enableBackupGeneration: false,
   ...SMART_ROSTER_OPTIMIZATION_DEFAULTS,
   droneTarget: 'gold',
@@ -306,6 +322,7 @@ const loadPersistedConfig = (): SmartRosterConfig => {
         simulationSampleHours: Math.max(24, Math.min(168, Number(parsed.simulationSampleHours) || DEFAULT_CONFIG.simulationSampleHours)),
         simulationWarmupHours: Math.max(6, Math.min(48, Number(parsed.simulationWarmupHours) || DEFAULT_CONFIG.simulationWarmupHours)),
         enableDeepSearch: parsed.enableDeepSearch !== undefined ? Boolean(parsed.enableDeepSearch) : DEFAULT_CONFIG.enableDeepSearch,
+        fastScreening: parsed.fastScreening === true,
         enableBackupGeneration: parsed.enableBackupGeneration === true,
         ...normalizeSmartRosterOptimizationOptions(parsed),
         droneTarget: ['gold', 'exp', 'trading', 'none'].includes(parsed.droneTarget) ? parsed.droneTarget : props.initialDroneTarget,
@@ -394,6 +411,7 @@ const handleConfirm = () => {
     simulationSampleHours: Math.max(24, Math.min(168, Math.floor(form.value.simulationSampleHours) || 24)),
     simulationWarmupHours: Math.max(6, Math.min(48, Math.floor(form.value.simulationWarmupHours) || 6)),
     enableDeepSearch: Boolean(form.value.enableDeepSearch),
+    ...(form.value.fastScreening === true ? { fastScreening: true } : {}),
     enableBackupGeneration: form.value.enableBackupGeneration === true,
     ...optimizationOptions,
     droneTarget: facilities.value.find(f => f.roomId === selectedRoom.value)?.target ?? 'none',
@@ -568,6 +586,10 @@ const handleConfirm = () => {
   display: flex;
   align-items: center;
   margin-top: 4px;
+}
+
+.field-row + .checkbox-row {
+  margin-top: 10px;
 }
 
 .checkbox-label {
