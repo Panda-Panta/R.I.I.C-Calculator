@@ -18,6 +18,24 @@ const owned=(names:string[]):OwnedOperatorInput[]=>names.map(operator=>{
 const allOwned=owned(OPERATORS.map(o=>o.name))
 const candidate=(name:string)=>selectCombinationCandidates(OPERATORS.map(o=>o.name)).available.find(c=>c.id===name)!
 const mains=(ws:ReturnType<typeof createDefaultWorkspace>)=>Object.values(ws.mainPlan.facilities).flatMap(r=>r.slots.flatMap(s=>s.occupant.kind==='operator'?[id(s.occupant.operatorId)]:[]))
+it('supplies a separate control relief even with Closure already reserved for a trading post', () => {
+ const ws=createDefaultWorkspace(),main=id('薇薇安娜')
+ const control=ws.mainPlan.facilities.central.slots[1]!
+ control.occupant={kind:'operator',operatorId:main}
+ const trading=ws.mainPlan.facilities.room_3_1.slots[0]!
+ trading.occupant={kind:'operator',operatorId:id('芬')}
+ trading.replacements=[id('可露希尔'),id('空爆')]
+ const positions=[{roomId:'central' as const,slotIndex:1,operatorId:main}]
+ const scarce=owned(['薇薇安娜','可露希尔','芬','空爆'])
+ const beforeRunOrder=structuredClone(ws)
+ beforeRunOrder.mainPlan.facilities.room_3_1.slots[0]!.replacements.shift()
+ expect(assignBackups(beforeRunOrder,compileOperatorInventory(scarce),positions).missingReplacementIds).toEqual([main])
+ expect(beforeRunOrder.mainPlan.facilities.central.slots[1]!.replacements).toEqual([])
+ expect(assignBackups(ws,compileOperatorInventory([...scarce,...owned(['陈'])]),positions).missingReplacementIds).toEqual([])
+ expect(control.replacements).toEqual([id('陈')])
+ expect(trading.replacements).toEqual([id('可露希尔'),id('空爆')])
+})
+
 describe('warmup exhaustion backup admission',()=>{
  it('keeps legacy gap filling opt-in and chooses an ordinary non-warmup relief worker',()=>{
   const ws=createDefaultWorkspace(),slot=ws.mainPlan.facilities.room_1_1.slots[0]!

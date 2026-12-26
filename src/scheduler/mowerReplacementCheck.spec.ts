@@ -17,6 +17,16 @@ function fixture(room='room_1_1'){
  return {data,queue,operators,start}
 }
 describe('native ordinary cover mood checks (ae9fc322)',()=>{
+ it.each([false,true])('counts a non-trade U-Official alternative unless reserved=%s',reserved=>{
+  const {data,operators,start}=fixture('central')
+  operators.owner.replacement=['cover','next']
+  operators.next.nativeName='U-Official'
+  if(reserved)data.excludedCandidates.add('next')
+  const task=start()
+  expect(!!task).toBe(!reserved)
+  operators.cover.mood=operators.cover.lowerLimit
+  expect(data.replacementExhausted('cover',operators.owner)).toBe(!reserved)
+ })
  it('registers a current ordinary cover once and schedules its personal lower limit from a real read',()=>{
   const {data,queue,start}=fixture(),task=start()
   expect(task.timeMicros).toBe(0);expect(task.type).toBe(T.NOT_SPECIFIC)

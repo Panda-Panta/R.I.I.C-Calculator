@@ -38,6 +38,7 @@ describe('native observed return dispatch scope',()=>{
   {name:'ordinary RE_ORDER',type:T.RE_ORDER,retained:false,derived:false},
  ])('dispatches an existing $name without adding a group-full failure',({type,retained,derived})=>{
   const {state,source}=fixture(),plan={room_1_1:['A'],room_1_2:['B']},task=new MowerTask({type,time:now,plan})
+  if(derived)source.data.groupRecoveryFullMembers={}
   task.executionRetained=retained;task.derivedCorrection=derived;source.queue.tasks=[task]
   const originalTime=task.timeMicros
   settleRoster(state,rates)
@@ -47,6 +48,21 @@ describe('native observed return dispatch scope',()=>{
   expect(source.trace.some(entry=>entry.type===type.key&&entry.plan.room_1_1?.[0]==='A')).toBe(true)
   expect(state.occupants.room_1_1_0).toBe('A')
   expect(state.occupants.room_1_2_0).toBe('B')
+  expect(state.morale.A).toBe(22.15)
+  expect(state.time).toBe(now)
+  expect(state.diagnostics.some(item=>item.code==='mower-task-exception')).toBe(false)
+ })
+
+ // alpha 721c6c3 base_schedule.py:4685–4729 prepares recovery before dispatch.
+ it('keeps the unfinished member resting during derived correction of a full-recovery group',()=>{
+  const {state,source}=fixture(),task=new MowerTask({type:T.SELF_CORRECTION,time:now,plan:{room_1_1:['A'],room_1_2:['B']}})
+  task.derivedCorrection=true;source.queue.tasks=[task]
+  settleRoster(state,rates)
+  expect(task.executionFailure).toBeUndefined()
+  expect(source.queue.tasks).not.toContain(task)
+  expect(source.trace.some(entry=>entry.type===T.SELF_CORRECTION.key&&entry.plan[room]?.[3]==='A')).toBe(true)
+  expect(state.occupants).toMatchObject({room_1_1_0:'R',room_1_2_0:'S'})
+  expect(state.bedOccupants).toEqual({dormitory_1_3:'A',dormitory_1_4:'B'})
   expect(state.morale.A).toBe(22.15)
   expect(state.time).toBe(now)
   expect(state.diagnostics.some(item=>item.code==='mower-task-exception')).toBe(false)

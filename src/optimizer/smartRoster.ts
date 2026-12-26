@@ -29,10 +29,13 @@ import { compareWorkspacePreference } from './automaticCombinationPreferences'
 import { compareProductionEfficiencyVectors, productionEfficiencyVector } from './productionEfficiencyPriority'
 import { generateProductionShiftAlternatives } from './jointBackupMainAlternatives'
 import { generateContextualCrewCandidates } from './jointBackupCrewSeeds'
+import { proposeDistinctChargePlan } from './mainRosterRecoveryCandidates'
 import { selectHighOutputMainCandidates } from './mainRosterSelection'
 import { mainRosterOptimizationSteps, type MainRosterOptimizationBaseline, type MainRosterOptimizationSummary } from './mainRosterOptimization'
 import { jointBackupSearchSteps, type JointBackupSearchResult } from './jointBackupSearch'
 import type { GeneratedBackupDescriptor } from './generatedBackupTypes'
+import { highQualityLockBase } from './highQualityAdmission'
+import { highQualitySearchSteps, highQualityMessage, type HighQualitySummary } from './highQualitySearch'
 
 export interface SmartRosterOptions {
   seed?: number
@@ -45,6 +48,11 @@ export interface SmartRosterOptions {
   simulationSampleHours?: number
   /** Optional extra comparison. The default two-stage result needs no post-simulation search. */
   enableDeepSearch?: boolean
+  /** Retain the exact fast anchor. Spend an independent budget on complete alternative schedules. */
+  enableHighQualitySearch?: boolean
+  enableNeuralRanking?: boolean
+  highQualityMaxSimulations?: number
+  highQualityTimeBudgetMs?: number
   /** Opt-in high-speed screening mode (skips sub-second Mower UI sleeps & wake-only run-order micro-steps). Default false keeps 100% exact Mower clock parity. */
   fastScreening?: boolean
   /** Compare bounded jointly generated main/conditional-backup configurations. */
@@ -101,6 +109,7 @@ export interface SmartRosterResult {
   calculationReport?: CalculationReport
   phases: {
     mainOptimization?: MainRosterOptimizationSummary
+    highQuality?: HighQualitySummary
     primarySelection?: { scores: { id: string; primaryHourlyScore: number | null }[]; selectedIds: string[] }
     /** Bounds describe the declared manufacturing model, never the full simulation objective. */
     calculation?: ComputedRosterCalculation
@@ -130,6 +139,20 @@ function workspaceFingerprint(w: RosterWorkspace): string {
   // Group bindings, recovery policies and slot metadata affect the actual schedule.
   // Equal occupants alone do not make two simulation inputs interchangeable.
   return JSON.stringify(w)
+}
+
+/** Mower exports only the rooms recorded on import. Include newly staffed
+ * rooms before candidate deduplication, simulation and snapshot publication. */
+function includeNewlyStaffedRooms(base: RosterWorkspace, candidate: RosterWorkspace): void {
+  const present = candidate.compatibility.importedPresentRooms
+  if (!present) return
+  for (const room of Object.values(candidate.mainPlan.facilities)) {
+    if (room.level <= 0 || present.includes(room.roomId)) continue
+    const original = base.mainPlan.facilities[room.roomId]
+    if (room.slots.some((slot, index) => slot.occupant.kind === 'operator' && original.slots[index]?.occupant.kind !== 'operator')) {
+      present.push(room.roomId)
+    }
+  }
 }
 
 export function runSmartRoster(
@@ -187,8 +210,10 @@ export async function runSmartRosterParallel(
   options: SmartRosterOptions,
   execute: CandidateBatchExecutor,
   onProgress?: (p: SmartRosterProgress) => void,
+  workerCapacity = 4,
 ): Promise<SmartRosterResult> {
-  const run = smartRosterSteps(base, entries, options, onProgress)
+  const width = Number.isFinite(workerCapacity) ? Math.max(1, Math.min(4, Math.floor(workerCapacity))) : 1
+  const run = smartRosterSteps(base, entries, options, onProgress, width)
   let step = run.next()
   while (!step.done) {
     const { jobs, onComplete, onProgress: onSimulationProgress } = step.value
@@ -214,8 +239,13 @@ function* smartRosterSteps(
   entries: readonly OwnedOperatorInput[],
   options: SmartRosterOptions = {},
   onProgress?: (p: SmartRosterProgress) => void,
+  batchSize = 1,
 ): Generator<CandidateSimulationBatch, SmartRosterResult, CandidateSimulationResult[]> {
- base = mainPlanOnly(base)
+  const high = options.enableHighQualitySearch ? options : undefined
+  const retained = high && base.compatibility.backupPlans.length ? structuredClone(base.compatibility.backupPlans) : undefined
+  if (high) options = { ...options, enableDeepSearch: false, enableMainOptimization: false,
+    enableBackupGeneration: false, fastScreening: false }
+  base = mainPlanOnly(base)
   base.productionWeights = normalizeProductionWeights(options.productionWeights ?? base.productionWeights)
   const result: SmartRosterResult = {
     status: 'blocked',
@@ -232,7 +262,7 @@ function* smartRosterSteps(
 
   const seed = options.seed ?? 42
   const enableDeepSearch = options.enableDeepSearch ?? false
-  const stages = enableDeepSearch ? 3 : 2
+  const stages = high || enableDeepSearch ? 3 : 2
   const droneTarget = options.droneTarget ?? 'gold'
 
   // 1. Inventory & Base validation
@@ -324,6 +354,7 @@ function* smartRosterSteps(
   for (let bIdx = 0; bIdx < molecularBranches.length; bIdx++) {
     const source = molecularBranches[bIdx]!
     const branch = { ...source, workspace: cloneWorkspace(source.workspace) }
+    includeNewlyStaffedRooms(base, branch.workspace)
     if (branch.workspace.compatibility.backupPlans.length) { result.diagnostics.push({ code: 'AUTOMATIC_BACKUP_PLANS_FORBIDDEN', message: '自动生成候选禁止携带副表' }); continue }
     const warmupPolicy = applyGeneratedWarmupPolicy(branch.workspace, inventory)
     if (!warmupPolicy.valid) {
@@ -357,6 +388,7 @@ function* smartRosterSteps(
   }
   const initial = uniqueCandidates[0]!
   const primaryScores = new Map<string, number>()
+  const alternatives: { id: string; workspace: RosterWorkspace }[] = []
   let deferredPrimaryCandidate: SmartRosterCandidate | undefined
   // The large cycle-column model is an explicitly requested extension. The
   // default first spends its verification budget on strong complete primaries.
@@ -412,7 +444,18 @@ function* smartRosterSteps(
       seenFingerprints.add(fingerprint)
       uniqueCandidates.push({ ...candidate, staticScore: null, simScore: null, diagnostics: [] })
     }
+    if (high) alternatives.push(...uniqueCandidates.map(({ id, workspace }) => ({ id, workspace })))
     const selected = selectHighOutputMainCandidates(uniqueCandidates, inventory, { anchorId: initial.id, maxCandidates: 2, deferNonImproving: true })
+    // Keep a deferred fallback intact. Diversify only the higher-output
+    // contender when both candidates will already receive full simulations.
+    const other = selected.candidates.find(candidate => candidate !== initial)
+    if (other) {
+      const proposal = proposeDistinctChargePlan(initial.workspace, other.workspace, inventory, {userBase: base, lockedPositions, lockedOperators})
+      if (proposal && getFingerprint(proposal.workspace) !== getFingerprint(initial.workspace)) {
+        other.workspace = proposal.workspace
+        other.diagnostics.push('与保留方案的充能名单相同，另测一组按实际耗速与产出排序的充能目标。')
+      }
+    }
     deferredPrimaryCandidate = selected.deferredCandidate
     result.diagnostics.push(...selected.diagnostics)
     result.phases.primarySelection = { scores: selected.scores, selectedIds: selected.candidates.map(candidate => candidate.id) }
@@ -436,12 +479,18 @@ function* smartRosterSteps(
   const fastScreening = Boolean(options.fastScreening)
   const sharedEntries = [...entries]
   const simulationJob = (workspace: RosterWorkspace, generatedBackup?: GeneratedBackupDescriptor): CandidateSimulationJob => {
+    if (retained) {
+      if (generatedBackup) throw new Error('原有副表与自动副表不能混合')
+      workspace.compatibility.backupPlans = structuredClone(retained)
+    }
     // Persist the policy in the candidate itself before caching and verification.
     if (!prepareWarmupPolicy(workspace)) throw new Error('暖机干员必须具有有效的主班耗尽休息策略')
     applyGeneratedRecoveryPolicy(workspace)
     return {
     workspace,
     ...(generatedBackup ? { generatedBackup } : {}),
+    ...(retained ? { retainedBackupPlans: retained } : {}),
+    ...(high && !retained && !generatedBackup ? { collectRecoveryHints: true } : {}),
     options: {
       warmupHours: options.simulationWarmupHours ?? 24,
       sampleHours: options.simulationSampleHours ?? 72,
@@ -468,8 +517,28 @@ function* smartRosterSteps(
   // a report of the original input into a report of the modified workspace.
   const inputKeys = jobs.map(job => cache.key(job))
   const efficiencies = jobs.map(job => productionEfficiencyVector(job.workspace, inventory))
-  const initialResults = yield { jobs, ...simulationProgress(jobs.map(job => job.workspace), efficiencies, stages, onProgress,
-    0, jobs.length + Number(Boolean(deferredPrimaryCandidate))) }
+  const initialProgress = simulationProgress(jobs.map(job => job.workspace), efficiencies, stages, onProgress,
+    0, jobs.length + Number(Boolean(deferredPrimaryCandidate)))
+  let recoveryPoint: SmartRosterResult | undefined
+  let initialResults: CandidateSimulationResult[]
+  try {
+    initialResults = yield { jobs, ...initialProgress, onComplete: (summary, index) => {
+      initialProgress.onComplete(summary, index)
+      if (!high || !isQualifiedCandidateSimulation(summary) || cache.key(jobs[index]!) !== inputKeys[index] ||
+          recoveryPoint?.score != null && recoveryPoint.score >= summary.simScore) return
+      const candidate = { ...simCandidates[index]!, simScore: summary.simScore, specialOperators: summary.specialOperators }
+      recoveryPoint = structuredClone({ ...result, status: 'draft', score: summary.simScore,
+        workspace: candidate.workspace, calculationReport: summary.calculationReport, specialOperators: summary.specialOperators ?? [],
+        phases: { ...result.phases, simulation: { candidates: [candidate], bestScore: summary.simScore } } })
+      onProgress?.({ phase: 'simulating', phaseProgress: 0, bestScore: summary.simScore,
+        label: '已保留工休合格的完整排班，继续比较候选。', incumbent: structuredClone(recoveryPoint) })
+    } }
+  } catch (error) {
+    if (!recoveryPoint) throw error
+    recoveryPoint.diagnostics.push({ code: 'HIGH_QUALITY_INITIAL_INTERRUPTED',
+      message: '首批仿真中断，已保留同次完成且工休合格的方案。' })
+    return recoveryPoint
+  }
   const simulationResults = [...initialResults]
   if (deferredPrimaryCandidate && !simulationResults.some(isQualifiedCandidateSimulation)) {
     const fallback = deferredPrimaryCandidate, job = simulationJob(fallback.workspace)
@@ -682,6 +751,36 @@ function* smartRosterSteps(
   }
 
   let finalGeneratedBackup: GeneratedBackupDescriptor | undefined
+  if (high) {
+    const baseline = simulationJob(cloneWorkspace(finalWorkspace))
+    const evidence = cache.get(baseline)
+    if (!evidence) {
+      result.diagnostics.push({ code: 'HIGH_QUALITY_ANCHOR_MISSING', message: '完整排班与原仿真输入不一致，未继续搜索。' })
+      return result
+    }
+    const optimized = yield* highQualitySearchSteps({
+      baseline, evidence, alternatives, inventory, entries, userBase: highQualityLockBase(base, baseline.workspace), lockedPositions, lockedOperators,
+      cache, makeJob: simulationJob, allowFreeCombinations: high.allowFreeCombinations === true,
+      enableBackupGeneration: high.enableBackupGeneration === true, enableNeuralRanking: high.enableNeuralRanking === true,
+      maxSimulations: high.highQualityMaxSimulations, timeBudgetMs: high.highQualityTimeBudgetMs,
+      onIncumbent: candidate => {
+        if (!onProgress) return
+        const { summary, evidence } = candidate
+        const incumbent = structuredClone({ ...result, status: 'draft' as const, workspace: candidate.workspace,
+          score: evidence.simScore, calculationReport: evidence.calculationReport, specialOperators: evidence.specialOperators ?? [],
+          phases: { ...result.phases, highQuality: summary } })
+        onProgress({ phase: 'searching', phaseProgress: summary.simulations / Math.max(1, summary.budget),
+          bestScore: evidence.simScore, label: '已保留完整仿真通过的排班，继续搜索。', incumbent })
+      },
+      onProgress: (current, total, bestScore) => onProgress?.({ phase: 'searching', phaseProgress: current / total,
+        currentTrial: current, totalTrials: total, bestScore, label: `高优搜索已比较 ${current}/${total} 份额外方案，按完整工休与产出择优…` }),
+    })
+    finalWorkspace = optimized.workspace
+    finalScore = optimized.evidence.simScore
+    finalGeneratedBackup = optimized.generatedBackup
+    result.phases.highQuality = optimized.summary
+    result.diagnostics.push({ code: 'HIGH_QUALITY_RESULT', message: highQualityMessage(optimized, high, !!retained) })
+  }
   if (options.enableBackupGeneration === true) {
     const plainScore = finalScore
     const phase = (joint: JointBackupSearchResult): NonNullable<SmartRosterResult['phases']['jointBackup']> => ({
@@ -693,7 +792,7 @@ function* smartRosterSteps(
     const joint = yield* jointBackupSearchSteps({
       primaryCandidates: [{ id: 'verified-plain', workspace: finalWorkspace }, ...uniqueCandidates],
       entries, inventory, baseline: { workspace: finalWorkspace, score: finalScore, summary: cache.get(simulationJob(cloneWorkspace(finalWorkspace))) },
-      lockedPositions, lockedOperators, cache, makeJob: simulationJob, maxCandidates: 4,
+      lockedPositions, lockedOperators, cache, makeJob: simulationJob, maxCandidates: 4, batchSize,
       maxSimulations: options.optimizationMaxSimulations, timeBudgetMs: options.optimizationTimeBudgetMs,
       onProgress: (completed, total, bestScore) => onProgress?.({ phase: 'searching', phaseProgress: completed / Math.max(1, total),
         currentTrial: completed, totalTrials: total, bestScore, label: `条件副表联合比较：已完成 ${completed}/${total}，按实际工休与产出保留完整方案…` }),
@@ -714,7 +813,7 @@ function* smartRosterSteps(
           phases: { ...structuredClone(result.phases), jointBackup: phase(incumbent) },
         }
         onProgress({ phase: 'searching', phaseProgress: 0, bestScore: snapshot.score ?? undefined,
-          label: '完整排班已就绪，正在预算内逐份比较条件副表。', incumbent: snapshot })
+          label: '完整排班已就绪，正在预算内比较条件副表。', incumbent: snapshot })
       },
     })
     finalWorkspace = joint.workspace; finalScore = joint.score; finalGeneratedBackup = joint.generatedBackup
@@ -726,7 +825,7 @@ function* smartRosterSteps(
 
   // The exported roster must be the one whose score was evaluated. Never fill or rewrite
   // dormitories/auxiliary seats after simulation; molecular synthesis already prepares them.
-  if (finalWorkspace.compatibility.backupPlans.length && !finalGeneratedBackup) {
+  if (finalWorkspace.compatibility.backupPlans.length && !finalGeneratedBackup && !retained) {
     result.diagnostics.push({ code: 'AUTOMATIC_BACKUP_PLANS_FORBIDDEN', message: '自动生成结果禁止携带副表' })
     return result
   }
@@ -745,6 +844,10 @@ function* smartRosterSteps(
   }
   const finalJob = simulationJob(finalWorkspace, finalGeneratedBackup)
   const cachedFinal = cache.get(finalJob)
+  if (retained && !isQualifiedCandidateSimulation(cachedFinal)) {
+    result.diagnostics.push({ code: 'HIGH_QUALITY_RETAINED_UNVERIFIED', message: '未找到与原有副表一同通过工休及产出校验的方案，保留当前工作区。' })
+    return result
+  }
   if (finalGeneratedBackup && !isQualifiedCandidateSimulation(cachedFinal)) {
     result.workspace = finalWorkspace
     result.diagnostics.push({ code: 'GENERATED_BACKUP_RESULT_UNVERIFIED', message: '最终条件副表配置与已完成的演算输入不一致，未采用该结果。' })

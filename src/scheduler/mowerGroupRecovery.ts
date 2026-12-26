@@ -1,4 +1,5 @@
 import {mowerDormCandidateMood,mowerSchedulingMoodObservation} from './mowerAlphaCandidates'
+import {mowerForcedWorkGroups,mowerForcedWorkReturn} from './mowerBackupGroupTasks'
 import {type MowerOperatorState} from './mowerOperatorState'
 import type {MowerSchedulingData} from './mowerSchedulingData'
 import {toMowerMicros,roundMowerMicros,MowerTask,MOWER_TASK_TYPES as T} from './mowerTaskQueue'
@@ -19,7 +20,7 @@ export function mowerObservedRecoveryDeadline(data:MowerSchedulingData,op:MowerO
 }
 /** Work primaries participating in group recovery, excluding standby and personal rest. */
 export function mowerGroupRecoveryWorkers(data:MowerSchedulingData,group:string):MowerOperatorState[]{
- return data.shiftGroupMembers(group).map(name=>data.operators[name]!).filter(op=>op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&!op.independentRest&&!data.canStandby(op)&&(op.isResting()||!op.currentRoom))
+ return data.shiftGroupMembers(group).map(name=>data.operators[name]!).filter(op=>op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&!op.independentRest&&(!op.shiftGroup||op.shiftGroup===group)&&!data.canStandby(op)&&(op.isResting()||!op.currentRoom))
 }
 function completedAt(data:MowerSchedulingData,op:MowerOperatorState):number|undefined {
  if(mowerRecoveryMoodComplete(data,op)||!op.currentRoom&&!op.moodIsPrediction&&data.restMoodComplete(op.name))return data.nowMicros
@@ -27,7 +28,7 @@ function completedAt(data:MowerSchedulingData,op:MowerOperatorState):number|unde
 }
 /** The extra-wait cap limits only the gap wait; explicit full recovery remains binding. */
 export function mowerGroupRecoveryDeadline(data:MowerSchedulingData,group:string):{requiredNames:string[];timeMicros:number|undefined}{
- const workers=mowerGroupRecoveryWorkers(data,group),gapWorkers=workers.filter(op=>!op.multiGroup)
+ const workers=mowerGroupRecoveryWorkers(data,group),gapWorkers=workers.filter(op=>data.isGroupShiftAnchor(op))
  if(data.groupMoodGapExclusions.includes(group)){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
  else if(data.groupRecoveryFullMembers[group])data.groupRecoveryFullMembers[group]=gapWorkers.filter(op=>op.isResting()||data.groupRecoveryFullMembers[group]!.includes(op.name)).map(op=>op.name)
  if(data.groupRestInFullOnMoodGap&&!data.groupMoodGapExclusions.includes(group)&&!data.groupRecoveryFullMembers[group]){
@@ -101,9 +102,11 @@ export function splitMowerRecoveryTask(data:MowerSchedulingData,task:MowerTask,p
 
 export function mowerUnfinishedReturnMembers(data:MowerSchedulingData,task:MowerTask,options:MowerTaskSchedulingOptions={}):Set<string>{
  const required=new Set<string>()
+ const working=mowerForcedWorkGroups(data)
  for(const [room,row] of Object.entries(task.plan))if(!room.startsWith('dorm'))row.forEach((name,index)=>{
   if(task.backupExplicitSlots.has(room+'\0'+index))return
   const op=data.operators[name];if(!op||op.room!==room||op.index!==index||op.currentRoom!==''&&!op.isResting())return
+  if(working.size&&mowerForcedWorkReturn(data,name,working))return
   if(op.restInFull&&!op.workaholic)required.add(name)
   if(op.group)for(const member of mowerGroupRecoveryDeadline(data,op.group).requiredNames)required.add(member)
  })

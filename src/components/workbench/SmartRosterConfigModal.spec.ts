@@ -213,6 +213,74 @@ describe('SmartRosterConfigModal.vue', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('keeps high-quality search opt-in and discards unsaved changes on cancel', async () => {
+    const saved = JSON.stringify({ seed: 17, enableHighQualitySearch: 'true', enableNeuralRanking: 1 })
+    localStorage.setItem(STORAGE_KEY_SMART_ROSTER, saved)
+    const wrapper = mountModal()
+    try {
+      const toggle = wrapper.get<HTMLInputElement>('#enable-high-quality-search')
+      expect(toggle.element.checked).toBe(false)
+      expect(wrapper.find('#enable-neural-ranking').exists()).toBe(false)
+      await toggle.setValue(true)
+      expect(wrapper.get<HTMLInputElement>('#enable-neural-ranking').element.checked).toBe(false)
+      expect(wrapper.get<HTMLInputElement>('#high-quality-max-simulations').element.value).toBe('24')
+      expect(wrapper.get<HTMLInputElement>('#high-quality-time-budget-seconds').element.value).toBe('180')
+      expect(wrapper.text()).toContain('每批最多 4 个方案')
+      expect(wrapper.text()).toContain('到时完成当前批次后停止')
+      expect(wrapper.get('[data-test="neural-ranking-description"]').text()).toMatch(/本地.*不上传数据.*完整仿真/)
+      await wrapper.get('#enable-neural-ranking').setValue(true)
+      await wrapper.get('[data-test="cancel-btn"]').trigger('click')
+      expect(wrapper.emitted('confirm')).toBeUndefined()
+      expect(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)).toBe(saved)
+    } finally { wrapper.unmount() }
+  })
+
+  it('isolates high-quality requests while retaining saved settings for both modes', async () => {
+    const legacy = { enableMainOptimization: true, fastScreening: true, enableDeepSearch: true,
+      optimizationMaxSimulations: 8, optimizationTimeBudgetMs: 61000 }
+    localStorage.setItem(STORAGE_KEY_SMART_ROSTER, JSON.stringify(legacy))
+    const highQuality = { enableHighQualitySearch: true, enableNeuralRanking: true,
+      highQualityMaxSimulations: 96, highQualityTimeBudgetMs: 1800000 }
+    const wrapper = mountModal()
+    try {
+      await wrapper.get('#enable-high-quality-search').setValue(true)
+      for (const id of ['fast-screening', 'enable-main-optimization', 'enable-deep-search',
+        'optimization-max-simulations', 'optimization-time-budget-seconds']) {
+        expect(wrapper.find('#' + id).exists()).toBe(false)
+      }
+      await wrapper.get('#enable-neural-ranking').setValue(true)
+      await wrapper.get('#enable-backup-generation').setValue(true)
+      expect(wrapper.get<HTMLInputElement>('#allow-free-combinations').element.disabled).toBe(false)
+      await wrapper.get('#allow-free-combinations').setValue(true)
+      await wrapper.get('#high-quality-max-simulations').setValue(120)
+      await wrapper.get('#high-quality-time-budget-seconds').setValue(2000)
+      await wrapper.get('[data-test="confirm-btn"]').trigger('click')
+      const request = wrapper.emitted('confirm')?.[0]?.[0]
+      expect(request).toMatchObject({ ...highQuality, enableDeepSearch: false, enableMainOptimization: false,
+        allowFreeCombinations: true, enableBackupGeneration: true })
+      expect(request).not.toHaveProperty('fastScreening')
+      expect(request).not.toHaveProperty('optimizationMaxSimulations')
+      expect(request).not.toHaveProperty('optimizationTimeBudgetMs')
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)!)).toMatchObject({ ...highQuality, ...legacy })
+    } finally { wrapper.unmount() }
+
+    const restored = mountModal()
+    try {
+      expect(restored.get<HTMLInputElement>('#enable-neural-ranking').element.checked).toBe(true)
+      expect(restored.get<HTMLInputElement>('#high-quality-time-budget-seconds').element.value).toBe('1800')
+      await restored.get('#enable-high-quality-search').setValue(false)
+      await restored.get('#enable-backup-generation').setValue(false)
+      expect(restored.get<HTMLInputElement>('#optimization-max-simulations').element.value).toBe('8')
+      await restored.get('[data-test="confirm-btn"]').trigger('click')
+      const request = restored.emitted('confirm')?.[0]?.[0]
+      expect(request).toMatchObject(legacy)
+      expect(request).not.toHaveProperty('enableNeuralRanking')
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)!)).toMatchObject({
+        ...highQuality, enableHighQualitySearch: false,
+      })
+    } finally { restored.unmount() }
+  })
+
   it('offers conditional backup comparison as an independent experiment defaulting off', () => {
     const wrapper = mountModal()
     try {

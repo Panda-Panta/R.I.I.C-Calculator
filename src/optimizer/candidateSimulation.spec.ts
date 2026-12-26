@@ -104,17 +104,27 @@ describe('explicit generated backup simulation mode', () => {
     expect(Object.keys(result.quality!).sort()).toEqual(['eligible', 'issues', 'ordinaryExhaustedHours', 'pendingDeferrals', 'strict'])
     expect(result).not.toHaveProperty('report')
     expect(result.quality).not.toHaveProperty('operators')
+    expect(result.recoveryHints).toBeUndefined()
     expect(run).toHaveBeenCalledOnce()
+    complete.shiftDeferrals.push({ key: 'group:resolved', operatorIds: ['char_237_gravel'], blockedAt: .2, resolvedAt: .6 })
+    complete.diagnostics.push({ code: 'PEPE_DRONE_UNVERIFIED', message: 'test' })
+    const hints = simulateCandidate({ ...input, collectRecoveryHints: true })
+    expect(hints.recoveryHints).toEqual({ deferred: [['char_237_gravel']], fatigued: ['char_237_gravel'], unverifiedPepe: true })
+    expect(hints.simScore).toBe(result.simScore)
+    expect(isQualifiedCandidateSimulation(hints)).toBe(false)
+    expect(run).toHaveBeenCalledTimes(2)
   })
 
   it('checks the actual job window even when a bridge report labels a shorter window complete', () => {
     const input = job(); delete input.generatedBackup
     input.options.sampleHours = 72; input.options.warmupHours = 24
+    input.collectRecoveryHints = true
     vi.spyOn(bridge, 'runScheduleSimulationBridge').mockReturnValue({ report: report() })
     const result = simulateCandidate(input)
     expect(result.completed).toBe(true)
     expect(result.quality?.eligible).toBe(false)
     expect(result.quality?.issues).toContain('采样或预热窗口未完整覆盖实际请求')
+    expect(result.recoveryHints).toBeUndefined()
   })
 
   it('keeps partial windows, fatigue, bad ledgers and condition failures ineligible in generated mode', () => {

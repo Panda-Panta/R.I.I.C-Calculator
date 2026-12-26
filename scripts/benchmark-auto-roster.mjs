@@ -203,7 +203,7 @@ parentPort.on('message', job => {
         lastProgressAt = performance.now()
       }
       lastPhase = progress.phase
-    })
+    }, args.concurrency)
   } catch (error) {
     failure = error
     record({ kind: 'error', message: error.stack ?? String(error) })

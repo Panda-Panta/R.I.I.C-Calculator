@@ -4,6 +4,15 @@ import { simulateMoraleTimeline } from '../test/helpers/moraleTimeline'
 
 const rates = { workRate: () => 1, recoveryRate: () => 2 }
 describe('event roster runtime', () => {
+  it('isolates caller inputs, preserves candidate enrollment order and still rejects duplicate primaries', () => {
+    const a = { id: 'a', roomId: 'r', primary: 'A', candidates: ['B', 'C'] }
+    const b = { id: 'b', roomId: 'r', primary: 'B', candidates: ['C'] }
+    const state = createRosterRuntime({positions: [a, b], beds: []})
+    expect(Object.keys(state.morale)).toEqual(['A', 'B', 'C'])
+    state.config.positions[0]!.candidates.pop()
+    expect(a.candidates).toEqual(['B', 'C'])
+    expect(() => createRosterRuntime({positions: [a, {...b, primary: 'A'}], beds: []})).toThrow('Duplicate roster occupancy')
+  })
   it('restarts integration after charging and consumption-rate changes', () => {
     const s = createRosterRuntime({ positions: [{ id: 'a', roomId: 'r', primary: 'A', candidates: [] }], beds: [], initialMorale: { A: 20 } })
     advanceRoster(s, 1, rates)

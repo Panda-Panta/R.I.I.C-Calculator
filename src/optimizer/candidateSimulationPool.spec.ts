@@ -48,6 +48,11 @@ describe('bounded candidate CPU workers', () => {
       workers[0]!.finish(2); workers[1]!.finish(3)
       expect((await second).map(r => r.simScore)).toEqual([2, 3])
       expect(workers.map(w => w.jobs.length)).toEqual([2, 2])
+      const followup = pool.run(jobs.slice(4))
+      expect(workers.map(w => w.jobs.length)).toEqual([3, 2])
+      expect(workers[0]!.jobs[2]).toBe(jobs[4])
+      workers[0]!.finish(4)
+      expect((await followup).map(r => r.simScore)).toEqual([4])
     } finally { pool.dispose() }
     expect(workers.every(w => w.terminated)).toBe(true)
   })

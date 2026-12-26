@@ -4,6 +4,8 @@ import { createDefaultWorkspace } from '../workbench/defaults'
 import { compileRosterSchedule } from './compileRosterSchedule'
 import { compiledScheduleToRuntimeConfig, createRosterRuntime } from './rosterRuntime'
 import { createBackupPlanController } from './backupPlans'
+import { validateMowerRosterRules } from '../domain/mowerRosterRules'
+import { simulateSchedule } from '../simulator/scheduleSimulation'
 import { getMowerSourceRuntime } from './mowerSourceRuntime'
 import { MowerTask, MOWER_TASK_TYPES as T } from './mowerTaskQueue'
 
@@ -26,6 +28,58 @@ function setup(overrides: Record<string, unknown>[] = [], alpha = true, configur
   const state = createRosterRuntime(config), controller = createBackupPlanController(schedule, state)
   return { workspace, state, controller }
 }
+
+describe('effective runner assignment across backups', () => {
+  it('drops only obsolete estimates when orders switch rooms, including on exit', () => {
+    const { state } = setup([], true, workspace => {
+      workspace.mainPlan.facilities.room_1_1.slots[0]!.replacements = ['香草']
+      workspace.mainPlan.facilities.room_1_2.slots[0]!.replacements = ['砾']
+      workspace.compatibility.backupPlans = [
+        { trigger: 'False', plan: overlay('芬') },
+        { trigger: 'False', plan: { room_1_2: { plans: [{ agent: '阿罗玛', replacement: ['佩佩', '砾'] }] } } },
+      ]
+    })
+    const source = getMowerSourceRuntime(state)
+    const activate = (...active: boolean[]) => state.mowerShiftModel!.activate(active)
+    activate(true, false)
+    expect(Object.keys(source.data.runOrderRooms)).toEqual(['room_1_1'])
+    const order = new MowerTask({ type: T.RUN_ORDER, metadata: 'room_1_1' })
+    const refresh = new MowerTask({ type: T.REFRESH_TIME, metadata: 'room_1_1' })
+    const executing = new MowerTask({ type: T.RUN_ORDER, metadata: 'room_1_1', plan: { room_1_1: ['芬'] } })
+    source.queue.tasks.push(order, refresh, executing)
+    activate(true, true)
+    expect(source.queue.tasks).toContain(order)
+    const other = new MowerTask({ type: T.RUN_ORDER, metadata: 'room_1_2' })
+    source.queue.tasks.push(other)
+    const preview = state.mowerShiftModel!.swap(source.data, [false, true])
+    expect(Object.keys(preview.runOrderRooms)).toEqual(['room_1_2'])
+    expect(source.queue.tasks).toContain(refresh)
+    activate(false, true)
+    expect(Object.keys(source.data.runOrderRooms)).toEqual(['room_1_2'])
+    expect(source.queue.tasks).not.toContain(order)
+    expect(source.queue.tasks).not.toContain(refresh)
+    expect(source.queue.tasks).toContain(other)
+    expect(source.queue.tasks).toContain(executing)
+    activate(false, false)
+    expect(source.data.runOrderRooms).toEqual({})
+    expect(source.queue.tasks).not.toContain(other)
+  })
+
+  it('accepts a grouped central U-Official cover across a settings-only backup until reserved for trade', () => {
+    const ws = createDefaultWorkspace()
+    ws.mainPlan.facilities.central.slots = [{ occupant: { kind: 'operator', operatorId: '芬' }, groupId: '甲', replacements: ['U-Official'] }]
+    ws.mainPlan.facilities.dormitory_1.slots = Array.from({length: 5}, () => ({ occupant: { kind: 'free' }, groupId: null, replacements: [] }))
+    ws.compatibility.backupPlans = [{ trigger: 'True', conf: { free_room: true } }]
+    expect(validateMowerRosterRules(ws)).toEqual([])
+    const id = resolveOperatorCharId('芬')
+    const schedule = compileRosterSchedule(ws, { operatorMorale: { [id]: 1 } })
+    const report = simulateSchedule(schedule, { schedulingModel: 'mower-alpha', sampleHours: .05 })
+    expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
+    expect(report.events.filter(e => e.type === 'shift-off').map(e => e.operators)).toEqual([[id]])
+    ws.mainPlan.facilities.room_3_1.slots = [{ occupant: { kind: 'operator', operatorId: '砾' }, groupId: null, replacements: ['香草', resolveOperatorCharId('U-Official')] }]
+    expect(validateMowerRosterRules(ws).some(issue => issue.message.includes('替班名单不能覆盖'))).toBe(true)
+  })
+})
 
 describe('maintenance-primary ideal run-order pause', () => {
   it.each([false, true])('pauses every trade room on entry and restores effective candidates on exit, alpha=%s', alpha => {

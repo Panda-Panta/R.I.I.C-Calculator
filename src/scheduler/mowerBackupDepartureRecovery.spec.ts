@@ -1,3 +1,4 @@
+import {preserveMowerBackupReplacements} from './mowerBackupReplacements'
 import {completeMowerBackupDepartureRecovery,mowerCoveredRecoveryPending,MowerBackupRecoveryBlocked} from './mowerBackupDepartureRecovery'
 import {describe,it,expect} from 'vitest'
 import {MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
@@ -23,6 +24,22 @@ function fixture(beds=2){
  return {data,model,task,queue}
 }
 describe('backup departure recovery completion',()=>{
+ it('keeps a non-trade U-Official cover eligible for explicit departure and subsequent recovery',()=>{
+  const {data}=fixture(),name='U-Official'
+  data.operators.A!.replacement=[name]
+  data.operators[name]=new MowerOperatorState({name,mood:24,timeStampMicros:0})
+  const plan={central:[name]}
+  data.backupExplicitTasks=[plan]
+  const covered=projectMowerArrangements(data,[plan])
+  covered.groupShiftState.g=true
+  expect(mowerCoveredRecoveryPending(covered,covered.operators.A!)).toBe(true)
+  const result=completeMowerBackupDepartureRecovery(data,plan,new Set(['central\0'+0]))
+  expect(result?.dormitory_1).toContain('A')
+  data.operators.A!.setProjectedPosition('dormitory_1',1)
+  const retained:MowerTaskPlan={}
+  expect(preserveMowerBackupReplacements(data,retained,[['central',0]],data.dorms)).toBe(true)
+  expect(retained.central).toEqual([name])
+ })
  it('completes a self-deactivating explicit departure with a bed without departing the untouched peer',()=>{
   const {data,model,task,queue}=fixture()
   prepareMowerShiftCycle(data,task,queue,model)

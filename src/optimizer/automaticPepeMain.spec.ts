@@ -43,6 +43,23 @@ it.each(['molecular', 'fallback'] as const)('does not select physical Pepe over 
   expect(base).toEqual(before)
 })
 
+it.each(['molecular', 'fallback'] as const)('does not assign Closure to an unfilled control seat in %s generation', mode => {
+  const base = baseWorkspace()
+  const { central, room_3_1: trade } = base.mainPlan.facilities
+  trade.level = 0
+  trade.slots = []
+  central.level = 5
+  const fixed = ['阿米娅', '陈', '临光', '杜宾']
+  central.slots = fixed.map(name => ({ occupant: { kind: 'operator', operatorId: id(name) }, groupId: null, replacements: [] }))
+  central.slots.push({ occupant: { kind: 'empty' }, groupId: null, replacements: [id('芬')] })
+  const locked = new Set(fixed.map((_, index) => `central:${index}`))
+  const roster = [...fixed, '芬', 'Lancet-2', '可露希尔'].map(operator => ({ operator, elitePhase: 0, level: 1 }))
+  const owned = compileOperatorInventory(roster)
+  expect(owned.valid).toBe(true)
+  if (mode === 'molecular') expect(generateMolecularCandidates(base, roster, owned, { branchCount: 1, lockedPositions: locked })).toEqual([])
+  else expect(buildSingletonFallback(base, owned, locked)).toBeNull()
+})
+
 it.each(['molecular', 'fallback'] as const)('preserves an existing locked Pepe main in %s generation', mode => {
   const base = baseWorkspace(true), before = structuredClone(base), locked = new Set(['room_3_1:0'])
   const candidate = mode === 'molecular'

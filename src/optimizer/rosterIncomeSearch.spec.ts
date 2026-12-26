@@ -47,8 +47,12 @@ describe('bounded ordinary backup income search',()=>{
   w.mainPlan.facilities.room_1_1.slots[0]!.replacements=['芬'];w.mainPlan.facilities.room_1_1.slots[0]!.metadata={custom:true}
   expect(ordinaryBackupNeighbors(w,allOwned,2)).toEqual([])
   delete w.mainPlan.facilities.room_1_1.slots[0]!.metadata
-  w.mainPlan.facilities.dormitory_1.slots[1]!.occupant={kind:'operator',operatorId:id('菲亚梅塔')}
-  w.mainPlan.facilities.dormitory_1.slots[1]!.replacements=['调香师']
+  w.mainPlan.facilities.dormitory_1.slots[0]!.occupant={kind:'operator',operatorId:id('菲亚梅塔')}
+  w.mainPlan.facilities.dormitory_1.slots[0]!.replacements=['调香师']
+  expect(ordinaryBackupNeighbors(w,owned(['砾','芬','调香师','雪猎','菲亚梅塔']),2)).toEqual([])
+  // A Fiammetta target must itself hold another primary slot.
+  w.mainPlan.facilities.dormitory_1.slots[1]!.occupant={kind:'operator',operatorId:id('调香师')}
+  w.mainPlan.facilities.dormitory_1.slots[2]!.occupant={kind:'free'}
   const neighbors=ordinaryBackupNeighbors(w,owned(['砾','芬','调香师','雪猎','菲亚梅塔']),2)
   expect(neighbors).toHaveLength(1)
   expect(neighbors[0]!.workspace.mainPlan.facilities.room_1_1.slots[0]!.replacements).toEqual([id('雪猎')])
@@ -114,7 +118,7 @@ describe('bounded ordinary backup income search',()=>{
   const w=simple();w.mainPlan.conf.workaholic=['砾']
   expect(ordinaryBackupNeighbors(w,allOwned,2)).toEqual([])
   w.mainPlan.conf.workaholic=[]
-  w.mainPlan.facilities.dormitory_1.slots[1]!.occupant={kind:'operator',operatorId:id('菲亚梅塔')}
+  w.mainPlan.facilities.dormitory_1.slots[0]!.occupant={kind:'operator',operatorId:id('菲亚梅塔')}
   w.mainPlan.facilities.dormitory_1.slots[1]!.replacements=['砾']
   expect(ordinaryBackupNeighbors(w,allOwned,2)).toEqual([])
  })

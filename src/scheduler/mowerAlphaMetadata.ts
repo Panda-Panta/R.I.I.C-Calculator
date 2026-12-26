@@ -562,7 +562,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
   if(!bed.name)return
   const op=dataOps[bed.name]
   if(!op||(!isGroupDorm&&!data.effectiveFreeSlot(bed))||(hasNames&&names!.has(op.name))||(hasGroups&&groups!.has(op.group))||(hasSlots&&slots!.has(alphaPosition(bed.position[0],bed.position[1]))))return
-  if(!waitingForActualGroup(op.name)&&(!op.multiGroup||op.independentRest)&&(!op.group||data.isGroupShiftAnchor(op)||op.isHigh()&&!op.workaholic&&!op.room.startsWith('dorm')&&data.groupRecoveryFullMembers[op.group]?.includes(op.name))){
+  if(!waitingForActualGroup(op.name)&&(op.hasNormalShift||op.independentRest)&&(!op.group||data.isGroupShiftAnchor(op)||op.isHigh()&&!op.workaholic&&!op.room.startsWith('dorm')&&data.groupRecoveryFullMembers[op.group]?.includes(op.name))){
    let list=grouped.get(op.group)
    if(!list){list=[];grouped.set(op.group,list)}
    list.push(bed)
@@ -584,7 +584,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
   priority.length=0;ordinary.length=0;fallback.length=0
   for(let i=0;i<beds.length;i++){
    const b=beds[i]!,op=dataOps[b.name]!
-   if((op.multiGroup&&!op.independentRest)||!op.isHigh())continue
+   if((!op.hasNormalShift&&!op.independentRest)||!op.isHigh())continue
    if(op.restingPriority==='high')priority.push(b)
    if(op.restingPriority!=='standby')ordinary.push(b)
    if(!(group&&data.canStandby(op)))fallback.push(b)
@@ -644,7 +644,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
  const opList=data.operatorList(),busyResting=data.busyRestingNames,hasBusyResting=busyResting.size>0
  for(let i=0;i<opList.length;i++){
   const op=opList[i]!
-  if(op.currentRoom||!op.isHigh()||(op.room.charCodeAt(0)===100&&op.room.startsWith('dorm'))||(op.group&&data.canStandby(op))||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length))||waitingForActualGroup(op.name))continue
+  if(op.currentRoom||!op.isHigh()||(op.room.charCodeAt(0)===100&&op.room.startsWith('dorm'))||(op.group&&data.canStandby(op))||(!op.hasNormalShift&&(!op.independentRest||mowerRestingBindingGroups(data,op).length))||waitingForActualGroup(op.name))continue
   const recovery=op.group?getGroupRecovery(op.group):undefined
   const strict=!!recovery?.requiredNames.length||recovery?.timeMicros!==undefined
   const recoveredPrimaryGroup=!!op.group&&data.groupRestInFullOnMoodGap&&data.groupIsResting(op.group)&&hasObservedFullMood(op)&&!op.moodIsPrediction
@@ -671,7 +671,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    let allReady=true
    for(let j=0;j<members.length;j++){
     const o=dataOps[members[j]!]!
-    if(o.multiGroup||o.room.startsWith('dorm')||o.workaholic||(o.group&&data.canStandby(o)))continue
+    if(!o.hasNormalShift||o.shiftGroup&&o.shiftGroup!==op.group||o.room.startsWith('dorm')||o.workaholic||(o.group&&data.canStandby(o)))continue
     if(!(!o.currentRoom&&(data.canStandby(o)||hasRestingMood(o,now)&&o.currentMood(now)>=o.upperLimit))){allReady=false;break}
    }
    if(!allReady)continue

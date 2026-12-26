@@ -10,6 +10,7 @@ import {compileOperatorInventory,type OwnedOperatorInput} from '../domain/operat
 import type {SimulationAssumptions} from '../scheduler/types'
 import type {ScheduleSimulationOptions} from '../simulator/scheduleSimulation'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
+import { addsPhysicalMowerRunner } from '../domain/shiftRunPolicy'
 import type {RosterWorkspace} from '../domain/roster'
 import {simulateCandidate,type CandidateSimulationBatch,type CandidateSimulationResult,type CandidateBatchExecutor} from './candidateSimulation'
 import {validatePhysicalRoster} from './rosterDraft'
@@ -206,12 +207,11 @@ export function* rosterIncomeSearchSteps(request:IncomeSearchRequest,onProgress?
    const neighbor=stream[index]
    if(neighbor&&!neighbor.move.positions.some(key=>locked.has(key))){
     if(inventory){
-     const addsPhysicalPepe=Object.values(neighbor.workspace.mainPlan.facilities).some(room=>room.type==='trading'&&room.slots.some((slot,index)=>{
-      const previous=parent.workspace.mainPlan.facilities[room.roomId].slots[index]?.occupant
-      return slot.occupant.kind==='operator'&&resolveId(slot.occupant.operatorId)===resolveId('佩佩')&&
-       (previous?.kind!=='operator'||resolveId(previous.operatorId)!==resolveId('佩佩'))
-     }))
-     if(addsPhysicalPepe)continue
+     // Only automatic tuning creates Mower staffing. Retain imported seats and
+     // references while preventing a new physical main or non-trade relief.
+     const addsPhysicalRunner=Object.values(neighbor.workspace.mainPlan.facilities).some(room=>room.slots.some((slot,index)=>
+      addsPhysicalMowerRunner(parent.workspace.mainPlan.facilities[room.roomId].slots[index],slot,room.type)))
+     if(addsPhysicalRunner)continue
      neighbor.workspace.productionWeights=normalizeProductionWeights(settings.options.productionWeights)
      if(!configureRunOrder(neighbor.workspace,inventory)||validatePhysicalRoster(neighbor.workspace).length)continue
     }

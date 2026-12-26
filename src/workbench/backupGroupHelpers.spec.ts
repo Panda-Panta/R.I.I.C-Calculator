@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { reactive, toRaw } from 'vue'
 import { createDefaultWorkspace } from './defaults'
 import { exportMowerJson, importMowerJson } from './compat/mowerJson'
-import { addBackupGroup, backupGroupsForEditor, moveBackupGroup, removeBackupGroup, updateBackupGroup, normalizeBackupMembership } from './backupGroupHelpers'
+import { addBackupGroup, backupGroupsForEditor, moveBackupGroup, removeBackupGroup, updateBackupGroup, normalizeBackupMembership, setBackupGroupExclusions } from './backupGroupHelpers'
 
 describe('backup group editing preserves imported documents', () => {
   it('does not materialize defaults while reading an old plan', () => {
     const workspace = createDefaultWorkspace(), before = JSON.stringify(workspace)
-    expect(backupGroupsForEditor(workspace)).toEqual([{ id: 'default', name: '默认分组', trigger: undefined }])
+    expect(backupGroupsForEditor(workspace)).toEqual([{ id: 'default', name: '默认分组', trigger: undefined, exclusive_with: [] }])
     expect(JSON.stringify(workspace)).toBe(before)
     removeBackupGroup(workspace, 'default')
     expect(JSON.stringify(workspace)).toBe(before)
@@ -43,14 +43,43 @@ describe('backup group editing preserves imported documents', () => {
     const workspace = createDefaultWorkspace()
     workspace.compatibility.unrecognizedFields.backup_groups = [{ id: 'group_1', name: 'Existing', trigger: 'True' }]
     expect(addBackupGroup(workspace)).toBe('group_2')
-    expect(backupGroupsForEditor(workspace)[2]).toMatchObject({ id: 'group_2', trigger: 'False' })
+    expect(backupGroupsForEditor(workspace)[2]).toMatchObject({ id: 'group_2', trigger: 'False', exclusive_with: [] })
+    expect(JSON.parse(exportMowerJson(workspace)).backup_groups[1]).toMatchObject({
+      id: 'group_2', trigger: { left: 'False', operator: '', right: '' }, exclusive_with: [],
+    })
     updateBackupGroup(workspace, 'default', { name: '兜底', trigger: 'False' })
     const before = JSON.stringify(workspace)
     moveBackupGroup(workspace, 'default', 1)
     removeBackupGroup(workspace, 'default')
     expect(JSON.stringify(workspace)).toBe(before)
-    expect(backupGroupsForEditor(workspace)[0]).toEqual({ id: 'default', name: '兜底', trigger: undefined })
+    expect(backupGroupsForEditor(workspace)[0]).toEqual({ id: 'default', name: '兜底', trigger: undefined, exclusive_with: [] })
     expect(() => updateBackupGroup(workspace, 'group_1', { name: '  ' })).toThrow('分组名称不能为空')
+  })
+
+  it('edits both ends of an exclusion without enabling legacy groups or dropping their other exclusions', () => {
+    const workspace = createDefaultWorkspace()
+    const original = [
+      { id: 'a', name: 'A', extension: 42 },
+      { id: 'b', name: 'B', trigger: { left: 'True' } },
+      { id: 'c', name: 'C', trigger: { left: 'False' } },
+      { id: 'd', name: 'D', exclusive_with: ['a'], extra: [1] },
+    ]
+    workspace.compatibility.unrecognizedFields.backup_groups = structuredClone(original)
+    expect(backupGroupsForEditor(workspace)[1]?.exclusive_with).toEqual(['b', 'c', 'd'])
+    setBackupGroupExclusions(workspace, 'a', ['b', 'c', 'd'])
+    expect(workspace.compatibility.unrecognizedFields.backup_groups).toEqual(original)
+    setBackupGroupExclusions(workspace, 'a', ['c'])
+    expect(JSON.parse(exportMowerJson(workspace)).backup_groups).toEqual([
+      { ...original[0], trigger: {}, exclusive_with: ['c'] },
+      { ...original[1], exclusive_with: ['c'] },
+      original[2],
+      { ...original[3], exclusive_with: [] },
+    ])
+    setBackupGroupExclusions(workspace, 'd', ['b'])
+    expect(backupGroupsForEditor(workspace).map(group => group.exclusive_with)).toEqual([[], ['c'], ['c', 'd'], ['a', 'b'], ['b']])
+    removeBackupGroup(workspace, 'b')
+    expect(backupGroupsForEditor(workspace).map(group => group.exclusive_with)).toEqual([[], ['c'], ['a'], []])
+    expect(JSON.parse(exportMowerJson(workspace)).backup_groups[2]).toEqual({ ...original[3], exclusive_with: [] })
   })
 
   it('does not replace malformed imported groups when attempting an edit', () => {

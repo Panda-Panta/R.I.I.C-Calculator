@@ -316,6 +316,20 @@ describe('joint main and one conditional production backup generation', () => {
     expect(result.candidates.map(candidate => [candidate.mainId, candidate.overlayId])).toEqual([['B', 'A']])
   })
 
+  it.each(['conflicting', 'unknown'])('prefers a single observer when one AND absence state is %s', scenario => {
+    const mains = withObserverRelief(pair()), first = crewKey(mains[0]!.workspace)
+    const both: GeneratedBackupTrigger = { activeWhen: 'all-present', observers: observers.map(name => ({
+      operatorId: id(name), roomId: 'central', requirePositiveMood: true,
+    })) }
+    vi.spyOn(production, 'productionWorkspaceHourlyScore').mockImplementation(workspace => {
+      const second = workspace.mainPlan.facilities.central.slots[1]!.occupant
+      if (scenario === 'unknown' && second.kind === 'operator' && second.operatorId === id('红豆')) return undefined
+      return crewKey(workspace) === first ? (observerPresent(workspace) ? 10 : 4) : 7
+    })
+    const result = generateJointBackupCandidates(mains, inventory(), { triggers: [both, trigger()], maxCandidates: 1 })
+    expect(result.candidates[0]).toMatchObject({ mainId: 'B', overlayId: 'A', generatedBackup: { trigger: trigger() } })
+  })
+
   it('reverses the preferred endpoints for the complementary predicate and avoids duplicate state policies', () => {
     const mains = withObserverRelief(pair())
     const scores = new Map(mains.map((main, index) => [crewKey(main.workspace), [[10, 4], [6, 9]][index]!]))

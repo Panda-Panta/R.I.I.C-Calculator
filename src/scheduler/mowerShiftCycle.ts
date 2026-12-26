@@ -1,5 +1,5 @@
 import {mowerExhaustTaskSignatures,invalidateMowerExhaustTasks,type MowerExhaustRoomContext} from './mowerExhaustReservations'
-import type {BackupSelection} from './backupGroups'
+import {sameBackupGroups,type BackupSelection,type BackupGroupState} from './backupGroups'
 import {suppressMowerRetainedArrangements} from './mowerRetainedRecovery'
 import {completeMowerBackupDepartureRecovery} from './mowerBackupDepartureRecovery'
 import {mowerExhaustGroups} from './mowerExhaustPolicy'
@@ -8,6 +8,7 @@ import {inheritMowerBackupRefreshRules} from './mowerBackupRefresh'
 import {normalizeMowerSharedArrangement,mowerArrangementGroupTransitions,commitMowerGroupShifts} from './mowerSharedGroups'
 // Complete in-memory arrangement replay, Mower alpha b2d9ac8 (MIT).
 import type {MowerSchedulingData} from './mowerSchedulingData'
+import {mowerForcedWorkGroups} from './mowerBackupGroupTasks'
 import type {MowerBackupGroupTask} from '../domain/mowerBackupGroupTasks'
 import {MowerShiftPreviewError} from './mowerNativeErrors'
 import {mowerAlphaFillPlan,mowerDormTaskReservations} from './mowerAlphaCandidates'
@@ -182,7 +183,7 @@ export interface MowerShiftModel {
  nextIdleConditionWakeMicros?(data:MowerSchedulingData):number|undefined
  select?(data:MowerSchedulingData):BackupSelection
  evaluate(data:MowerSchedulingData):boolean[]
- swap(data:MowerSchedulingData,conditions:boolean[],groupId?:string):MowerSchedulingData
+ swap(data:MowerSchedulingData,conditions:boolean[],groupId?:BackupGroupState):MowerSchedulingData
  transition(previous:MowerSchedulingData,next:MowerSchedulingData,original:boolean[],conditions:boolean[],previousRecovery?:MowerSchedulingData,pendingTasks?:MowerTask[]):MowerTaskPlan
  activate(conditions:boolean[],task?:MowerTask):void
 }
@@ -344,7 +345,7 @@ function filterExhaustedOrdinaryIntent(data:MowerSchedulingData,rules:MowerSched
  let blocked:Set<string>|undefined,blockedGroups:Set<string>|undefined
  for(let i=0;i<reqNames.length;i++){
   const name=reqNames[i]!,op=rules.operators[name]
-  if(!op||(op.multiGroup&&!op.independentRest)||(!op.exhaustRequire&&!exhausted.has(op.group)))continue
+  if(!op||(!op.hasNormalShift&&!op.independentRest)||(!op.exhaustRequire&&!exhausted.has(op.group)))continue
   const members=op.group?data.shiftGroupMembersReadonly(op.group):[name]
   let isExplicit=false
   if(hasExplicit){
@@ -441,7 +442,10 @@ export function prepareMowerShiftBackup(data:MowerSchedulingData,task:MowerTask,
  data.backupExplicitTasks=model.explicitTasks??data.backupExplicitTasks
  if(!model.count||task.backupShiftActive||task.arrangementStarted||(task.type!==T.SHIFT_ON&&task.type!==T.SHIFT_OFF&&task.type!==T.EXHAUST_OFF&&task.type!==T.SELF_CORRECTION&&task.type!==T.RE_ORDER))return
  const intent=clonePlan(task.backupShiftIntent??task.plan),original=data.planConditions.slice(),entrySlots=new Set(task.backupExplicitSlots)
- let transitions=task.productShiftLocked?{...task.groupShiftTransitions}:mowerArrangementGroupTransitions(data,intent)
+ const requested=mowerArrangementGroupTransitions(data,intent)
+ const working=mowerForcedWorkGroups(data)
+ if(working.size)for(const group in requested)if(requested[group]&&working.has(group))throw new MowerShiftPreviewError('副表要求整组强制上班，等待副表退出')
+ let transitions=task.productShiftLocked?{...task.groupShiftTransitions}:requested
  const returning=new Set<string>()
  for(const group in transitions)if(!transitions[group]&&data.groupIsResting(group))returning.add(group)
  let seed=projectMowerArrangements(data,[intent])
@@ -501,13 +505,13 @@ export function prepareMowerShiftBackup(data:MowerSchedulingData,task:MowerTask,
   for(const room in merged)delete merged[room]
   Object.assign(merged,completed)
   const projected=projectMowerArrangements(effective,[merged]),nextSelection=selectionFor(model,projected),next=nextSelection.conditions
-  if(same(next,conditions)&&nextSelection.groupId===selection.groupId){
+  if(same(next,conditions)&&sameBackupGroups(nextSelection.groupId,selection.groupId)){
    task.backupGroup=selection.groupId
    // A backup workaholic override removes anchors, not the group's scheduled return.
    // Changed slot owners require fresh transitions; effective departures supersede returns.
    task.groupShiftTransitions={...(task.productShiftLocked?transitions:retainedMowerBackupTransitions(data,simulation,intent)),...mowerArrangementGroupTransitions(simulation,merged)}
    task.backupExplicitSlots=entrySlots
-   if(same(conditions,original)&&selection.groupId===data.backupGroup&&JSON.stringify(merged)===JSON.stringify(intent)){task.plan=intent;delete task.backupShiftIntent;delete task.backupShiftConditions;return}
+   if(same(conditions,original)&&sameBackupGroups(selection.groupId,data.backupGroup)&&JSON.stringify(merged)===JSON.stringify(intent)){task.plan=intent;delete task.backupShiftIntent;delete task.backupShiftConditions;return}
    task.backupShiftIntent=intent;task.backupShiftConditions=conditions.slice();task.plan=stripMowerCurrent(merged);return
   }
   conditions=next;selection=nextSelection

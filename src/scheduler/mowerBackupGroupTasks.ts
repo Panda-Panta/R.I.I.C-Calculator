@@ -16,29 +16,73 @@ export class MowerForcedRestBlocked extends MowerShiftPreviewError {
   }
 }
 
-function activeRequests(data: MowerSchedulingData): MowerBackupGroupRequest[] {
-  return data.backupGroupTasks.flatMap((tasks, backup) =>
-    data.planConditions[backup] ? tasks.map(task => ({ ...task, backup })) : [],
-  )
+// Shared empty results are only queried by scheduler consumers.
+const NO_GROUPS = new Set<string>()
+const NO_REQUESTS: readonly MowerBackupGroupRequest[] = []
+
+function activeRequests(data: MowerSchedulingData): readonly MowerBackupGroupRequest[] {
+  let requests: MowerBackupGroupRequest[] | undefined
+  let directions: Map<string, MowerBackupGroupTask['action']> | undefined
+  for (let backup = 0; backup < data.backupGroupTasks.length; backup++) {
+    if (!data.planConditions[backup]) continue
+    for (const task of data.backupGroupTasks[backup]!) {
+      const { group, action } = task
+      directions ??= new Map()
+      if (directions.has(group) && directions.get(group) !== action) {
+        throw new Error(`生效副表对同一绑组安排了相反的上下班任务：${group}`)
+      }
+      directions.set(group, action)
+      requests ??= []
+      requests.push({ ...task, backup })
+    }
+  }
+  return requests ?? NO_REQUESTS
+}
+
+function heldGroups(
+  requests: readonly MowerBackupGroupRequest[], action: MowerBackupGroupTask['action'], forcedOnly: boolean,
+): Set<string> {
+  if (!requests.length) return NO_GROUPS
+  let groups: Set<string> | undefined
+  for (const task of requests) {
+    if (task.action === action && (task.mode === 'forced' || !forcedOnly && task.mode === 'while_active')) {
+      (groups ??= new Set()).add(task.group)
+    }
+  }
+  return groups ?? NO_GROUPS
 }
 
 export function mowerHeldRestGroups(data: MowerSchedulingData, forcedOnly = false): Set<string> {
-  return new Set(activeRequests(data).filter(task =>
-    task.action === 'off' && (task.mode === 'forced' || !forcedOnly && task.mode === 'while_active'),
-  ).map(task => task.group))
+  return heldGroups(activeRequests(data), 'off', forcedOnly)
 }
 
-export function validateMowerGroupTasks(data: MowerSchedulingData): void {
-  const directions = new Map<string, MowerBackupGroupTask['action']>()
-  for (const { group, action } of activeRequests(data)) {
-    if (directions.has(group) && directions.get(group) !== action) {
-      throw new Error(`生效副表对同一绑组安排了相反的上下班任务：${group}`)
-    }
-    directions.set(group, action)
-    if (!data.shiftGroupMembers(group).some(name => data.isGroupShiftAnchor(data.operators[name]!))) {
-      throw new Error(`绑组任务找不到工作主班：${group}`)
+export function mowerForcedWorkGroups(data: MowerSchedulingData): Set<string> {
+  return heldGroups(activeRequests(data), 'on', true)
+}
+
+export function mowerForcedWorkReturn(data: MowerSchedulingData, name: string, working = mowerForcedWorkGroups(data)): boolean {
+  const op = data.operators[name]
+  if (!op || op.room.startsWith('dorm')) return false
+  for (const group of working) {
+    if (data.shiftGroupMembersReadonly(group).includes(name)) {
+      return !op.multiGroup || op.groupBindings.every(binding =>
+        !binding.group || working.has(binding.group) || !data.groupIsResting(binding.group))
     }
   }
+  return false
+}
+
+function groupTaskAnchor(data: MowerSchedulingData, group: string): string {
+  // A shared member may cover this group while taking normal shifts with another group.
+  for (const name of data.shiftGroupMembersReadonly(group)) {
+    const op = data.operators[name]!
+    if (op.group === group && data.isGroupShiftAnchor(op)) return name
+  }
+  throw new Error(`绑组任务找不到工作主班：${group}`)
+}
+
+export function validateMowerGroupTasks(data: MowerSchedulingData, requests = activeRequests(data)): void {
+  for (const { group } of requests) groupTaskAnchor(data, group)
 }
 
 const requestKey = ({ backup, group, action, mode }: MowerBackupGroupRequest) => JSON.stringify([backup, group, action, mode])
@@ -48,11 +92,14 @@ export function syncMowerBackupGroupTasks(
   data: MowerSchedulingData, queue: MowerTaskQueue, issued: Set<string>, parked: MowerTask[],
 ): void {
   const requests = activeRequests(data)
-  validateMowerGroupTasks(data)
+  validateMowerGroupTasks(data, requests)
+  const working = heldGroups(requests, 'on', true)
   const active = new Set(requests.map(requestKey))
   const keep = (task: MowerTask) => !task.backupGroupRequest || active.has(requestKey(task.backupGroupRequest))
     || task.arrangementStarted || task.backupShiftActive || Object.keys(task.groupShiftExpected).length > 0
-  queue.tasks = queue.tasks.filter(keep)
+  queue.tasks = queue.tasks.filter(task => keep(task) && !(working.size && task.type === T.EXHAUST_OFF
+    && !task.retainsExecution && !task.backupGroupRequest && !task.arrangementStarted && !Object.keys(task.plan).length
+    && task.metadata.split(',').some(name => working.has(data.operators[name]?.group ?? ''))))
   parked.splice(0, parked.length, ...parked.filter(keep))
   for (const key of issued) if (!active.has(key)) issued.delete(key)
 
@@ -69,11 +116,10 @@ export function syncMowerBackupGroupTasks(
     }
     const members = data.shiftGroupMembers(group)
     if (action === 'off' && mowerUrgentRecallBlocked(data, members, mowerUrgentPendingSupporters(queue.tasks))) continue
-    const anchor = members.find(name => data.isGroupShiftAnchor(data.operators[name]!))!
     const task = new MowerTask({
       time: fromMowerMicros(data.nowMicros),
       type: action === 'off' ? T.EXHAUST_OFF : T.SHIFT_ON,
-      metadata: action === 'off' ? anchor : '',
+      metadata: action === 'off' ? groupTaskAnchor(data, group) : '',
     })
     task.backupGroupRequest = request
     if (action === 'on') for (const name of members) {
@@ -85,12 +131,11 @@ export function syncMowerBackupGroupTasks(
     queue.tasks.push(task)
     issued.add(key)
   }
-  filterMowerHeldReturns(data, queue)
+  filterMowerHeldReturns(data, queue, heldGroups(requests, 'off', false))
 }
 
 /** Drop only unstarted derived returns. Coordination and confirmed arrangements keep ownership. */
-export function filterMowerHeldReturns(data: MowerSchedulingData, queue: MowerTaskQueue): void {
-  const held = mowerHeldRestGroups(data)
+export function filterMowerHeldReturns(data: MowerSchedulingData, queue: MowerTaskQueue, held = mowerHeldRestGroups(data)): void {
   if (!held.size) return
   for (const task of [...queue.tasks]) {
     if (task.type !== T.SHIFT_ON || task.retainsExecution || task.backupGroupRequest || task.exhaustSupport

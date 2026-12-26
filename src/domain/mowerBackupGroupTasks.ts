@@ -54,7 +54,7 @@ export function readMowerBackupGroupTasks(value: unknown, groups?: ReadonlySet<s
     if (typeof group !== 'string' || !group || group !== group.trim()) throw new Error('绑组任务须填写有效组名')
     if (action !== 'on' && action !== 'off') throw new Error('绑组任务上下班类型无效')
     if (mode !== 'once' && mode !== 'while_active' && mode !== 'forced') throw new Error('绑组任务执行方式无效')
-    if (action === 'on' && mode !== 'once') throw new Error('上班任务只执行一次，后续沿用正常轮换')
+    if (action === 'on' && mode === 'while_active') throw new Error('上班任务仅支持执行一次或强制保持上班')
     if (seen.has(group)) throw new Error(`同一副表不能重复安排同一绑组：${group}`)
     if (groups && !groups.has(group)) throw new Error(`绑组任务组名不存在：${group}`)
     seen.add(group)

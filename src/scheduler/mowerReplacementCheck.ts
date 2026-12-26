@@ -1,6 +1,5 @@
 // Ordinary replacement checks from ArkMowers/arknights-mower alpha ae9fc322 (MIT).
 // Device reads are supplied by the caller; elapsed time and predictions are not new observations.
-import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {mowerDormTaskReservations} from './mowerAlphaCandidates'
 import {alphaPosition} from './mowerAlphaDorm'
 import {mowerRecoveryMoodComplete} from './mowerGroupRecovery'
@@ -47,7 +46,6 @@ export interface MowerReplacementCheckOptions {
 const finiteMood=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=24
 const equal=(left:unknown,right:unknown)=>JSON.stringify(left)===JSON.stringify(right)
 const key=(target:MowerReplacementCheckTarget)=>target.room+'\0'+target.index+'\0'+target.owner+'\0'+target.cover
-const trade=(data:MowerSchedulingData,name:string)=>isTradeRunOrderOperator(data.operators[name]?.nativeName??name)
 function obsEqual(a:Observation|undefined,b:Observation|undefined):boolean {
  if(a===b)return true
  if(!a||!b)return false
@@ -92,7 +90,7 @@ function ordinaryReplacements(data:MowerSchedulingData,owner:MowerOperatorState)
  const out:string[]=[]
  for(let i=0;i<candidates.length;i++){
   const name=candidates[i]!
-  if(name!=='Free'&&!trade(data,name))out.push(name)
+  if(name!=='Free'&&!data.isRunOrderReplacement(name))out.push(name)
  }
  return out
 }
@@ -101,7 +99,7 @@ function hasMultipleOrdinaryReplacementsWith(data:MowerSchedulingData,owner:Mowe
  let foundCover=false,first='',distinct=0
  for(let i=0;i<raw.length;i++){
   const name=raw[i]!
-  if(name==='Free'||trade(data,name))continue
+  if(name==='Free'||data.isRunOrderReplacement(name))continue
   if(name===coverName)foundCover=true
   if(distinct===0){first=name;distinct=1}
   else if(distinct===1&&name!==first)distinct=2
@@ -369,7 +367,7 @@ export function runMowerReplacementCheck(data:MowerSchedulingData,queue:MowerTas
  const ranked=data.replacementCandidates(new MowerOperatorState({...owner,replacement:candidates}))
  const replacement=ranked.find(name=>{
   const candidate=data.operators[name]
-  return !!candidate&&name!==target.cover&&!reserved.names.has(name)&&!trade(data,name)&&!data.excludedCandidates.has(name)
+  return !!candidate&&name!==target.cover&&!reserved.names.has(name)&&!data.isRunOrderReplacement(name)&&!data.excludedCandidates.has(name)
    &&(!candidate.isHigh()||mowerSameGroupPrimaryReplacement(data,owner,name))&&(!candidate.currentRoom||candidate.isResting())
    &&candidate.timeStampMicros!==undefined&&finiteMood(candidate.mood)
    &&(!candidate.restInFull||!candidate.isResting()||mowerRecoveryMoodComplete(data,candidate))

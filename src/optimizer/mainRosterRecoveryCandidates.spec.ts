@@ -8,7 +8,7 @@ import * as output from './productionSingletons'
 import * as morale from '../engine/morale'
 import * as dormitory from '../engine/dormitoryRecovery'
 import * as priorities from './mainRosterRecoveryPriorities'
-import { generateMainRosterRecoveryCandidates as generate } from './mainRosterRecoveryCandidates'
+import { proposeDistinctChargePlan, generateMainRosterRecoveryCandidates as generate } from './mainRosterRecoveryCandidates'
 
 afterEach(() => vi.restoreAllMocks())
 
@@ -419,5 +419,30 @@ describe('bounded main-roster recovery proposals', () => {
       if (slot.occupant.kind === 'operator') slot.metadata = { preserve: true }
     }
     expect(generate(workspace, full).candidates).toEqual([])
+  })
+})
+
+describe('distinct Fiammetta target proposal for a second primary candidate', () => {
+  it('alters only a repeated generated target order and leaves both originals unchanged', () => {
+    const anchor = fixture(), candidate = fixture()
+    const before = structuredClone(candidate)
+    const proposal = proposeDistinctChargePlan(anchor, candidate, full, {userBase: createDefaultWorkspace()})
+    expect(proposal?.id).toMatch(/^recovery-fia-/)
+    expect(targets(proposal!.workspace)).not.toEqual(targets(candidate))
+    expect(candidate).toEqual(before)
+    expect(anchor).toEqual(before)
+    before.mainPlan.facilities.dormitory_1.slots[0]!.replacements = targets(proposal!.workspace)
+    expect(proposal!.workspace).toEqual(before)
+  })
+
+  it('preserves an independent target order, an existing user list and explicit slot or worker locks', () => {
+    const anchor = fixture(), candidate = fixture()
+    candidate.mainPlan.facilities.dormitory_1.slots[0]!.replacements.reverse()
+    expect(proposeDistinctChargePlan(anchor, candidate, full, {})).toBeUndefined()
+    candidate.mainPlan.facilities.dormitory_1.slots[0]!.replacements.reverse()
+    expect(proposeDistinctChargePlan(anchor, candidate, full, {userBase: anchor})).toBeUndefined()
+    expect(proposeDistinctChargePlan(anchor, candidate, full, {lockedPositions: new Set(['dormitory_1:0'])})).toBeUndefined()
+    expect(proposeDistinctChargePlan(anchor, candidate, full, {lockedOperators: new Set([id('菲亚梅塔')])})).toBeUndefined()
+    expect(proposeDistinctChargePlan(anchor, candidate, compileOperatorInventory([]), {})).toBeUndefined()
   })
 })

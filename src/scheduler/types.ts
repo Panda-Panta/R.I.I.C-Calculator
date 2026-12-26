@@ -11,6 +11,8 @@ export interface SimulationAssumptions {
   initialMorale: number
   /** Hours from simulation start until major maintenance; omitted means no scheduled window. */
   majorMaintenanceStartHours?: number
+  /** Total stop duration used only by filtered backup queries. Omitted or zero matches no duration filter. */
+  majorMaintenanceDurationHours?: number
   /** Mower global morale threshold and optional per-binding overrides. */
   restingThreshold?: number
   groupRestingThresholds?: Record<string, number>

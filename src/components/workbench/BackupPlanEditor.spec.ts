@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { NSelect } from 'naive-ui'
+import { NInputNumber, NSelect } from 'naive-ui'
 import BackupPlanEditor from './BackupPlanEditor.vue'
 import { useRosterWorkbenchStore } from '../../workbench/store'
 
@@ -218,19 +218,82 @@ describe('BackupPlanEditor.vue', () => {
     await wrapper.vm.$nextTick()
     select('backup-group-task-action-0').vm.$emit('update:value', 'on')
     await wrapper.vm.$nextTick()
-    expect(select('backup-group-task-mode-0').props('disabled')).toBe(true)
+    expect(select('backup-group-task-mode-0').props('options')?.map(option => option.value)).toEqual(['once', 'forced'])
+    select('backup-group-task-mode-0').vm.$emit('update:value', 'while_active')
+    await wrapper.vm.$nextTick()
     expect(store.workspace.compatibility.backupPlans[0]).toEqual({
       ...plan,
       group_tasks: [
-        { group: '主表绑组', action: 'on', mode: 'once', extension: { keep: [1] } },
+        { group: '主表绑组', action: 'on', mode: 'forced', extension: { keep: [1] } },
         { group: '副表额外绑组', action: 'off', mode: 'while_active' },
       ],
     })
+    select('backup-group-task-action-1').vm.$emit('update:value', 'on')
+    await wrapper.vm.$nextTick()
+    expect(select('backup-group-task-mode-1').props('value')).toBe('once')
+    select('backup-group-task-mode-1').vm.$emit('update:value', 'forced')
+    await wrapper.vm.$nextTick()
     await wrapper.find('[data-test="remove-backup-group-task-0"]').trigger('click')
     expect(store.workspace.compatibility.backupPlans[0]).toEqual({
       ...plan,
-      group_tasks: [{ group: '副表额外绑组', action: 'off', mode: 'while_active' }],
+      group_tasks: [{ group: '副表额外绑组', action: 'on', mode: 'forced' }],
     })
+    wrapper.unmount()
+  })
+
+  it('keeps scalar overrides distinct from inheritance and restricts drone targets to built production rooms', async () => {
+    const store = useRosterWorkbenchStore()
+    store.workspace.mainPlan.facilities.room_1_2.level = 0
+    const plan = { name: '副表', trigger: { left: 'True' }, conf: { extra: { keep: 1 } }, future: 42 }
+    store.workspace.compatibility.backupPlans = [structuredClone(plan)]
+    const wrapper = mount(BackupPlanEditor)
+    const exposed = wrapper.vm as unknown as { activeDetailTab: string }
+    exposed.activeDetailTab = 'conf'
+    await wrapper.vm.$nextTick()
+    expect(store.workspace.compatibility.backupPlans[0]).toEqual(plan)
+    const select = (id: string) => wrapper.findAllComponents(NSelect).find(item => item.attributes('data-test') === id)!
+    const free = select('conf-free-room'), room = select('conf-drone-room')
+    const limit = wrapper.getComponent(NInputNumber)
+    expect(free.props('value')).toBe('inherit')
+    expect(room.props('options')?.map(option => option.value)).toEqual(['inherit', '', 'room_1_1', 'room_2_1', 'room_2_2', 'room_3_1', 'room_3_2'])
+    expect(limit.props('min')).toBe(20)
+    expect(limit.props('precision')).toBe(0)
+    room.vm.$emit('update:value', '')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-test="backup-plan-card-0"]').text()).toContain('包含策略覆盖')
+    free.vm.$emit('update:value', 'off')
+    limit.vm.$emit('update:value', 20)
+    await wrapper.vm.$nextTick()
+    const expected = (free_room: boolean | null, drone_room: string | null, drone_count_limit: number | null) => ({
+      ...plan, conf: { ...plan.conf, free_room, drone_room, drone_count_limit },
+    })
+    expect(store.workspace.compatibility.backupPlans[0]).toEqual(expected(false, '', 20))
+    room.vm.$emit('update:value', 'room_3_1')
+    free.vm.$emit('update:value', 'on')
+    await wrapper.vm.$nextTick()
+    expect(store.workspace.compatibility.backupPlans[0]).toEqual(expected(true, 'room_3_1', 20))
+    room.vm.$emit('update:value', 'inherit')
+    free.vm.$emit('update:value', 'inherit')
+    limit.vm.$emit('update:value', null)
+    await wrapper.vm.$nextTick()
+    expect(store.workspace.compatibility.backupPlans[0]).toEqual(expected(null, null, null))
+    expect(wrapper.get('[data-test="backup-plan-card-0"]').text()).not.toContain('包含策略覆盖')
+    wrapper.unmount()
+  })
+
+  it('flags imported invalid overrides instead of presenting them as active settings', async () => {
+    const store = useRosterWorkbenchStore()
+    const plan = { name: '副表', trigger: 'True', conf: { free_room: 'invalid', drone_count_limit: 20.5, drone_room: 'room_1_3' } }
+    store.workspace.compatibility.backupPlans = [structuredClone(plan)]
+    const wrapper = mount(BackupPlanEditor)
+    const exposed = wrapper.vm as unknown as { activeDetailTab: string }
+    exposed.activeDetailTab = 'conf'
+    await wrapper.vm.$nextTick()
+    const alerts = wrapper.findAll('[role="alert"]').map(node => node.text()).join('')
+    expect(alerts).toContain('不养闲人')
+    expect(alerts).toContain('无人机阈值')
+    expect(alerts).toContain('制造站或贸易站')
+    expect(store.workspace.compatibility.backupPlans[0]).toEqual(plan)
     wrapper.unmount()
   })
 
@@ -276,6 +339,7 @@ describe('BackupPlanEditor.vue', () => {
     const wrapper = mount(BackupPlanEditor)
     expect(JSON.stringify(store.workspace)).toBe(before)
     const groupSelect = wrapper.findAllComponents(NSelect).find(select => select.attributes('data-test') === 'plan-group-select')!
+    expect(wrapper.get('.membership-help').text()).toContain('同时占用')
     const typeSelect = wrapper.findAllComponents(NSelect).find(select => select.attributes('data-test') === 'plan-type-select')!
     groupSelect.vm.$emit('update:value', ['default', 'rest'])
     await wrapper.vm.$nextTick()

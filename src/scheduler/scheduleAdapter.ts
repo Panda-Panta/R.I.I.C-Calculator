@@ -2,7 +2,7 @@ import { effectiveMowerDormOrder } from '../domain/mowerDormOrder'
 import {orderMowerRecoveryBeds} from './mowerGlobalDormOrder'
 import {readMowerMoodLimits} from './mowerMoodLimits'
 import { restingThresholdFor } from './mowerOperatorState'
-import { isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
+import { isMowerRunOrderOperator, isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
 import { OPERATOR_MAP } from '../domain/operators'
 import { resolveOperatorCharId } from '../domain/operatorIdentifiers'
 import type { CompiledSchedule } from './types'
@@ -19,7 +19,15 @@ export function isShiftRunOperator(operatorId: string): boolean {
   return name ? SHIFT_RUN_OPERATOR_NAMES.has(name) : false
 }
 
+// New rosters must provide a real substitute even outside trading posts.
+// A configured runner is globally unavailable to the replacement solver.
 export function isOrdinaryReplacementCandidate(operatorId: string, roomType: string): boolean {
+  return roomType === 'trading' ? !isTradeRunOrderOperator(operatorId) : !isMowerRunOrderOperator(operatorId)
+}
+
+// Preserve the application's explicit manual-plan simulation contract. An
+// unassigned Pepe or Closure can still be simulated in a non-trading slot.
+function isSimulatedReplacement(operatorId: string, roomType: string): boolean {
   return !isShiftRunOperator(operatorId) && (roomType !== 'trading' || !isTradeRunOrderOperator(operatorId))
 }
 
@@ -72,7 +80,7 @@ export function compiledScheduleToRuntimeConfig(schedule: CompiledSchedule): Run
       if (isDormKeeper || isFiammetta) {
         candidates = []
       } else {
-        candidates = slot.orderedCandidates.filter(id => isOrdinaryReplacementCandidate(id, room.type))
+        candidates = slot.orderedCandidates.filter(id => isSimulatedReplacement(id, room.type))
       }
 
       const exhaustRequired = Boolean(schedule.policies.exhaust_require?.includes(primary))
@@ -181,6 +189,7 @@ export function compiledScheduleToRuntimeConfig(schedule: CompiledSchedule): Run
     mowerDormIsolation:schedule.assumptions.dormIsolation,
     mowerDormOrder:effectiveMowerDormOrder(schedule.assumptions.dormOrder?schedule.assumptions.dormOrder.split(','):typeof schedule.rawConf.dorm_order==='string'?schedule.rawConf.dorm_order.split(','):[]),
     majorMaintenanceStartHours:schedule.assumptions.majorMaintenanceStartHours,
+    majorMaintenanceDurationHours:schedule.assumptions.majorMaintenanceDurationHours,
     mowerMoodLimits:readMowerMoodLimits(schedule.rawConf,resolveOperatorCharId),
     mowerDroneRoom:schedule.assumptions.droneRoom??null,
     // Preserve ideal runner metadata; excludedCandidates below blocks ordinary shift use.

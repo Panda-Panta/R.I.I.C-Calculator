@@ -1,5 +1,6 @@
 import type { OperatorInventory } from '../domain/operatorInventory'
-import { isOrdinaryReplacementCandidate, isShiftRunOperator } from '../scheduler/scheduleAdapter'
+import { isMowerRunOrderOperator } from '../domain/shiftRunPolicy'
+import { isOrdinaryReplacementCandidate } from '../scheduler/scheduleAdapter'
 import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
 import type { MowerRoomId, RosterWorkspace } from '../domain/roster'
 import { configureRunOrder } from './configureRunOrder'
@@ -20,7 +21,7 @@ export function buildSingletonFallback(base: RosterWorkspace, inventory: Operato
     ...(s.occupant.kind === 'operator' ? [id(s.occupant.operatorId)] : []), ...s.replacements.map(id),
   ])))
   if ([...reserved].some(ref=>!inventory.operators.some(o=>o.charId===ref))) return null
-  const available = inventory.operators.filter(o=>!reserved.has(o.charId) && !isShiftRunOperator(o.charId) && o.name !== '菲亚梅塔')
+  const available = inventory.operators.filter(o=>!reserved.has(o.charId) && !isMowerRunOrderOperator(o.charId) && o.name !== '菲亚梅塔')
   const positions: {roomId:MowerRoomId; slotIndex:number; backup:boolean; pool:string[]}[] = []
   const skillTypes: Record<string,string> = {manufacture:'MANUFACTURE',trading:'TRADING',power:'POWER',central:'CONTROL'}
   for (const room of Object.values(ws.mainPlan.facilities)) {
@@ -31,9 +32,7 @@ export function buildSingletonFallback(base: RosterWorkspace, inventory: Operato
     if (!skillTypes[room.type]) continue
     const cap = room.type === 'central' ? 5 : room.type === 'power' ? 1 : room.level
     while (room.slots.length < cap) room.slots.push({occupant:{kind:'empty'},groupId:null,replacements:[]})
-    // Pepe remains an ideal runner; neutral E0 admission must not create a physical trade main.
-    const mainPool = available.filter(o => room.type !== 'trading' || o.name !== '佩佩')
-    const pool = rankStaffingCandidates(ws, inventory, {roomId:room.roomId,slotIndex:0}, mainPool.map(o=>o.charId), 'main', {allowNeutral:true})
+    const pool = rankStaffingCandidates(ws, inventory, {roomId:room.roomId,slotIndex:0}, available.map(o=>o.charId), 'main', {allowNeutral:true})
     // Keep skilled auxiliary staff ahead of people contributing only a base staffing effect.
     if (room.type === 'power' || room.type === 'central') pool.sort((a,b)=>
       Number(available.find(o=>o.charId===b)!.skills.some(s=>s.roomType===skillTypes[room.type])) -

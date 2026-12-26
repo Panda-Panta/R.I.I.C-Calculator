@@ -21,8 +21,9 @@ export function selectJointBackupTriggers(candidates: readonly MainCandidate[], 
     scores.set(workspace, cache)
     if (cache.has(absent)) return cache.get(absent)
     let value: number | undefined
+    if (calls >= 100) return undefined
     const projection = absent ? projectJointBackupRestState(workspace, inventory, [absent]) : workspace
-    if (projection && calls < 100) {
+    if (projection) {
       calls++
       try { value = productionWorkspaceHourlyScore(projection, inventory) } catch { value = undefined }
     }
@@ -30,8 +31,11 @@ export function selectJointBackupTriggers(candidates: readonly MainCandidate[], 
     cache.set(absent, value)
     return value
   }
-  for (let left = 0; left < candidates.length; left++) for (let right = left + 1; right < candidates.length; right++) {
-    const a = candidates[left]!.workspace, b = candidates[right]!.workspace
+  // The verified baseline often arrives as a clone of a main already in the pool.
+  // Do not spend the finite context budget on its scores a second time.
+  const unique = [...new Map(candidates.map(({ workspace }) => [JSON.stringify(workspace), workspace])).values()]
+  for (let left = 0; left < unique.length; left++) for (let right = left + 1; right < unique.length; right++) {
+    const a = unique[left]!, b = unique[right]!
     const changed = new Set(Object.values(a.mainPlan.facilities).filter(room => room.level > 0 &&
       ['manufacture', 'trading'].includes(room.type) && JSON.stringify(room) !== JSON.stringify(b.mainPlan.facilities[room.roomId])).map(room => room.roomId))
     if (!changed.size) continue

@@ -16,6 +16,25 @@ function isolatedRoom(roomId: 'room_1_1' | 'room_3_1', product: 'money' | 'orund
 }
 
 describe('selected drone facility output', () => {
+  it('uses an active backup facility and threshold for physical drone spending, respecting disabled drones', () => {
+    const workspace = createDefaultWorkspace()
+    workspace.compatibility.backupPlans = [{trigger: 'True', conf: {drone_room: 'room_1_2', drone_count_limit: 20}}]
+    const schedule = compileRosterSchedule(workspace, {droneCountLimit: 220})
+    function run(droneTarget: 'gold' | 'none') {
+      const report = simulateSchedule(schedule, {schedulingModel: 'mower-alpha', sampleHours: 12,
+        production: {seed: 42, initialResources: {drone: 85}, droneTarget, droneRoomId: 'room_1_1'}})
+      expect(report.success).toBe(true)
+      return report.production!.events.filter(event => event.type === 'native-manufacture-drone')
+    }
+    const events = run('gold')
+    expect(events.length).toBeGreaterThan(0)
+    const spends = events.filter(event => event.amount !== undefined)
+    expect(spends[0]).toMatchObject({roomId: 'room_1_2', amount: 65})
+    expect(spends.every(event => event.roomId === 'room_1_2')).toBe(true)
+    expect(run('none')).toEqual([])
+    expect(schedule.assumptions.droneCountLimit).toBe(220)
+  })
+
   it.each([
     { roomId: 'room_3_1' as const, product: 'money' as const, reward: 'lmd' as const },
     { roomId: 'room_1_1' as const, product: 'fragment' as const, reward: 'fragment' as const },

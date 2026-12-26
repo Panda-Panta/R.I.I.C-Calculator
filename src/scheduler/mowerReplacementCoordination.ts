@@ -62,27 +62,27 @@ function coveredOwner(data:MowerSchedulingData,name:string):MowerOperatorState|u
 }
 /** Include every resting owner reached through a shared cover, not only the first conflict. */
 export function planMowerReplacementHandoff(data:MowerSchedulingData,candidates:string[],options:MowerRestingOptions={}):MowerTaskPlan|undefined {
- const required=new Set(candidates),owners=new Map<string,MowerOperatorState>(),choices:Record<string,string[]>={}
+ const required=new Set(candidates),sources=options.requestNames?new Set(options.requestNames):required,owners=new Map<string,MowerOperatorState>(),choices:Record<string,string[]>={}
  const visit=(name:string):void=>{
   if(owners.has(name))return
   const owner=data.operators[name];if(!owner||!data.plan[owner.room]||options.reservedNames?.has(name)||options.reservedSlots?.has(alphaPosition(owner.room,owner.index)))return
   owners.set(name,owner)
-  const raw=replacements(data,owner,required)
+  const raw=replacements(data,owner,sources)
   if(owner.room.startsWith('dorm')&&raw.includes('Free')){choices[name]=[];return}
   const ranked=data.replacementCandidates(new MowerOperatorState({...owner,replacement:raw}))
   choices[name]=ranked.filter(cover=>{
-   const sameGroup=mowerCoordinationPrimaryReplacement(data,owner,cover,required)
-   if(required.has(cover)&&!sameGroup||!eligible(data,cover,owner,options,required))return false
+   const sameGroup=mowerCoordinationPrimaryReplacement(data,owner,cover,sources)
+   if(required.has(cover)&&!sameGroup||!eligible(data,cover,owner,options,sources))return false
    const worker=data.operators[cover]!
    if(!worker.currentRoom||worker.isResting()||sameGroup&&required.has(cover)&&worker.currentRoom===worker.room&&worker.currentIndex===worker.index)return true
    const occupant=coveredOwner(data,cover)
-   if(!occupant||options.reservedSlots?.has(alphaPosition(occupant.room,occupant.index))||!replacements(data,occupant,required).includes(cover))return false
+   if(!occupant||options.reservedSlots?.has(alphaPosition(occupant.room,occupant.index))||!replacements(data,occupant,sources).includes(cover))return false
    visit(occupant.name);return true
   })
  }
  candidates.forEach(visit)
  // Existing owners keep their preferred choices unless a constrained requester needs them.
- const ordered=Object.fromEntries([...owners].filter(([,op])=>!(op.room.startsWith('dorm')&&replacements(data,op,required).includes('Free'))).sort(([a],[b])=>Number(required.has(a))-Number(required.has(b))).map(([name])=>[name,choices[name]!]))
+ const ordered=Object.fromEntries([...owners].filter(([,op])=>!(op.room.startsWith('dorm')&&replacements(data,op,sources).includes('Free'))).sort(([a],[b])=>Number(required.has(a))-Number(required.has(b))).map(([name])=>[name,choices[name]!]))
  if(candidates.some(name=>!owners.has(name)))return
  const matching=mowerMatchReplacements(ordered)
  if(!matching)return
@@ -352,11 +352,25 @@ function recallMood(data:MowerSchedulingData,op:MowerOperatorState):number|undef
  return mowerDormCandidateMood(data,op.name)
 }
 /** Ordinary recall starts at the requester's rescue line and requires observed target mood for its endurance forecast. */
-export function mowerRecallMoodAdmissible(data:MowerSchedulingData,recalled:ReadonlySet<string>,candidates:readonly string[]):boolean {
- const anchor=(op:MowerOperatorState)=>op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&!data.canStandby(op)&&(!op.multiGroup||candidates.length===1&&op.independentRest)
- const requesters=candidates.map(name=>data.operators[name]).filter((op):op is MowerOperatorState=>!!op&&anchor(op)&&!!op.currentRoom&&!op.isResting())
- const reached=(op:MowerOperatorState,limit:number)=>{const mood=recallMood(data,op);return mood!==undefined&&mood<=limit}
- if(!requesters.some(op=>reached(op,rescueMoodThreshold(op,data.policy))))return false
+export function mowerRecallMoodAdmissible(data:MowerSchedulingData,recalled:ReadonlySet<string>,candidates:readonly string[],initiators?:readonly string[]):boolean {
+ const requestNames=initiators??candidates
+ // An expanded list by itself does not prove a personal rest request.
+ const anchor=(op:MowerOperatorState)=>data.isGroupShiftAnchor(op)||op.independentRest&&(!!initiators||candidates.length===1)&&requestNames.includes(op.name)&&op.isHigh()&&!op.workaholic&&!data.canStandby(op)
+ const groups=new Set<string>(),members=new Set(requestNames)
+ for(const name of requestNames){
+  const op=data.operators[name]
+  if(!op?.group||!data.isGroupShiftAnchor(op)||groups.has(op.group))continue
+  groups.add(op.group)
+  for(const member of data.shiftGroupMembersReadonly(op.group))members.add(member)
+ }
+ let reached=false
+ for(const name of members){
+  const op=data.operators[name]
+  if(!op||!anchor(op)||op.group&&!groups.has(op.group)||!op.currentRoom||op.isResting())continue
+  const mood=recallMood(data,op)
+  if(mood!==undefined&&mood<=rescueMoodThreshold(op,data.policy)){reached=true;break}
+ }
+ if(!reached)return false
  return [...recalled].map(name=>data.operators[name]).every(op=>{
   if(!op)return false
   if(!anchor(op))return true
@@ -399,7 +413,7 @@ export function mowerRecallCanSustain(original:MowerSchedulingData,admitted:Mowe
   }
  }
  if(options.urgentExhaust)return true
- if(!mowerRecallMoodAdmissible(original,recalled,candidates))return false
+ if(!mowerRecallMoodAdmissible(original,recalled,candidates,options.requestNames))return false
  if(!options.coordinationRates)return false
  let connected=mowerReplacementDependencyNames(original,[...candidates,...recalled])
  // Beds are shared resources too; do not assume an unrelated resident releases a bed early.
@@ -526,16 +540,17 @@ export function mowerCoordinationRequestFulfilled(data:MowerSchedulingData,names
    for(let j=0;j<members.length;j++){
     const m=members[j]!
     if(seen.has(m))continue
-    seen.add(m)
     const mop=ops[m]!
-    if(mop.isHigh()&&!mop.room.startsWith('dorm')&&!mop.workaholic&&(!mop.multiGroup||mop.independentRest)){
+    if(mop.multiGroup&&mop.shiftGroup!==op.group)continue
+    seen.add(m)
+    if(mop.isHigh()&&!mop.room.startsWith('dorm')&&!mop.workaholic){
      anchorCount++
      if(!(mop.isResting()||data.isStandby(mop.name)||!mop.currentRoom&&hasObservedFullMood(mop)))return false
     }
    }
   }else if(!seen.has(name)){
    seen.add(name)
-   if(op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&(!op.multiGroup||op.independentRest)){
+   if(op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&(op.hasNormalShift||op.independentRest)){
     anchorCount++
     if(!(op.isResting()||data.isStandby(op.name)||!op.currentRoom&&hasObservedFullMood(op)))return false
    }

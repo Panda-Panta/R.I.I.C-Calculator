@@ -74,7 +74,7 @@ function prepare(score = 120) {
     { id: 'joint', mainId: 'main-1', overlayId: 'main-0', workspace: joint, generatedBackup: descriptor },
   ], diagnostics: [] })
   const evaluator = vi.spyOn(simulation, 'simulateCandidate').mockImplementation(job => controlledSummary(job.generatedBackup ? score : 100))
-  return { ...fixture, generator, evaluator }
+  return { ...fixture, generator, evaluator, joint }
 }
 
 describe('smart roster joint backup opt-in', () => {
@@ -175,6 +175,33 @@ describe('smart roster joint backup opt-in', () => {
     vi.spyOn(alternatives, 'generateProductionShiftAlternatives').mockReturnValue({ candidates: [], diagnostics: [rejection] })
     const result = runSmartRoster(fixture.base, fixture.owned, { seed: 42, enableBackupGeneration: true })
     expect(result.diagnostics).toContainEqual(rejection)
+  })
+
+  it('limits independent overlays to the worker capacity and resolves ties in proposal order', async () => {
+    const fixture = prepare()
+    const original = { id: 'joint', mainId: 'main-1', overlayId: 'main-0', workspace: fixture.joint, generatedBackup: descriptor }
+    fixture.generator.mockReturnValue({
+      candidates: ['a','b','c','d'].map(id => {
+        const candidate = structuredClone(original)
+        candidate.id = id
+        candidate.workspace.name = id
+        return candidate
+      }),
+      diagnostics: [],
+    })
+    const sizes: number[] = []
+    const parallel = await runSmartRosterParallel(fixture.base, fixture.owned, {
+      seed: 42, enableBackupGeneration: true, optimizationMaxSimulations: 4,
+    }, async (jobs, complete) => {
+      if (jobs[0]!.generatedBackup) sizes.push(jobs.length)
+      const evaluated = jobs.map(job => simulation.simulateCandidate(job))
+      for (let i = evaluated.length - 1; i >= 0; i--) complete(evaluated[i]!, i)
+      return evaluated
+    }, undefined, 2)
+    expect(sizes).toEqual([2, 2])
+    expect(parallel.phases.jointBackup?.selectedCandidateId).toBe('a')
+    expect(parallel.workspace?.name).toBe('a')
+    expect(parallel.score).toBe(120)
   })
 
   it('keeps candidate identity and selected workspace equal across serial and reordered parallel batches', async () => {

@@ -140,7 +140,8 @@ export function generateContextualCrewCandidates(
   for (const candidate of mainCandidates) try { seen.add(fingerprint(candidate.workspace)) } catch { /* Diagnose this source below. */ }
   for (const source of mainCandidates) try {
     const base = source.workspace
-    if (base.compatibility.backupPlans.length || validatePhysicalRoster(base).length || compileRosterSchedule(base).diagnostics.some(issue => issue.severity === 'error')) {
+    const compiled = compileRosterSchedule(base)
+    if (base.compatibility.backupPlans.length || validatePhysicalRoster(base).length || compiled.diagnostics.some(issue => issue.severity === 'error')) {
       report('CONTEXTUAL_CREW_INVALID_SOURCE', `${source.id} 不是合法纯主表。`); continue
     }
     const occupied = new Set<string>()
@@ -154,6 +155,8 @@ export function generateContextualCrewCandidates(
     }
     if (invalidSource) { report('CONTEXTUAL_CREW_INVALID_PHYSICAL', `${source.id} 有未持有引用或重复实体角色。`); continue }
     const special = new Set([...base.mainPlan.conf.workaholic, ...(base.mainPlan.conf.resting_standby ?? [])].map(id))
+    // Both production shifts must work with the same unchanged dormitory targets.
+    for (const policy of compiled.fiammettaPolicies) for (const target of policy.orderedTargets) special.add(target)
     for (const roomId of MOWER_OUTPUT_ROOM_IDS) {
       const room = base.mainPlan.facilities[roomId]
       if (room.type !== 'manufacture' || room.level !== 3) continue

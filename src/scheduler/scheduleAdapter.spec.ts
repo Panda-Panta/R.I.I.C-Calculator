@@ -4,7 +4,7 @@ import { createDefaultWorkspace } from '../workbench/defaults'
 import { importMowerJson } from '../workbench/compat/mowerJson'
 import { resolveOperatorCharId } from '../domain/operatorIdentifiers'
 import { compileRosterSchedule } from './compileRosterSchedule'
-import { compiledScheduleToRuntimeConfig, isShiftRunOperator } from './scheduleAdapter'
+import { compiledScheduleToRuntimeConfig, isOrdinaryReplacementCandidate, isShiftRunOperator } from './scheduleAdapter'
 
 describe('compiledScheduleToRuntimeConfig adapter', () => {
   it('is a pure function that does not mutate the input CompiledSchedule', () => {
@@ -16,6 +16,17 @@ describe('compiledScheduleToRuntimeConfig adapter', () => {
     expect(schedule).toEqual(clone)
     expect(config.positions.length).toBeGreaterThan(0)
     expect(config.beds.length).toBeGreaterThan(0)
+  })
+
+  it.each(['但书', '龙舌兰', '佩佩', '可露希尔'])('reserves native %s when picking ordinary relief even outside trade', name => {
+    for (const actor of [name, resolveOperatorCharId(name)]) {
+      for (const room of ['central', 'manufacture', 'trading', 'power', 'train']) {
+        expect(isOrdinaryReplacementCandidate(actor, room)).toBe(false)
+      }
+    }
+    expect(isOrdinaryReplacementCandidate('U-Official', 'central')).toBe(true)
+    expect(isOrdinaryReplacementCandidate('U-Official', 'trading')).toBe(false)
+    expect(isOrdinaryReplacementCandidate('芬', 'trading')).toBe(true)
   })
 
   it('reserves trade run-order candidates while retaining Pepe in other facilities', () => {

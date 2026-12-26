@@ -6,6 +6,10 @@ import { compileRosterSchedule } from './compileRosterSchedule'
 import { compiledScheduleToRuntimeConfig, createRosterRuntime } from './rosterRuntime'
 import { createBackupPlanController, evaluateBackupExpression } from './backupPlans'
 import { simulateSchedule } from '../simulator/scheduleSimulation'
+import { createDefaultWorkspace } from '../workbench/defaults'
+import { runScheduleSimulationBridge } from '../workbench/scheduleSimulationBridge'
+import { getMowerSourceRuntime } from './mowerSourceRuntime'
+import { projectMowerArrangements } from './mowerObservations'
 
 const source = readFileSync(new URL('../../validation/mower-backup-2026-09-22/roster.json', import.meta.url), 'utf8')
 function setup() {
@@ -15,6 +19,78 @@ function setup() {
   return { schedule, state, controller }
 }
 describe('Mower backup source contract', () => {
+  it('reads the projected index on each selection without changing the live operator', () => {
+    const workspace = createDefaultWorkspace()
+    workspace.mainPlan.facilities.central.slots = ['砾','芬'].map(name=>({occupant:{kind:'operator',operatorId:id(name)},groupId:null,replacements:[id('香草')]}))
+    workspace.compatibility.backupPlans = [
+      {trigger:"op_data.operators['芬'].current_room == central and op_data.operators['芬'].current_index == 1"},
+      {trigger:"op_data.operators['芬'].current_index == -1"},
+    ]
+    const schedule = compileRosterSchedule(workspace)
+    const state = createRosterRuntime({...compiledScheduleToRuntimeConfig(schedule),mowerAlpha:true})
+    createBackupPlanController(schedule,state)
+    const data = getMowerSourceRuntime(state).data
+    const evaluate = state.mowerShiftModel!.evaluate
+    const live = projectMowerArrangements(data,[{central:[id('砾'),id('芬')]}])
+    expect(evaluate(live)).toEqual([true,false])
+    expect(evaluate(projectMowerArrangements(live,[{central:[id('芬'),id('砾')]}]))).toEqual([false,false])
+    expect(evaluate(projectMowerArrangements(live,[{central:['Current',id('香草')]}]))).toEqual([false,true])
+    expect(evaluate(live)).toEqual([true,false])
+  })
+
+  it('filters by total maintenance duration before and after an alpha plan change', () => {
+    const workspace = createDefaultWorkspace()
+    workspace.mainPlan.facilities.room_1_1.slots = [{occupant:{kind:'operator',operatorId:id('芬')},groupId:null,replacements:[id('砾')]}]
+    workspace.compatibility.backupPlans = [
+      {name:'long',trigger:"op_data.major_maintenance_remaining_hours('>=', 6) <= 0.003",conf:{workaholic:'芬'}},
+      {name:'short',trigger:"op_data.major_maintenance_remaining_hours('<', 6) <= 0.003"},
+    ]
+    const {report,error} = runScheduleSimulationBridge(workspace,{sampleHours:.007},{majorMaintenanceStartHours:.005,majorMaintenanceDurationHours:6,idleOperators:[]})
+    expect(error).toBeUndefined()
+    expect(report?.success).toBe(true)
+    expect(report!.diagnostics.some(item=>item.code==='MOWER_BACKUP_CONDITION_ERROR')).toBe(false)
+    const events = report!.events.filter(event=>event.type==='backup-plan')
+    expect(events.map(event=>[event.backupName,event.active])).toEqual([['long',true],['long',false]])
+    expect(events[0]!.time).toBeCloseTo(.002,3)
+    expect(events[1]!.time).toBeCloseTo(.005,3)
+  })
+
+  it.each([-1,NaN,Infinity])('rejects invalid maintenance duration %s', majorMaintenanceDurationHours => {
+    const compiled = compileRosterSchedule(createDefaultWorkspace(),{majorMaintenanceDurationHours})
+    expect(compiled.diagnostics).toContainEqual(expect.objectContaining({code:'INVALID_ASSUMPTION',path:'assumptions.majorMaintenanceDurationHours'}))
+  })
+
+  it.each([
+    ["op_data.operators['芬'].current_index == 0", true],
+    ["op_data.facility_has_crafting_plan('factory')", false],
+    ["not op_data.facility_has_crafting_plan(factory)", true],
+  ] as const)('evaluates the alpha condition %s through the simulation bridge', (trigger, active) => {
+    const workspace = createDefaultWorkspace()
+    workspace.mainPlan.facilities.room_1_1.slots = [{occupant:{kind:'operator',operatorId:id('芬')},groupId:null,replacements:[id('砾')]}]
+    workspace.compatibility.backupPlans = [{name:'条件',trigger,conf:{workaholic:'芬'}}]
+    const {report,error} = runScheduleSimulationBridge(workspace,{sampleHours:.01},{idleOperators:[]})
+    expect(error).toBeUndefined()
+    expect(report?.success).toBe(true)
+    expect(report!.events.some(event=>event.type==='backup-plan'&&event.active)).toBe(active)
+    expect(report!.diagnostics.some(item=>item.code==='MOWER_CRAFTING_PLAN_ASSUMPTION')).toBe(trigger.includes('facility_has_crafting_plan'))
+  })
+
+  it('selects a group using the no-crafting assumption and isolates a bad workshop query', () => {
+    const workspace = createDefaultWorkspace()
+    workspace.compatibility.unrecognizedFields.backup_groups = [{id:'a',name:'A',trigger:'not op_data.facility_has_crafting_plan(factory)'}]
+    workspace.compatibility.backupPlans = [
+      {group_ids:['a'],trigger:'not op_data.facility_has_crafting_plan(train)'},
+      {group_ids:['a'],trigger:'True or op_data.facility_has_crafting_plan(train)'},
+    ]
+    const schedule = compileRosterSchedule(workspace)
+    const state = createRosterRuntime({...compiledScheduleToRuntimeConfig(schedule),mowerAlpha:true})
+    const controller = createBackupPlanController(schedule,state)
+    controller.evaluate('END')
+    expect(controller.active).toEqual([false,true])
+    expect(controller.diagnostics.filter(item=>item.code==='MOWER_CRAFTING_PLAN_ASSUMPTION')).toHaveLength(1)
+    expect(state.diagnostics).toContainEqual(expect.objectContaining({code:'MOWER_BACKUP_CONDITION_ERROR',message:expect.stringContaining('加工站位置')}))
+  })
+
   it.each([undefined,0,1000])('preserves dorm atmosphere provenance across backup activation and exit: %s', (dormAtmosphere) => {
     const workspace=importMowerJson(source)
     workspace.compatibility.backupPlans=[{trigger:"op_data.operators['阿罗玛'].current_mood() < 10",conf:{exhaust_require:['焰尾']}}]

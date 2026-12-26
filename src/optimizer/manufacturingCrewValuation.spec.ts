@@ -7,9 +7,10 @@ import { createDefaultWorkspace } from '../workbench/defaults'
 import { applyGeneratedWarmupPolicy } from './generatedWarmupPolicy'
 import { enumerateManufacturingCrewColumns, prepareManufacturingCrewDomain, type ManufacturingCrewDomain } from './manufacturingCrewDomain'
 import { projectRosterConfig } from './rosterProjection'
-import { projectControlOutput } from './controlImpact'
 import { valueManufacturingCrewColumns } from './manufacturingCrewValuation'
+import * as controlImpact from './controlImpact'
 import * as morale from '../engine/morale'
+import * as compiler from '../scheduler/compileRosterSchedule'
 
 function fixture(main = '砾', backup = '斑点', product: 'gold' | 'exp' = 'gold', elitePhase?: number): ManufacturingCrewDomain {
   const initial = createDefaultWorkspace()
@@ -47,10 +48,43 @@ describe('finite manufacturing crew valuation', () => {
     expect(domain).toEqual(before)
   })
 
+  it.each(['砾', '芬', '铅踝'])('shares only %s crew rules across gold and EXP, keeping both clocks and values', main => {
+    const domain = fixture(main)
+    const source = domain.initialColumns.find(row => row.role === 'main')!
+    const other = 'room_1_2' as const
+    domain.rooms.push(other)
+    domain.initial.mainPlan.facilities[other] = {
+      roomId: other, type: 'manufacture', level: 1, product: 'exp',
+      slots: [{ occupant: { kind: 'empty' }, groupId: null, replacements: [] }],
+    }
+    const columns = [...domain.initialColumns, { ...source, id: 'exp-row', roomId: other }]
+    const uncached = structuredClone(domain)
+    uncached.initial.mainPlan.facilities[other].slots[0]!.metadata = { imported: true }
+    const compile = vi.spyOn(compiler, 'compileRosterSchedule')
+    try {
+      const options = { ...ample, includeDetails: true }
+      const reference = valueManufacturingCrewColumns(uncached, columns, options)
+      const calls = compile.mock.calls.length
+      compile.mockClear()
+      const shared = valueManufacturingCrewColumns(domain, columns, options)
+      expect(compile.mock.calls.length).toBeLessThan(calls)
+      expect(shared.rows).toEqual(reference.rows)
+      expect(shared.mainProfiles).toEqual(reference.mainProfiles)
+      expect(shared.diagnostics).toEqual(reference.diagnostics)
+      expect(shared.stats.operations).toBe(reference.stats.operations)
+      expect(shared.stats.projections).toBe(reference.stats.projections)
+      const a = shared.mainProfiles![source.id]!, b = shared.mainProfiles!['exp-row']!
+      expect(a.cycleKey).not.toBe(b.cycleKey)
+      expect(a.actors).toEqual(b.actors)
+      expect(a.actors[0]).not.toBe(b.actors[0])
+      if (main === '砾') expect(a.score).not.toBeCloseTo(b.score)
+    } finally { compile.mockRestore() }
+  })
+
   it('honors the supplied finite window and delayed warmup rather than using maximum skill output', () => {
     const domain = fixture('机械师', '红豆', 'exp')
     const config = projectRosterConfig(domain.initial); config.operatorRecords = inventoryOperatorRecords(domain.inventory)
-    const at = (hours: number) => projectControlOutput(config, { selectedRoomIds: ['B302'], timeContext: { workHoursByOperator: new Map([[id('机械师'), hours]]), warmupModel: 'continuous' } }).rooms[0]!.daily.score
+    const at = (hours: number) => controlImpact.projectControlOutput(config, { selectedRoomIds: ['B302'], timeContext: { workHoursByOperator: new Map([[id('机械师'), hours]]), warmupModel: 'continuous' } }).rooms[0]!.daily.score
     const short = valueManufacturingCrewColumns(domain, domain.initialColumns, { ...ample, warmupHours: 0, sampleHours: 6, includeDetails: true })
     const long = valueManufacturingCrewColumns(domain, domain.initialColumns, { ...ample, warmupHours: 0, sampleHours: 13.5 })
     expect(short.status).toBe('complete'); expect(long.status).toBe('complete')
@@ -58,6 +92,27 @@ describe('finite manufacturing crew valuation', () => {
     expect(shortMain.role === 'main' && shortMain.score).toBeCloseTo(at(0), 8)
     expect(longMain.role === 'main' && longMain.score).toBeCloseTo(at(0) + (at(13) - at(0)) * 1.5 / 13.5, 8)
     expect(short.window).toEqual({ warmupHours: 0, sampleHours: 6, maxIntegrationStepHours: .25 })
+  })
+
+  it('keeps continuous warmup samples and reuses equal states only after the cap', () => {
+    const domain = fixture('芬', '斑点')
+    const config = projectRosterConfig(domain.initial)
+    config.operatorRecords = inventoryOperatorRecords(domain.inventory)
+    const at = (hours: number) => controlImpact.projectControlOutput(config, {
+      selectedRoomIds: ['B302'], timeContext: { workHoursByOperator: new Map([[id('芬'), hours]]), warmupModel: 'continuous' },
+    }).rooms[0]!.daily.score
+    // Fang ramps for five hours then spends the remaining three at the cap.
+    const expected = (5 * at(2.5) + 3 * at(5)) / 8
+    const projects = vi.spyOn(controlImpact, 'projectControlOutput')
+    const rates = vi.spyOn(morale, 'currentMoraleRates')
+    try {
+      const result = valueManufacturingCrewColumns(domain, [domain.initialColumns[0]!], { ...ample, warmupHours: 0, sampleHours: 8 })
+      const main = result.rows[0]!
+      expect(main.role === 'main' && main.score).toBeCloseTo(expected, 8)
+      expect(result.stats.projections).toBeGreaterThanOrEqual(32)
+      expect(projects.mock.calls.length).toBeLessThan(result.stats.projections)
+      expect(rates.mock.calls.length).toBe(2) // Full morale, then active below full.
+    } finally { projects.mockRestore(); rates.mockRestore() }
   })
 
   it('uses actual unlocked stages and never supplies an absent inventory actor', () => {

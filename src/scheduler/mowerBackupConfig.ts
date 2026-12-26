@@ -1,10 +1,31 @@
 import { effectiveMowerDormOrder, MOWER_DEFAULT_DORM_ORDER as defaultDormOrder } from '../domain/mowerDormOrder'
 // PlanConfig.merge_config, Mower alpha ab0a4e5 (MIT).
+import {normalizeMowerFileDroneLimit, normalizeMowerDroneRoom} from '../domain/droneCapacity'
+import type {RosterWorkspace} from '../domain/roster'
+import type {SimulationAssumptions} from './types'
 import {OPERATOR_MAP} from '../domain/operators'
 import {resolveOperatorCharId} from '../domain/operatorIdentifiers'
 
 import {MOWER_OPERATOR_LIST_FIELDS, type MowerOperatorListField} from '../domain/roster'
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+
+// Pydantic bool also accepts these spellings in existing Mower JSON.
+export function normalizeMowerFreeRoom(raw: unknown): boolean {
+  const value = typeof raw === 'string' ? raw.toLowerCase() : raw
+  if (value === true || value === 1 || typeof value === 'string' && ['1', 'true', 't', 'y', 'yes', 'on'].includes(value)) return true
+  if (value === false || value === 0 || typeof value === 'string' && ['0', 'false', 'f', 'n', 'no', 'off'].includes(value)) return false
+  throw new Error('宿舍不养闲人必须为布尔值')
+}
+
+// BackupPlanConf uses the last non-null setting in plan order. An empty
+// room selects any run-order trade station, distinct from inheriting.
+export function readMowerBackupSettings(conf: Record<string, unknown>, workspace: RosterWorkspace) {
+  const result: Pick<SimulationAssumptions, 'freeRoom' | 'droneRoom' | 'droneCountLimit'> = {}
+  if (conf.free_room != null) result.freeRoom = normalizeMowerFreeRoom(conf.free_room)
+  if (conf.drone_count_limit != null) result.droneCountLimit = normalizeMowerFileDroneLimit(conf.drone_count_limit)
+  if (conf.drone_room != null) result.droneRoom = normalizeMowerDroneRoom(conf.drone_room, workspace)
+  return result
+}
 
 export function readMowerOperatorList(field: MowerOperatorListField, value: unknown, resolve = resolveOperatorCharId): string[] {
   const values = value == null ? [] : typeof value === 'string' ? value.replace(/，/g, ',').split(',').map(v => v.trim()).filter(Boolean) : value

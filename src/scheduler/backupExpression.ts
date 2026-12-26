@@ -52,9 +52,19 @@ function quotedLiteral(text:string):string|undefined {
   return fail('字符串常量不完整')
 }
 
+function actualPosition(state: RuntimeState, id: string) {
+  return state.config.positions.find(p => state.occupants[p.id] === id)
+    ?? state.config.beds.find(b => state.bedOccupants[b.id] === id)
+}
+
 export function actualRoom(state: RuntimeState, id: string): string {
-  const position = state.config.positions.find(p => state.occupants[p.id] === id)
-  return position?.roomId ?? state.config.beds.find(b => state.bedOccupants[b.id] === id)?.roomId ?? ''
+  return actualPosition(state, id)?.roomId ?? ''
+}
+
+function actualIndex(state: RuntimeState, id: string): number {
+  const position = actualPosition(state, id)
+  // scheduleAdapter names both occupied slots and Free beds with their physical index.
+  return position ? Number(position.id.slice(position.id.lastIndexOf('_') + 1)) : -1
 }
 
 /** Mower ae9fc322 LogicExpression / FunctionExpression; never mutates imported trees. */
@@ -95,7 +105,7 @@ function tokenize(text: string): Token[] {
     if (tokens.length >= 1024) return fail('条件文本超过限制')
     const worker = /^op_data\s*\.\s*operators\b/.exec(rest)
     const attribute = /^\.\s*([A-Za-z_]\w*)/.exec(rest)
-    const query = /^op_data\s*\.\s*(group_min_mood|group_max_mood|facility_has_mastery_plan|facility_is_training|facility_is_protected|inventory_count|facility_product_count|facility_product_type_count|facility_product|facility_type|facility_operator_count)\b/.exec(rest)
+    const query = /^op_data\s*\.\s*(group_min_mood|group_max_mood|facility_has_crafting_plan|facility_has_mastery_plan|facility_is_training|facility_is_protected|inventory_count|facility_product_count|facility_product_type_count|facility_product|facility_type|facility_operator_count)\b/.exec(rest)
     const external = /^op_data\s*\.\s*(party_time|major_maintenance_remaining_hours)\b/.exec(rest)
     const quoted = quotedLiteral(rest)
     const number = /^(?:0[xX]_?[\da-fA-F](?:_?[\da-fA-F])*|0[oO]_?[0-7](?:_?[0-7])*|0[bB]_?[01](?:_?[01])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?[jJ]?)/.exec(rest)
@@ -130,7 +140,7 @@ function tokenize(text: string): Token[] {
   return tokens
 }
 
-export function compileBackupExpression(source: unknown, participants: Set<string>): { evaluate: Expression; usesCurrentMood: boolean; usesMajorMaintenance: boolean; usesMasteryPlan: boolean; usesInventory: boolean; usesFacilityProduct: boolean; usesFacilityObservation: boolean; observedOperatorDependenciesOnly: boolean; skipped?: string } {
+export function compileBackupExpression(source: unknown, participants: Set<string>): { evaluate: Expression; usesCurrentMood: boolean; usesMajorMaintenance: boolean; usesMasteryPlan: boolean; usesCraftingPlan: boolean; usesInventory: boolean; usesFacilityProduct: boolean; usesFacilityObservation: boolean; observedOperatorDependenciesOnly: boolean; skipped?: string } {
   const tokens = tokenize(serializeBackupExpression(source))
   let cursor = 0, nesting = 0, observedOperatorKeysStatic = true
   const peek = () => tokens[cursor]?.text
@@ -240,8 +250,16 @@ export function compileBackupExpression(source: unknown, participants: Set<strin
         if (token.member === 'major_maintenance_remaining_hours') {
           const args=argumentsFor(token.member)
           return node(state=>{
-            const inputs=args.map(arg=>arg(state))
-            if(inputs.length)return fail('major_maintenance_remaining_hours 不接受参数')
+            const comparison=args[0]?.(state) ?? null
+            const hours=args[1]?.(state) ?? null
+            if(args.length>2)return fail('停止时长条件最多接受两个参数')
+            if(comparison!==null||hours!==null){
+              if(typeof comparison!=='string'||!['<','<=','==','!=','>=','>'].includes(comparison)
+                ||(typeof hours!=='number'&&typeof hours!=='bigint')||!Number.isFinite(Number(hours))||hours<0)
+                return fail('停止时长条件需要比较符和非负有限小时数')
+              const duration=state.config.majorMaintenanceDurationHours
+              if(duration===undefined||!Number.isFinite(duration)||duration<=0||!comparisonValue(duration,hours,comparison))return Infinity
+            }
             const remaining=(state.config.majorMaintenanceStartHours??Infinity)-state.time
             return remaining>0?remaining:Infinity
           },5+args.reduce((total,arg)=>total+arg.nodes,0),64)
@@ -260,18 +278,20 @@ export function compileBackupExpression(source: unknown, participants: Set<strin
         else observedOperatorKeysStatic=false
         if(!take(']'))return fail('干员下标不完整')
         const attribute=tokens[cursor++]
-        if(attribute?.kind!=='attribute'||!['current_room','is_resting','is_working','current_mood'].includes(attribute.member!))return fail(`原生安全模型不支持干员属性 ${attribute?.member??attribute?.text??''}`)
+        if(attribute?.kind!=='attribute'||!['current_room','current_index','is_resting','is_working','current_mood'].includes(attribute.member!))return fail(`原生安全模型不支持干员属性 ${attribute?.member??attribute?.text??''}`)
+        const property=attribute.member==='current_room'||attribute.member==='current_index'
         const called=peek()==='(',args=called?argumentsFor(attribute.member!):[]
-        if(attribute.member!=='current_room'&&!called)return fail('干员观测方法需要调用括号')
+        if(!property&&!called)return fail('干员观测方法需要调用括号')
         return node(state => {
           const selected=name(state),inputs=args.map(arg=>arg(state))
           if(typeof selected!=='string')return fail('干员下标必须是字符串')
           const id=resolveOperatorCharId(selected)
           if(!OPERATOR_MAP.has(id))return fail(`未知干员 ${selected}`)
-          if(inputs.length||attribute.member==='current_room'&&called)return fail('干员观测方法参数不正确')
+          if(inputs.length||property&&called)return fail('干员观测方法参数不正确')
           const source=state.mowerSource?.data.operators
           if(source&&!Object.prototype.hasOwnProperty.call(source,id)||!source&&!Object.prototype.hasOwnProperty.call(state.morale,id))return fail(`缺少 ${selected} 的干员观测`)
-          const observed=state.mowerSource?.data.operators[id]
+          const observed=source?.[id]
+          if (attribute.member === 'current_index') return BigInt(observed?.currentIndex ?? actualIndex(state, id))
           const room = observed?.currentRoom??actualRoom(state, id)
           if (attribute.member === 'is_resting') return room.startsWith('dormitory_')
           if (attribute.member === 'is_working') return roomName.test(room) && !room.startsWith('dormitory_')
@@ -382,6 +402,7 @@ export function compileBackupExpression(source: unknown, participants: Set<strin
     usesFacilityProduct: tokens.some(token=>token.kind==='query'&&['facility_product','facility_product_count','facility_product_type_count'].includes(token.member!)),
     usesFacilityObservation:tokens.some(token=>token.kind==='query'&&['facility_type','facility_operator_count'].includes(token.member!)),
     usesMasteryPlan: tokens.some(token=>token.kind==='query'&&['facility_has_mastery_plan','facility_is_training','facility_is_protected'].includes(token.member!)),
+    usesCraftingPlan: tokens.some(token=>token.kind==='query'&&token.member==='facility_has_crafting_plan'),
     usesCurrentMood: tokens.some(token=>token.kind==='attribute'&&token.member==='current_mood'||token.kind==='query'&&['group_min_mood','group_max_mood'].includes(token.member!)),
   }
 }

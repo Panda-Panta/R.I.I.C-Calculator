@@ -185,12 +185,12 @@
                   aria-label="副表所属分组" data-test="plan-group-select" @update:value="setPlanGroups" />
               </div>
               <div class="field-col">
-                <label class="form-label">当前组内的生效方式</label>
+                <label class="form-label">组内生效方式</label>
                 <n-select :value="activePlan.type ?? 'global'" :options="backupTypeOptions"
                   aria-label="副表组内生效方式" data-test="plan-type-select" @update:value="setPlanType" />
               </div>
             </div>
-            <p class="membership-help">只在选中的当前组内生效。组内叠加允许多张同时生效；组内互斥仅保留一张。取消全部归属时回到默认组。</p>
+            <p class="membership-help">任一所属分组生效后，副表按自身条件参与调度。组内叠加允许多张同时生效。互斥副表每组限一张，共享时同时占用所有已生效归属组的名额。取消全部归属时回到默认组。</p>
           </div>
 
           <!-- Detail Tabs -->
@@ -306,6 +306,7 @@
                   />
 
                   <!-- Humanized Interpretation Box -->
+                  <p class="membership-help">干员的 current_index 从 0 开始，未进驻时为 -1。本地模拟不安排加工，op_data.facility_has_crafting_plan('factory') 始终为 False。</p>
                   <div class="humanized-box" data-test="trigger-humanized-preview">
                     <span class="humanized-tag">自然语言解释</span>
                     <span class="humanized-text">{{ humanizeBackupTrigger(activePlan.trigger) }}</span>
@@ -438,6 +439,8 @@
                   </p>
                 </div>
 
+                <BackupPolicyOverrides :workspace="store.workspace" :conf="activePlanConf" @change="updateConfValue" />
+
                 <!-- Conf List Fields -->
                 <div
                   v-for="field in confFields"
@@ -564,6 +567,7 @@ import { OPERATORS } from '../../domain/operators'
 import { useRosterWorkbenchStore } from '../../workbench/store'
 import BackupGroupEditor from './BackupGroupEditor.vue'
 import BackupGroupTasksEditor from './BackupGroupTasksEditor.vue'
+import BackupPolicyOverrides from './BackupPolicyOverrides.vue'
 import { backupGroupsForEditor, backupPlanMembership, normalizeBackupMembership } from '../../workbench/backupGroupHelpers'
 import {
   BACKUP_CONF_FIELDS,
@@ -721,6 +725,7 @@ function hasTasks(plan: MowerBackupPlan): boolean {
 
 function hasConfOverrides(plan: MowerBackupPlan): boolean {
   if (!plan.conf) return false
+  if (plan.conf.free_room != null || plan.conf.drone_count_limit != null || plan.conf.drone_room != null) return true
   return Object.values(plan.conf).some((v) => {
     if (Array.isArray(v)) return v.length > 0
     if (typeof v === 'string') return v.trim().length > 0

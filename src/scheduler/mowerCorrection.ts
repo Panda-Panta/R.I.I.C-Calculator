@@ -3,7 +3,8 @@ import {mowerDormCandidateMoodForOp} from './mowerDormMood'
 import {normalizeMowerSharedArrangement,mowerSameGroupPrimaryReplacement,mowerArrangementGroupTransitions} from './mowerSharedGroups'
 import {admitMowerDerivedTasks} from './mowerTaskDerivation'
 import {mowerActiveUrgentRecoveryNames} from './mowerUrgentRecovery'
-import {mowerGroupRecoveryWorkers,mowerRecoveryMoodComplete} from './mowerGroupRecovery'
+import {mowerGroupRecoveryDeadline,mowerGroupRecoveryWorkers,mowerRecoveryMoodComplete} from './mowerGroupRecovery'
+import {mowerForcedWorkGroups} from './mowerBackupGroupTasks'
 // Port of default agent_get_mood correction and prefer_resting_replacements.
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88 (MIT, Copyright 2021 Nano).
 import type {MowerOperatorState} from './mowerOperatorState'
@@ -65,14 +66,26 @@ function admitCorrectionPlan(
  if(meta){meta.dormSuppressed=dormSuppressed;meta.empty=!hasKeys(result);meta.usedPending=true;meta.validUntilMicros=-Infinity}
  return result
 }
-/** Port of resting_correction.off_duty_full_recovery_members, Mower b1a7c951 (MIT). */
-export function mowerOffDutyFullRecoveryMembers(data:MowerSchedulingData):Set<string> {
+/** Mower 721c6c3: forced work releases group waits, not an explicit personal rest requirement. */
+function activeGroupRecovery(data:MowerSchedulingData):ReadonlySet<string> {
+ if(!data.alpha||!hasKeys(data.groupRecoveryFullMembers))return EMPTY_STRING_SET
+ const working=mowerForcedWorkGroups(data)
+ let required:Set<string>|undefined
+ for(const group in data.groupRecoveryFullMembers){
+  if(data.groupShiftState[group]===false||working.has(group))continue
+  for(const name of mowerGroupRecoveryDeadline(data,group).requiredNames)(required??=new Set()).add(name)
+ }
+ return required??EMPTY_STRING_SET
+}
+
+/** Port of resting_correction.off_duty_full_recovery_members, Mower 721c6c3 (MIT). */
+export function mowerOffDutyFullRecoveryMembers(data:MowerSchedulingData,required=activeGroupRecovery(data)):Set<string> {
  const result=new Set<string>()
  if(!data.alpha)return result
  const ops=data.operatorList()
  for(let i=0;i<ops.length;i++){
   const op=ops[i]!
-  if(op.operatorType!=='high'||!op.restInFull||op.workaholic||isDormRoom(op.room))continue
+  if(op.operatorType!=='high'||!op.restInFull&&!required.has(op.name)||op.workaholic||isDormRoom(op.room))continue
   const curRoom=op.currentRoom
   if((curRoom&&!isDormRoom(curRoom))||(op.restMoodLimit&&data.restMoodComplete(op.name)))continue
   const mood=mowerDormCandidateMoodForOp(data,op)
@@ -104,7 +117,7 @@ export function mowerIsDormReplacement(data:MowerSchedulingData,name:string):boo
  const residentName=data.plan[curRoom]?.[op.currentIndex],resident=residentName?data.operators[residentName]:undefined
  return !!resident?.group&&resident.nativeName!=='菲亚梅塔'&&resident.replacement.includes(name)
 }
-export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:MowerTaskPlan):void {
+export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:MowerTaskPlan,required=activeGroupRecovery(data)):void {
  if(!hasKeys(plan))return
  const alpha=data.alpha,ops=data.operatorList(),opMap=data.operators,now=data.nowMicros
  const hasBackupExplicit=data.backupExplicitTasks.length>0
@@ -148,7 +161,7 @@ export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:Mow
  if(alpha){
   for(let i=0;i<ops.length;i++){
    const op=ops[i]!
-   if(op.operatorType!=='high'||!op.restInFull||op.workaholic||isDormRoom(op.room))continue
+   if(op.operatorType!=='high'||!op.restInFull&&!required.has(op.name)||op.workaholic||isDormRoom(op.room))continue
    const curRoom=op.currentRoom
    if((curRoom&&!isDormRoom(curRoom))||(op.restMoodLimit&&data.restMoodComplete(op.name)))continue
    const mood=mowerDormCandidateMoodForOp(data,op)
@@ -269,7 +282,8 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
  const hasBackupExplicit=data.backupExplicitTasks.length>0
  const nowMicros=data.nowMicros
  const dataPlan=data.plan
- const trackValidUntil=!!meta&&alpha&&explicitSlots.size===0&&!hasBackupExplicit&&!hasWaiting&&!hasBusy
+ // A group wait cap can expire before any physical bed deadline.
+ const trackValidUntil=!!meta&&alpha&&explicitSlots.size===0&&!hasBackupExplicit&&!hasWaiting&&!hasBusy&&!hasKeys(data.groupRecoveryFullMembers)
  let validUntilMicros=trackValidUntil?Infinity:-Infinity
  let {byRoom,epoch:posEpoch}=data.posRoomBuckets()
  for(const room in dataPlan){
@@ -432,7 +446,8 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
  }
  if(skipDorm)for(const room in plan)if(isDormRoom(room)&&plan[room]!.every(n=>n==='Free'||n==='Current')){delete plan[room];dormSuppressed=true}
  if(trainBusy)delete plan.train
- preferMowerRestingReplacements(data,plan)
+ const required=activeGroupRecovery(data)
+ preferMowerRestingReplacements(data,plan,required)
  if(alpha){
   if(hasSingleGroupDorm){
    alphaCorrectGroupDorms(data,plan)
@@ -504,11 +519,12 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
    if(offDutyOps){
     for(let i=0;i<offDutyOps.length;i++){
      const op=offDutyOps[i]!
-     if(op.restInFull&&!(op.restMoodLimit&&data.restMoodComplete(op.name))){
+     const needsFull=op.restInFull||required.has(op.name)
+     if(needsFull&&!(op.restMoodLimit&&data.restMoodComplete(op.name))){
       const mood=mowerDormCandidateMoodForOp(data,op)
       if(mood!==undefined&&mood<op.upperLimit)(offDuty??=[]).push(op.name)
       else if(trackValidUntil&&op.depletionRate!==0)validUntilMicros=-Infinity
-     }else if(trackValidUntil&&op.restInFull&&op.depletionRate!==0){
+     }else if(trackValidUntil&&needsFull&&op.depletionRate!==0){
       validUntilMicros=-Infinity
      }
      if(hasBackupExplicit&&mowerCoveredRecoveryPending(data,op))(covered??=[]).push(op.name)
@@ -521,11 +537,12 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
     if(hasBusy&&busyNames.has(op.name))continue
     const curRoom=op.currentRoom,isResting=isDormRoom(curRoom)
     const restingOrOff=!curRoom||isResting
-    if(op.restInFull&&restingOrOff&&!(op.restMoodLimit&&data.restMoodComplete(op.name))){
+    const needsFull=op.restInFull||required.has(op.name)
+    if(needsFull&&restingOrOff&&!(op.restMoodLimit&&data.restMoodComplete(op.name))){
      const mood=mowerDormCandidateMoodForOp(data,op)
      if(mood!==undefined&&mood<op.upperLimit)(offDuty??=[]).push(op.name)
      else if(trackValidUntil&&op.depletionRate!==0)validUntilMicros=-Infinity
-    }else if(trackValidUntil&&!curRoom&&op.restInFull&&op.depletionRate!==0){
+    }else if(trackValidUntil&&!curRoom&&needsFull&&op.depletionRate!==0){
      validUntilMicros=-Infinity
     }
     if(hasBackupExplicit&&mowerCoveredRecoveryPending(data,op))(covered??=[]).push(op.name)
@@ -606,13 +623,14 @@ export function planMowerCorrection(data:MowerSchedulingData,queue:MowerTaskQueu
 /** Port of _prepare_correction_recovery: a saved ordinary recall must first restore unfinished recovery. */
 export function prepareMowerCorrectionRecovery(data:MowerSchedulingData,task:MowerTask,pending:readonly MowerTask[]):boolean {
  if(!data.alpha||task.type!==T.SELF_CORRECTION||!task.derivedCorrection||task.metadata||task.arrangementStarted||task.backupShiftActive||task.backupExplicitSlots.size||task.productShiftLocked||task.exhaustSupport||task.ordinaryCoordination||task.preferredReplacementRestore||task.dormRecoveryRestore.length)return false
- const names=new Set([...mowerOffDutyFullRecoveryMembers(data)].filter(name=>{
+ const required=activeGroupRecovery(data)
+ const names=new Set([...mowerOffDutyFullRecoveryMembers(data,required)].filter(name=>{
   const op=data.operators[name]!,row=task.plan[op.room]
   return !data.busyRestingNames.has(name)&&row!==undefined&&op.index<row.length&&row[op.index]!=='Current'
  }))
  if(!names.size)return false
  const previous=JSON.stringify(task.plan)
- preferMowerRestingReplacements(data,task.plan)
+ preferMowerRestingReplacements(data,task.plan,required)
  completeMowerDepartedRecovery(data,task.plan,names,pending.filter(other=>other!==task))
  if(JSON.stringify(task.plan)===previous)return false
  delete task.backupShiftIntent;delete task.backupShiftConditions

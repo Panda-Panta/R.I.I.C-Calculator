@@ -1,5 +1,6 @@
 // Mower alpha b2d9ac8 exhaust_replacement.plan_exhaust_support (MIT).
 import {mowerUrgentRecallBlocked} from './mowerUrgentRecovery'
+import {mowerForcedWorkGroups} from './mowerBackupGroupTasks'
 import {planMowerReplacementHandoff,mowerRecallCanSustain,mowerRecallMoodAdmissible,mowerCoordinationPrimaryReplacement} from './mowerReplacementCoordination'
 import {mowerGroupRecoveryDeadline,mowerRecoveryReady} from './mowerGroupRecovery'
 import type {MowerSchedulingData} from './mowerSchedulingData'
@@ -70,6 +71,11 @@ function groupRecoveryRequiredNames(state:MowerSchedulingData,group:string):stri
 
 /** Search only dependencies encountered by failed admission, with fewest returned units first. */
 export function planMowerAlphaExhaustSupport(original:MowerSchedulingData,candidates:string[],options:MowerRestingOptions={}):MowerTaskPlan|undefined {
+ const working=mowerForcedWorkGroups(original)
+ if(working.size)for(const name of options.requestNames??candidates){
+  const op=original.operators[name]!
+  if(op&&working.has(op.group)&&original.isGroupShiftAnchor(op))return
+ }
  const pending:string[][]=[[]],visited=new Set([''])
  for(let cursor=0;cursor<pending.length;cursor++){
   const seeds=pending[cursor]!,dependencies=new Set<string>()
@@ -88,12 +94,12 @@ function planMowerAlphaExhaustAttempt(original:MowerSchedulingData,candidates:st
  for(const n of original.busyRestingNames)protectedNames.add(n)
  for(const n of original.reservedProductReplacements)protectedNames.add(n)
  if(options.reservedNames)for(const n of options.reservedNames)protectedNames.add(n)
- const required=new Set<string>(candidates)
+ const required=new Set<string>(candidates),sources=options.requestNames?new Set(options.requestNames):required
  const transitions:Record<string,boolean>={}
  const origOpsMap=original.operators
- for(let i=0;i<candidates.length;i++){
-  const op=origOpsMap[candidates[i]!]!
-  if(op.group&&original.isGroupShiftAnchor(op))transitions[op.group]=true
+ for(const name of sources){
+  const op=origOpsMap[name]!
+  if(op?.group&&original.isGroupShiftAnchor(op))transitions[op.group]=true
  }
  const replacements=(state:MowerSchedulingData,op:MowerOperatorState)=>op.multiGroup?mowerSharedReplacements(op,mowerRestingBindingGroups(state,op,required.has(op.name)?transitions:{})):op.replacement
  const covers=(state:MowerSchedulingData,op:MowerOperatorState)=>{
@@ -159,10 +165,10 @@ function planMowerAlphaExhaustAttempt(original:MowerSchedulingData,candidates:st
  const eligible=(state:MowerSchedulingData,name:string,target:MowerOperatorState)=>{
   const op=state.operators[name]
   if(!op)return false
-  const sameGroup=mowerCoordinationPrimaryReplacement(state,target,name,required)
+  const sameGroup=mowerCoordinationPrimaryReplacement(state,target,name,sources)
   return (!op.isHigh()||sameGroup)&&!protectedNames.has(name)&&!(hasReservedSlots&&reservedSlots!.has(op.currentRoom+'\0'+op.currentIndex))&&!selected.has(name)&&(!required.has(name)||sameGroup)&&!state.excludedCandidates.has(name)&&(op.currentRoom===target.room&&op.currentIndex===target.index||!state.dormReplacementForSlot(name,op.currentRoom,op.currentIndex))&&(target.room.startsWith('dorm')||!state.replacementExhausted(name,target))&&!isMasteryBusy?.(name)
  }
- const available=(state:MowerSchedulingData,name:string,target:MowerOperatorState)=>{const op=state.operators[name];return !!op&&eligible(state,name,target)&&(!op.currentRoom||op.isResting()||required.has(name)&&mowerCoordinationPrimaryReplacement(state,target,name,required)&&op.currentRoom===op.room&&op.currentIndex===op.index)}
+ const available=(state:MowerSchedulingData,name:string,target:MowerOperatorState)=>{const op=state.operators[name];return !!op&&eligible(state,name,target)&&(!op.currentRoom||op.isResting()||required.has(name)&&mowerCoordinationPrimaryReplacement(state,target,name,sources)&&op.currentRoom===op.room&&op.currentIndex===op.index)}
  const protectedRest=(state:MowerSchedulingData,name:string,groupCache?:Map<string,boolean>,nameCache?:Map<string,boolean>)=>{
   if(nameCache){const cached=nameCache.get(name);if(cached!==undefined)return cached}
   const op=state.operators[name]!
@@ -216,18 +222,8 @@ function planMowerAlphaExhaustAttempt(original:MowerSchedulingData,candidates:st
   const protectedGroupCache=new Map<string,boolean>(),protectedNameCache=new Map<string,boolean>()
   const blocked=(n:string)=>{
    const worker=sOps[n]!
-   let followingRequest=false
-   if(worker.multiGroup&&(!worker.independentRest||!worker.currentRoom&&state.canStandby(worker))){
-    const bindings=worker.groupBindings
-    for(let i=0;i<candidates.length;i++){
-     const other=candidates[i]!
-     if(other===n)continue
-     const otherOp=sOps[other]!
-     if(!state.isGroupShiftAnchor(otherOp))continue
-     for(let j=0;j<bindings.length;j++){if(bindings[j]!.group===otherOp.group){followingRequest=true;break}}
-     if(followingRequest)break
-    }
-   }
+   const followingRequest=worker.multiGroup&&(!worker.independentRest||!worker.currentRoom&&state.canStandby(worker))
+    &&!options.requestNames?.includes(n)&&(!worker.shiftGroup||!transitions[worker.shiftGroup])&&worker.groupBindings.some(binding=>transitions[binding.group])
    return required.has(n)&&!followingRequest||protectedNames.has(n)||(hasReservedSlots&&reservedSlots!.has(worker.room+'\0'+worker.index))||!!isMasteryBusy?.(n)||protectedRest(state,n,protectedGroupCache,protectedNameCache)||working(worker)&&worker.currentRoom!==worker.room
   }
   for(const n of returning)if(blocked(n))return
@@ -239,7 +235,7 @@ function planMowerAlphaExhaustAttempt(original:MowerSchedulingData,candidates:st
    recalled=actualReturns()
    for(const n of recalled)if(blocked(n))return
   }
-  if(!options.urgentExhaust&&!mowerRecallMoodAdmissible(original,recalled,candidates))return
+  if(!options.urgentExhaust&&!mowerRecallMoodAdmissible(original,recalled,candidates,options.requestNames))return
   const projected=projectMowerArrangements(original,[trial])
   const projOps=projected.operators
   for(let i=0;i<stateOps.length;i++){

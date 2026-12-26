@@ -1,7 +1,8 @@
 import type {MowerDependencyReturnAdmission} from './mowerTaskDerivation'
 import {projectMowerArrangements} from './mowerObservations'
 import {mowerExhaustGroups} from './mowerExhaustPolicy'
-import {mowerWorkingReplacementBlocked,mowerSameGroupPrimaryReplacement,mowerRestingBindingGroups,mowerSharedReplacements,normalizeMowerSharedArrangement,mowerArrangementGroupTransitions,commitMowerGroupShifts} from './mowerSharedGroups'
+import {mowerForcedWorkGroups} from './mowerBackupGroupTasks'
+import {mowerCoversWorkingPost,mowerWorkingReplacementBlocked,mowerSameGroupPrimaryReplacement,mowerRestingBindingGroups,mowerSharedReplacements,normalizeMowerSharedArrangement,mowerArrangementGroupTransitions,commitMowerGroupShifts} from './mowerSharedGroups'
 // Port of default plan_solver/resting/_get_resting_plan_legacy/try_reorder.
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88 (MIT, Copyright 2021 Nano).
 import {MowerExitError} from './mowerNativeErrors'
@@ -16,6 +17,8 @@ import {MowerTask,MOWER_TASK_TYPES as T,type MowerTaskPlan,type MowerTaskQueue,f
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
 const NEAR_TASK_MICROS=toMowerMicros(15/3600)
 export interface MowerRestingOptions {
+ /** Mower request_names: the initiating workers before expanding their shift groups. */
+ requestNames?:readonly string[]
  urgentExhaust?:boolean
  urgentRecoveryPendingSupporters?:ReadonlySet<string>
  dependencyReturn?:MowerDependencyReturnAdmission
@@ -81,7 +84,7 @@ function hasOwnKeys(obj:Record<string,unknown>):boolean {
  for(const _ in obj)return true
  return false
 }
-function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:string[],plan:MowerTaskPlan,options:MowerRestingOptions):boolean{
+function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:string[],plan:MowerTaskPlan,options:MowerRestingOptions,requestGroup?:string):boolean{
  const reservedProduct=data.reservedProductReplacements,reservedNames=options.reservedNames
  const hasResProd=reservedProduct.size>0,hasResNames=!!reservedNames?.size
  if(hasResProd||hasResNames){
@@ -91,16 +94,34 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:st
  const planHasKeys=hasOwnKeys(plan)
  const transitions=planHasKeys?mowerArrangementGroupTransitions(data,plan):{}
  const dOps=data.operators,dPlan=data.plan
+ const checkSlots=data.reservedProductBeds.size||options.reservedSlots?.size
+ const forcedWork=mowerForcedWorkGroups(data)
  for(let i=0;i<names.length;i++){
   const op=dOps[names[i]!]!
-  if(op.group&&data.isGroupShiftAnchor(op))transitions[op.group]=true
+  if(checkSlots){
+   const slot=alphaPosition(op.room,op.index)
+   if(data.reservedProductBeds.has(slot)||options.reservedSlots?.has(slot))return false
+  }
+  if(op.group&&data.isGroupShiftAnchor(op)){
+   if(requestGroup!==undefined){
+    if(op.group!==requestGroup)continue
+   }else if(options.requestNames){
+    if(!options.requestNames.some(name=>dOps[name]?.group===op.group&&data.isGroupShiftAnchor(dOps[name]!)))continue
+   }else if(op.shiftGroup&&names.some(name=>{
+    // Legacy callers may pass the already expanded members of a single group.
+    const owner=dOps[name]!
+    return owner.group!==op.shiftGroup&&mowerCoversWorkingPost(data,owner,op.name)
+   }))continue
+   if(forcedWork.has(op.group))return false
+   transitions[op.group]=true
+  }
  }
  let shared:MowerOperatorState[]|undefined
  if(data.hasMultiGroup()){
   const ops=data.operatorList()
   for(let i=0;i<ops.length;i++){const op=ops[i]!;if(op.multiGroup)(shared??=[]).push(op)}
  }
- const previousState=data.groupShiftState
+ const previousState=data.groupShiftState,previousFull=data.groupRecoveryFullMembers,previousReturn=data.groupRecoveryReturnMicros
  let previousBindings:{op:MowerOperatorState;group:string;replacement:string[]}[]|undefined
  let shiftedShared=false
  if(shared){
@@ -109,13 +130,24 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:st
   }
   if(shiftedShared){
    previousBindings=shared.map(op=>({op,group:op.group,replacement:op.replacement}))
-   data.groupShiftState={...previousState}
-   commitMowerGroupShifts(data,transitions)
   }
  }
  try {
+  if(shiftedShared){
+   // A hypothetical transition may drop a group's full-rest requirements and return time.
+   data.groupShiftState={...previousState}
+   data.groupRecoveryFullMembers={...previousFull}
+   data.groupRecoveryReturnMicros={...previousReturn}
+   commitMowerGroupShifts(data,transitions)
+  }
   const fia=options.fiaTargets??[]
   const agents=names.slice()
+  // Preserve both the admitted member and the cover already working their position.
+  let alreadyResting:Set<string>|undefined
+  for(const name of agents){
+   const op=dOps[name]!
+   if(!op.multiGroup&&op.isResting()&&data.getDormByName(name))(alreadyResting??=new Set()).add(name)
+  }
   if(agents.length>1){
    const now=data.nowMicros
    agents.sort((a,b)=>{
@@ -141,7 +173,8 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:st
   for(let i=0;i<agents.length;i++){
    const name=agents[i]!,op=dOps[name]!
    const opRoomPlan=dPlan[op.room]
-   if(!opRoomPlan||!op.multiGroup&&data.getDormByName(name))return false
+   if(!opRoomPlan)return false
+   if(alreadyResting?.has(name))continue
    const restBindingGroups=op.multiGroup?mowerRestingBindingGroups(data,op,transitions):undefined
    let candidates=op
    if(op.multiGroup){candidates=op.clone();candidates.replacement=mowerSharedReplacements(op,restBindingGroups!)}
@@ -161,7 +194,7 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:st
    const filtered:string[]=[]
    for(let j=0;j<rawCandidates.length;j++){
     const n=rawCandidates[j]!,target=dOps[n]
-    if(!target)continue
+    if(!target||alreadyResting?.has(n))continue
     const inSlot=target.currentRoom===op.room&&target.currentIndex===op.index
     const sameGroup=op.multiGroup?restBindingGroups!.some(group=>mowerSameGroupPrimaryReplacement(data,op,n,group)):mowerSameGroupPrimaryReplacement(data,op,n)
     const departing=sameGroup&&agents.includes(n)&&target.currentRoom===target.room&&target.currentIndex===target.index
@@ -357,6 +390,8 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:st
  }finally{
   if(shiftedShared){
    data.groupShiftState=previousState
+   data.groupRecoveryFullMembers=previousFull
+   data.groupRecoveryReturnMicros=previousReturn
    for(let i=0;i<previousBindings!.length;i++){const b=previousBindings![i]!;b.op.group=b.group;b.op.replacement=b.replacement}
   }
  }
@@ -374,7 +409,7 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
   for(let i=0;i<ops.length;i++){
    const op=ops[i]!
    if((op.room.charCodeAt(0)===100&&op.room.startsWith('dorm'))||!op.isHigh())continue
-   if(op.group&&data.canStandby(op))continue
+   if(op.group&&data.canStandby(op)||!op.hasNormalShift&&!op.independentRest)continue
    const mood=mowerDormCandidateMood(data,op.name)
    highOps.push(op)
    highMoods.push(mood)
@@ -416,6 +451,7 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
    return count>=idealVal
   }
   const ordinaryRequests:string[]=[],replacements:string[]=[],plan:MowerTaskPlan={},attempted=new Set<string>()
+  const forcedWork=mowerForcedWorkGroups(data)
   let highDone=false,availHigh=-1
   const bedTiers=new Int8Array(dorms.length)
   let bedTiersValid=false,hasTakableTierBed=false
@@ -465,6 +501,7 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
   const reservedProd=data.reservedProductReplacements,hasResProd=reservedProd.size>0
   for(let i=0;i<highOps.length;i++){
    const op=highOps[i]!
+   if(op.group&&forcedWork.has(op.group))continue
    const mood=moods.get(op.name)
    if(mood===undefined||(hasResProd&&reservedProd.has(op.name))||(hasReturning&&returningSet!.has(op.name))||(hasReturningGroups&&returningGroupsSet!.has(op.group))||(returningMemberGroups&&op.group&&returningMemberGroups.has(op.group))||replacements.includes(op.name))continue
    const tier=alphaRestingTier(data,op.name)
@@ -477,23 +514,23 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
    }
    if(!op.workshop){
     if(highDone){
-     if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+     if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
      if(op.group&&(attempted.has(op.group)||(exhaustGroups??=mowerExhaustGroups(data)).has(op.group)))continue
      if(!hasTakeoverException(op,tier))continue
     }else if(atIdeal(current+replacements.length)&&(availHigh>=0?availHigh:(availHigh=mowerAvailableFree(data)))===0){
      if(!hasTakeoverException(op,tier)){highDone=true;continue}
-     if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+     if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
     }else{
-     if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+     if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
     }
    }else{
     if(mowerAvailableFree(data,'low')===0)break
-    if(!thresholdPassed||data.isStandby(op.name)||(op.multiGroup&&(!op.independentRest||mowerRestingBindingGroups(data,op).length)))continue
+    if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
    }
    if(op.group&&(exhaustGroups??=mowerExhaustGroups(data)).has(op.group))continue
    if(op.group){if(attempted.has(op.group))continue;attempted.add(op.group)}
    const membersRo=op.group?data.shiftGroupMembersReadonly(op.group):[op.name]
-   if(!mowerGetRestingPlan(data,membersRo.slice(),replacements,plan,planOptions)){
+   if(!alphaGetRestingPlan(data,membersRo.slice(),replacements,plan,planOptions,op.group)){
     const members=membersRo.slice()
     options.onBlocked?.(members)
     let hasExhaustTask=false
@@ -506,7 +543,7 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
      if(hasExhaustTask)break
     }
     if(!hasExhaustTask){
-     const task=new MowerTask({type:T.EXHAUST_OFF,metadata:members.join(',')});task.ordinaryCoordination=true;task.coordinationRequestNames=members;task.timeMicros=now;queue.tasks.push(task)
+     const task=new MowerTask({type:T.EXHAUST_OFF,metadata:op.name});task.ordinaryCoordination=true;task.coordinationRequestNames=[op.name];task.timeMicros=now;queue.tasks.push(task)
     }
    }else{availHigh=-1;bedTiersValid=false;ordinaryRequests.push(op.name)}
   }

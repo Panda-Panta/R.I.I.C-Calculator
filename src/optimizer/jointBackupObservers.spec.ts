@@ -68,7 +68,7 @@ describe('joint backup external observers', () => {
 
   it('reuses identical whole-base contexts across pairs instead of repeatedly scoring them', () => {
     const { candidates, inventory } = fixture()
-    const repeated = Array.from({ length: 20 }, (_, index) => ({ ...candidates[index % 2]!, id: `copy-${index}` }))
+    const repeated = Array.from({ length: 20 }, (_, index) => ({ ...structuredClone(candidates[index % 2]!), id: `copy-${index}` }))
     const score = vi.spyOn(production, 'productionWorkspaceHourlyScore').mockReturnValue(100)
     expect(selectJointBackupTriggers(repeated, inventory)).toEqual([])
     expect(score).toHaveBeenCalledTimes(4)

@@ -45,6 +45,10 @@ export function compileMowerBackupQuery(member:string,name?:string):(state:Runti
       return Object.prototype.hasOwnProperty.call(observed,name!)?observed[name!]??null:null
     }
   }
+  if(member==='facility_has_crafting_plan'){
+    if(name!=='factory')return fail(`不支持的加工站位置：${name}`)
+    return ()=>false // The simulator has no Mower growth goals or workshop recipe queue.
+  }
   if(member==='facility_has_mastery_plan'||member==='facility_is_training'||member==='facility_is_protected'){
     if(name!=='train')return fail(`不支持的训练室位置：${name}`)
     return ()=>false // Local simulation has no pending or active training to protect.

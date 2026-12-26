@@ -22,6 +22,28 @@ function setup(conf: Record<string, unknown>, backups: Record<string, unknown>[]
 }
 
 describe('Mower alpha backup config layering', () => {
+  it('layers room clearing and drone overrides independently, including explicit false and empty room', () => {
+    const {state, activate} = setup({}, [
+      {free_room: true, drone_room: 'room_1_1', drone_count_limit: '85'},
+      {free_room: false, drone_room: '', drone_count_limit: 12},
+      {free_room: null, drone_room: null, drone_count_limit: null},
+    ])
+    const snapshot = () => [getMowerSourceRuntime(state).data.freeRoom, state.config.mowerDroneRoom, state.config.mowerDroneCountLimit]
+    expect(snapshot()).toEqual([false, null, 100])
+    activate([true, false, true])
+    expect(snapshot()).toEqual([true, 'room_1_1', 85])
+    activate([true, true, true])
+    expect(snapshot()).toEqual([false, null, 20])
+    activate([true, false, false])
+    expect(snapshot()).toEqual([true, 'room_1_1', 85])
+    activate([false, false, false])
+    expect(snapshot()).toEqual([false, null, 100])
+  })
+
+  it.each([{free_room: 'bad'}, {drone_count_limit: 1.5}, {drone_room: 7}, {drone_room: 'control'}])('rejects malformed scalar overrides %j', conf => {
+    expect(() => setup({}, [conf])).toThrow(/无人机|宿舍/)
+  })
+
   it.each(fields)('adds then removes %s entries, permits later re-addition and restores earlier layers', field => {
     const {base, state, controller, activate} = setup({[field]: ['芬']}, [
       {[field]: '香草,芬', removed_operators: {[field]: '芬,香草'}},

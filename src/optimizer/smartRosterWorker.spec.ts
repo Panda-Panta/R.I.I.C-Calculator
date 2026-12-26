@@ -5,6 +5,7 @@ const { run, dispose } = vi.hoisted(() => ({ run: vi.fn(), dispose: vi.fn() }))
 vi.mock('./smartRoster', () => ({ runSmartRosterParallel: run }))
 vi.mock('./candidateSimulationPool', () => ({
   CandidateSimulationPool: class { run = vi.fn(); dispose = dispose },
+  candidateConcurrency: () => 2,
 }))
 const worker = { onmessage: null as ((event: MessageEvent) => Promise<void>) | null, postMessage: vi.fn() }
 
@@ -27,6 +28,7 @@ it('sends a confirmed incumbent separately and keeps ordinary progress and compl
   const options = { enableMainOptimization: true, allowFreeCombinations: true, optimizationMaxSimulations: 3, optimizationTimeBudgetMs: 30000 }
   await worker.onmessage!({ data: { base: {}, entries: [], options } } as MessageEvent)
   expect(run.mock.calls[0]![2]).toEqual(options)
+  expect(run.mock.calls[0]![5]).toBe(2)
   expect(worker.postMessage.mock.calls.map(([message]) => message)).toEqual([
     { type: 'incumbent', report: incumbent },
     { type: 'progress', progress: { phase: 'searching', phaseProgress: .5, label: '优化中', bestScore: 100 } },
