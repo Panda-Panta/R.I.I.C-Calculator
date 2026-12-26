@@ -1,17 +1,12 @@
+import {normalizeMowerFileDroneLimit} from '../../domain/droneCapacity'
+export {normalizeMowerFileDroneLimit}
+
 /** Document migrations from Mower alpha ab0a4e5; unknown fields remain intact. */
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 import { effectiveMowerDormOrder, MOWER_DEFAULT_DORM_ORDER as defaultDormOrder } from '../../domain/mowerDormOrder'
 
 export function normalizeMowerDormOrder(value: string): string {
   return effectiveMowerDormOrder(value.split(',')).join(',')
-}
-
-/** Mower's plan schema applies the minimum to file settings, not local simulation overrides. */
-export function normalizeMowerFileDroneLimit(value: unknown): number {
-  const limit = typeof value === 'boolean' || typeof value === 'string' && /^[+-]?\d+(?:\.0+)?$/.test(value.trim())
-    ? Number(value) : value
-  if (typeof limit !== 'number' || !Number.isSafeInteger(limit)) throw new Error('高级设置中的无人机使用阈值必须为整数')
-  return Math.max(20, limit)
 }
 
 /** Recognizes direct calls in ordinary Python expressions without evaluating them.

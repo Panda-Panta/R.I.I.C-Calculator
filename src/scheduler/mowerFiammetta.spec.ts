@@ -11,6 +11,18 @@ describe('actual alpha Fiammetta cached readiness',()=>{
  })
 })
 
+it('excludes full and ineligible working targets from both ordered alpha and fallback choices',()=>{
+ const a=new MowerOperatorState({name:'A',mood:24,timeStampMicros:0})
+ const b=new MowerOperatorState({name:'B',room:'room_1_1',currentRoom:'room_1_1',mood:12,timeStampMicros:0,restInFull:true,exhaustRequire:true})
+ const data=new MowerSchedulingData({plan:{},operators:{A:a,B:b},alpha:true,dorms:[],nowMicros:0})
+ expect(selectMowerFiaTarget(data,['A','B'],false,1)).toBeUndefined()
+ expect(selectMowerFiaTarget(data,['A','B'],false,.9)).toBeUndefined()
+ expect(selectMowerFiaTarget(data,['B'],false,.9)).toBeUndefined()
+ a.mood=23
+ expect(selectMowerFiaTarget(data,['A','B'],false,.9)).toBe('A')
+ expect(selectMowerFiaTarget(data,['A','B'],true,.9)).toBeUndefined()
+})
+
 it('uses ordered candidates below the threshold and the lowest mood only when fool protection is off',()=>{
  const data=new MowerSchedulingData({plan:{},operators:{A:new MowerOperatorState({name:'A',mood:18,timeStampMicros:0}),B:new MowerOperatorState({name:'B',mood:10,timeStampMicros:0})},dorms:[],nowMicros:0})
  expect(selectMowerFiaTarget(data,['A','B'],false,.8)).toBe('A')

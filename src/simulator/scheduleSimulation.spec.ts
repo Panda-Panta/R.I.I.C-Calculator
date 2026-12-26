@@ -147,6 +147,15 @@ describe('time-dependent Mower schedule simulation',()=>{
   expect(r.rooms.find(x=>x.roomId==='room_1_1')!.averageEfficiencyPercent).toBeCloseTo((4*146+127)/5,2)
  })
 
+ it.each([{relief:[]}, {relief:['芬']}])('rejects a missing or relief-only charge target before the first task %#', ({relief})=>{
+  const ws=createDefaultWorkspace()
+  ws.mainPlan.facilities.room_1_1.slots=[{occupant:{kind:'operator',operatorId:'砾'},groupId:null,replacements:relief}]
+  ws.mainPlan.facilities.dormitory_1.slots=[{occupant:{kind:'operator',operatorId:'菲亚梅塔'},groupId:null,replacements:['芬']}]
+  const r=simulateSchedule(compileRosterSchedule(ws),{schedulingModel:'mower-alpha',sampleHours:5,maxEvents:100})
+  expect(r.elapsedHours).toBe(0)
+  expect(r.diagnostics).toContainEqual(expect.objectContaining({code:'INVALID_FIAMMETTA_TARGET',message:expect.stringContaining('芬')}))
+ })
+
  it('retains a full-to-full Fiammetta charge after initial recovery without exhausting the event budget',()=>{
   const ws=createDefaultWorkspace()
   ws.mainPlan.facilities.dormitory_1.slots=[{occupant:{kind:'operator',operatorId:'菲亚梅塔'},groupId:null,replacements:['重岳']}]

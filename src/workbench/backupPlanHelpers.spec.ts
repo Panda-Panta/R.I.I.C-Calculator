@@ -14,6 +14,13 @@ import {
 } from './backupPlanHelpers'
 
 describe('backupPlanHelpers', () => {
+  it('explains the zero-based current slot and the workshop query in trigger previews', () => {
+    const expression = "op_data.operators['芬'].current_index == 0 and not op_data.facility_has_crafting_plan('factory')"
+    expect(validateBackupTrigger(expression).valid).toBe(true)
+    expect(humanizeBackupTrigger(expression)).toContain('芬当前槽位')
+    expect(humanizeBackupTrigger(expression)).toContain('加工站有加工计划')
+  })
+
   describe('serializeBackupTrigger', () => {
     it('serializes string expressions directly', () => {
       expect(serializeBackupTrigger("op_data.operators['令'].is_resting() == True")).toBe("op_data.operators['令'].is_resting() == True")

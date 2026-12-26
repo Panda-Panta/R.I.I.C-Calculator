@@ -42,10 +42,50 @@ describe('native safe condition syntax',()=>{
   })
 
   it.each(['+1','2 ** +3','()','[1][0:1]',"True or ('a' * 2)","True or ('a' ** 2)",'012 == 12',
-    ...['mood','upper_limit','lower_limit','current_index','room','index','group','workaholic','exhaust_require','rest_in_full','operator_type','resting_priority'].map(member=>`True or op_data.operators['芬'].${member}`),
+    ...['mood','upper_limit','lower_limit','room','index','group','workaholic','exhaust_require','rest_in_full','operator_type','resting_priority'].map(member=>`True or op_data.operators['芬'].${member}`),
   ])('rejects nodes excluded from the native safe model: %s',text=>{
     expect(()=>compileBackupExpression(text,new Set())).toThrow('副表：')
   })
+
+  it('reads the physical slot index from work and dorm positions without a Mower source',()=>{
+    const state=createRosterRuntime({
+      positions:[{id:'central_1',roomId:'central',primary:'char_123_fang',candidates:[]}],
+      beds:[{id:'dormitory_1_3',roomId:'dormitory_1',vip:false}],
+    })
+    const expression=compileBackupExpression("op_data.operators['芬'].current_index",new Set())
+    expect(expression.observedOperatorDependenciesOnly).toBe(true)
+    expect(expression.evaluate(state)).toBe(1)
+    delete state.occupants.central_1
+    state.bedOccupants.dormitory_1_3='char_123_fang'
+    expect(expression.evaluate(state)).toBe(3)
+    delete state.bedOccupants.dormitory_1_3
+    expect(expression.evaluate(state)).toBe(-1)
+    expect(()=>compileBackupExpression("op_data.operators['芬'].current_index()",new Set()).evaluate(state)).toThrow('参数不正确')
+  })
+
+  it.each([['<',false],['<=',true],['==',true],['!=',false],['>=',true],['>',false]] as const)(
+    'compares total maintenance hours with %s independently of the remaining lead time',(comparison,matches)=>{
+      const state=createRosterRuntime({positions:[],beds:[],majorMaintenanceStartHours:1,majorMaintenanceDurationHours:6})
+      const query=compileBackupExpression(`op_data.major_maintenance_remaining_hours('${comparison}', 6)`,new Set())
+      expect(query.evaluate(state)).toBe(matches?1:Infinity)
+      state.time=.75
+      expect(query.evaluate(state)).toBe(matches ? .25 : Infinity)
+      state.time=1
+      expect(query.evaluate(state)).toBe(Infinity)
+    })
+
+  it.each([undefined,0])('keeps only unrestricted queries when duration is %s',majorMaintenanceDurationHours=>{
+    const state=createRosterRuntime({positions:[],beds:[],majorMaintenanceStartHours:1,majorMaintenanceDurationHours})
+    expect(compileBackupExpression('op_data.major_maintenance_remaining_hours()',new Set()).evaluate(state)).toBe(1)
+    expect(compileBackupExpression("op_data.major_maintenance_remaining_hours('<', 6)",new Set()).evaluate(state)).toBe(Infinity)
+  })
+
+  it.each(["'=', 6","'>=', -1","'>=', True","'>=', 1e309","'>='","None, 6","'<', 1, 2"])(
+    'checks maintenance arguments only on evaluation: %s',args=>{
+      const query=`op_data.major_maintenance_remaining_hours(${args})`
+      expect(()=>evaluate(query)).toThrow('停止时长条件')
+      expect(evaluate('True or '+query)).toBe(true)
+    })
 
   it('uses safe dynamic operator keys, permitted attributes and Unicode-aware indexing',()=>{
     const state=createRosterRuntime({positions:[{id:'room_1_1_0',roomId:'room_1_1',primary:'char_123_fang',candidates:[]}],beds:[]})

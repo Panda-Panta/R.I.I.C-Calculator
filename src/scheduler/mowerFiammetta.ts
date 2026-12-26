@@ -1,10 +1,17 @@
 // Source plan_fia target selection. Physical charging and restoration are task I/O.
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88; shared-follower priority: e470bb9be1 (MIT, Copyright 2021 Nano).
 import type {MowerSchedulingData} from './mowerSchedulingData'
+import {mowerDormCandidateMood} from './mowerDormMood'
+
+/** Mower alpha 721c6c3. An unobserved target or a personal rest limit is not evidence of 24 morale. */
+export function mowerFiaTargetsFull(data:MowerSchedulingData,targets:readonly string[]):boolean {
+ return data.alpha && targets.length > 0 && targets.every(name => mowerDormCandidateMood(data,name) === 24)
+}
+
 export function selectMowerFiaTarget(data:MowerSchedulingData,targets:string[],fool:boolean,threshold=.9):string|undefined {
  for(const name of targets){
   const op=data.operators[name]!,mood=op.currentMood(data.nowMicros)
-  if(mood>threshold*24||op.restInFull&&op.exhaustRequire&&!op.isResting())continue
+  if(data.alpha&&mood>=24||mood>threshold*24||op.restInFull&&op.exhaustRequire&&!op.isResting())continue
   if(op.group&&data.group(op.group).some(member=>{
    if(member===name)return false
    const peer=data.operators[member]!
@@ -14,7 +21,7 @@ export function selectMowerFiaTarget(data:MowerSchedulingData,targets:string[],f
   return name
  }
  if(fool||!targets.length)return undefined
- let target=targets[0]!,mood=24
+ let target=data.alpha?undefined:targets[0],mood=24
  for(const name of targets){
   const op=data.operators[name]!,current=op.currentMood(data.nowMicros)
   if(op.restInFull&&op.exhaustRequire&&!op.isResting())continue

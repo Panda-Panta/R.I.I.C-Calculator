@@ -2,7 +2,7 @@ import {resolveOperatorCharId} from '../domain/operatorIdentifiers'
 import {parseProduct} from '../domain/mowerProducts'
 import {assertMowerBackupRoomOwners, assertMowerBackupTaskRooms, mowerBackupRoomCapacity, prepareMowerBackupRoom} from '../domain/mowerBackupFacilities'
 import {declaredMowerGroups, readMowerBackupGroupTasks} from '../domain/mowerBackupGroupTasks'
-import {mergeMowerBackupConfig} from '../scheduler/mowerBackupConfig'
+import {readMowerBackupSettings, mergeMowerBackupConfig} from '../scheduler/mowerBackupConfig'
 import {readBackupGroups, readBackupMembership, type BackupGroup} from '../scheduler/backupGroups'
 import type {MowerGroupBinding, MowerRoomId, RosterWorkspace} from '../domain/roster'
 import type {ValidationIssue, ValidationResult} from './validate'
@@ -25,6 +25,7 @@ export function validateBackupPlans(workspace: RosterWorkspace, validate: (works
     let roomId: MowerRoomId = 'central'
     try {
       if (!record(raw) || raw.plan !== undefined && !record(raw.plan) || raw.conf !== undefined && !record(raw.conf) || raw.task !== undefined && !record(raw.task)) throw new Error('plan/conf/task 格式错误')
+      if (record(raw.conf)) readMowerBackupSettings(raw.conf, workspace)
       const {groupIds} = readBackupMembership(raw, groups)
       if (raw.group_tasks !== undefined) {
         shiftGroups ??= declaredMowerGroups(workspace)
@@ -61,13 +62,12 @@ export function validateBackupPlans(workspace: RosterWorkspace, validate: (works
         if (!Array.isArray(targets) || targets.some(name => typeof name !== 'string') || targets.length > mowerBackupRoomCapacity(workspace, room)) throw new Error(`任务房间或岗位数量无效：${room}`)
         task[room] = targets
       }
-      // Independent overlays need not be reachable: two backups can share a
-      // trigger and become valid only together. Only one unconditional backup
-      // proves that this isolated state can occur without condition analysis,
-      // provided it is admitted by every selectable group. Default globals do
-      // not bypass group selection. Conditional reachability stays advisory.
-      const admittedByEveryGroup = groups.every(group => groupIds.includes(group.id))
-      const reachable = workspace.compatibility.backupPlans.length === 1 && admittedByEveryGroup && (raw.trigger === true || typeof raw.trigger === 'string' && raw.trigger.trim() === 'True')
+      // The default group is always active. Other overlays can become valid
+      // only in combination, so keep unproven states advisory.
+      const trigger = raw.trigger
+      const always = trigger === true || typeof trigger === 'string' && trigger.trim() === 'True'
+        || record(trigger) && trigger.left === 'True' && !trigger.function && !trigger.operator && !trigger.right
+      const reachable = workspace.compatibility.backupPlans.length === 1 && groupIds.includes('default') && always
       try { assertMowerBackupRoomOwners(workspace, effective); assertMowerBackupTaskRooms(effective, task) }
       catch (error) {
         issues.push({code: 'INVALID_CONFIG', severity: reachable ? 'critical' : 'warning', roomId,

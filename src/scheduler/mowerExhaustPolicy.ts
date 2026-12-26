@@ -1,5 +1,6 @@
 // Preserve native group exhaustion admission (Mower e6c06a5b1, MIT).
 import type {MowerSchedulingData} from './mowerSchedulingData'
+import {mowerForcedWorkGroups} from './mowerBackupGroupTasks'
 import {mowerDormCandidateMoodForOp} from './mowerDormMood'
 import {restingThresholdFor,type MowerOperatorState} from './mowerOperatorState'
 import {MOWER_TASK_TYPES as T,type MowerTask} from './mowerTaskQueue'
@@ -23,7 +24,7 @@ export function mowerExhaustGroups(data:MowerSchedulingData):Set<string> {
   let hit=0,match=true
   for(let i=0;i<len;i++){
    const op=list[i]!
-   if(op.exhaustRequire&&op.group&&!op.multiGroup&&!isDormRoom(op.room)){
+   if(op.exhaustRequire&&op.group&&op.hasNormalShift&&!isDormRoom(op.room)){
     if(hit<cLen&&cOps[hit]===op&&cGroups[hit]===op.group){hit++}
     else{match=false;break}
    }
@@ -33,7 +34,7 @@ export function mowerExhaustGroups(data:MowerSchedulingData):Set<string> {
  let ops:MowerOperatorState[]|undefined,groupNames:string[]|undefined,set:Set<string>|undefined
  for(let i=0;i<len;i++){
   const op=list[i]!
-  if(op.exhaustRequire&&op.group&&!op.multiGroup&&!isDormRoom(op.room)){
+  if(op.exhaustRequire&&op.group&&op.hasNormalShift&&!isDormRoom(op.room)){
    if(!set){ops=[];groupNames=[];set=new Set()}
    ops!.push(op);groupNames!.push(op.group);set.add(op.group)
   }
@@ -52,10 +53,11 @@ export function mowerOrdinaryCoordinationNeeded(data:MowerSchedulingData,names:r
  if(!nLen)return false
  const ops=data.operators,busy=data.busyRestingNames,reservedProd=data.reservedProductReplacements,policy=data.policy
  let exhausted:Set<string>|undefined
+ const working=mowerForcedWorkGroups(data)
  const isEligible=(name:string):boolean=>{
   const op=ops[name]
-  if(!op||op.operatorType!=='high'||(op.multiGroup&&!op.independentRest)||(op.group&&!data.isGroupShiftAnchor(op))||op.isResting()||(op.restingPriority==='standby'&&data.isStandby(name))||op.room==='factory'||op.room==='train'||op.currentRoom==='factory'||op.currentRoom==='train'||(busy.size>0&&busy.has(name))||(reservedProd.size>0&&reservedProd.has(name))||op.exhaustRequire||op.workaholic||data.isFreeBlacklisted(name))return false
-  if(op.group&&(exhausted??=mowerExhaustGroups(data)).has(op.group))return false
+  if(!op||op.operatorType!=='high'||(!op.hasNormalShift&&!op.independentRest)||(op.group&&!data.isGroupShiftAnchor(op))||op.isResting()||(op.restingPriority==='standby'&&data.isStandby(name))||op.room==='factory'||op.room==='train'||op.currentRoom==='factory'||op.currentRoom==='train'||(busy.size>0&&busy.has(name))||(reservedProd.size>0&&reservedProd.has(name))||op.exhaustRequire||op.workaholic||data.isFreeBlacklisted(name))return false
+  if(op.group&&(working.has(op.group)||(exhausted??=mowerExhaustGroups(data)).has(op.group)))return false
   const mood=mowerDormCandidateMoodForOp(data,op,name)
   if(mood===undefined||mood>=op.upperLimit)return false
   const threshold=op.lowerLimit+(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)
@@ -67,7 +69,7 @@ export function mowerOrdinaryCoordinationNeeded(data:MowerSchedulingData,names:r
   const name=names[i]!,op=ops[name]
   if(!op||op.operatorType!=='high'||isDormRoom(op.room)||op.workaholic)continue
   if(op.multiGroup){
-   if(!op.independentRest)continue
+   if(!op.independentRest&&!op.shiftGroup)continue
    let followsRequestedGroup=false
    const bindings=op.groupBindings
    for(let j=0;j<nLen;j++){
@@ -92,7 +94,7 @@ export function mowerOrdinaryCoordinationNeeded(data:MowerSchedulingData,names:r
   if(group){
    const members=data.shiftGroupMembersReadonly(group)
    let anyEligible=false
-   for(let m=0;m<members.length;m++){if(isEligible(members[m]!)){anyEligible=true;break}}
+   for(let m=0;m<members.length;m++){if(ops[members[m]!]!.group===group&&isEligible(members[m]!)){anyEligible=true;break}}
    if(!anyEligible)return false
   }else{
    if(!isEligible(name))return false

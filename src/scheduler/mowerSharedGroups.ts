@@ -52,6 +52,12 @@ export function mowerArrangementGroupTransitions(data:MowerSchedulingData,plan:M
    if(!planName)continue
    const op=ops[planName]
    if(!op||!op.group||!data.isGroupShiftAnchor(op))continue
+   if(op.shiftGroup){
+    // Swapping into another group's post does not start this worker's
+    // own recovery, even when both bindings use the same cover.
+    if(name===op.name&&!data.groupIsResting(op.group))continue
+    if(mowerWorkingReplacementBlocked(data,[op.name],plan))continue
+   }
    if(name===op.name)transitions[op.group]=false
    else if(op.replacement.includes(name))transitions[op.group]??=true
   }
@@ -109,23 +115,41 @@ export function commitMowerGroupShifts(data:MowerSchedulingData,transitions:Mowe
   for(let i=0;i<multiOps.length;i++){
    const op=multiOps[i]!
    if(op.independentRest){op.group='';op.replacement=op.replacementsForGroup('').slice();continue}
+   if(op.shiftGroup)continue
    const resting=mowerRestingBindingGroups(data,op)
    if(resting.length){op.group=resting.includes(op.group)?op.group:resting[0]!;op.replacement=op.replacementsForGroup(op.group).slice()}
   }
  }
+}
+// A borrowed worker can itself be the owner of another borrowed worker's post.
+// Look at the assignment's binding, even when the owner normally rests elsewhere.
+export function mowerCoversWorkingPost(data:MowerSchedulingData,owner:MowerOperatorState,name:string):boolean {
+ return owner.multiGroup
+  ?owner.groupBindings.some(binding=>mowerSameGroupPrimaryReplacement(data,owner,name,binding.group))
+  :mowerSameGroupPrimaryReplacement(data,owner,name)
 }
 /** A primary covering another group's working slot cannot leave until that slot is released. */
 export function mowerWorkingReplacementBlocked(data:MowerSchedulingData,names:Iterable<string>,plan:MowerTaskPlan={}):boolean {
  const departing=names instanceof Set?names:new Set(names)
  if(!departing.size)return false
  const ops=data.operators,dataPlan=data.plan
+ for(const room in plan){
+  if(room.startsWith('dorm'))continue
+  const row=plan[room]!
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(!departing.has(name)||!ops[name]?.shiftGroup)continue
+   const owner=ops[dataPlan[room]?.[index]??'']
+   if(owner&&!departing.has(owner.name)&&mowerCoversWorkingPost(data,owner,name))return true
+  }
+ }
  for(const name of departing){
   const op=ops[name];if(!op||!op.currentRoom||op.isResting()||op.currentRoom===op.room&&op.currentIndex===op.index)continue
   const target=plan[op.currentRoom]?.[op.currentIndex]
   if(target&&target!=='Current'&&target!==name)continue
   const ownerName=dataPlan[op.currentRoom]?.[op.currentIndex]
   const owner=ownerName?ops[ownerName]:undefined
-  if(owner&&!departing.has(owner.name)&&mowerSameGroupPrimaryReplacement(data,owner,name))return true
+  if(owner&&!departing.has(owner.name)&&mowerCoversWorkingPost(data,owner,name))return true
  }
  return false
 }

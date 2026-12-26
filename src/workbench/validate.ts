@@ -237,7 +237,10 @@ export function validateRosterWorkspace(workspace: RosterWorkspace): ValidationR
         }
 
         const isFiam = isFiammetta(opId)
-        const isFiamInDorm = isDorm && isFiam
+        if (isFiam && (!isDorm || slotIndex === 1)) {
+          warnings.push({code: 'INVALID_CONFIG', severity: 'warning', roomId, slotIndex,
+            message: 'Mower 要求菲亚梅塔进驻宿舍，且不能安排在宿舍 2 号位。'})
+        }
         const isWorkaholic = workspace.mainPlan.conf.workaholic.includes(opId)
 
         // Missing replacements warning:
@@ -245,13 +248,14 @@ export function validateRosterWorkspace(workspace: RosterWorkspace): ValidationR
         // Fiammetta requires replacements (morale swap targets) and warns if missing.
         // Non-dormitory rooms require replacements.
         if (slot.replacements.length === 0) {
-          if ((!isDorm || isFiamInDorm) && !isWorkaholic) {
+          if (isFiam || !isDorm && !isWorkaholic) {
             warnings.push({
               code: 'NO_REPLACEMENT',
               severity: 'warning',
               roomId,
               slotIndex,
-              message: `${getRoomDisplayName(roomId, facility.type)} 席位干员 (${getOperatorName(opId)}) 未配置替补。`,
+              message: isFiam ? '菲亚梅塔未配置充能目标，Mower 要求指定排班中的其他主班干员。'
+                : `${getRoomDisplayName(roomId, facility.type)} 席位干员 (${getOperatorName(opId)}) 未配置替补。`,
             })
           }
         }

@@ -385,7 +385,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  const fastScreening=Boolean(options.fastScreening)
  schedule.assumptions.runOrderSimulationMode='ideal'
  schedule.assumptions.idealRunOrderWakeOnly=fastScreening?false:!options.experimentalDisableIdealWake
- if(options.production){
+ if(options.production && (options.production.droneTarget!==undefined || options.production.droneRoomId!==undefined || options.production.droneTradingRoomId!==undefined || schedule.assumptions.droneRoom===undefined)){
   const target=options.production.droneTarget??'gold'
   schedule.assumptions.droneRoom=target==='none'?null:options.production.droneRoomId??(target==='trading'?options.production.droneTradingRoomId??schedule.rooms.find(room=>room.type==='trading')?.roomId:schedule.rooms.find(room=>room.type==='manufacture'&&room.product===target)?.roomId)??null
  }
@@ -451,7 +451,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(fastScreening)diagnostic('FAST_SCREENING_SIMULATION_MODEL','快速粗排模拟模式：保留 Mower 换班、心情、宿舍恢复与技能公式，跳过 0.5 秒返房/1 秒通知/1 微秒外层时钟、纯唤醒跑单及非阈值干员心情分段，用于高速多候选筛选。')
   else if(runtimeConfig.mowerDeviceTiming)diagnostic('MOWER_IO_CLOCK_MODEL','Mower 每房返回 0.5 秒及无临近任务时的通知检查 1 秒已纳入时间线；识别与其他点击耗时按 0 处理。已完成 run 后仍有同刻任务时，外层单调时钟推进 1 微秒；该适配步长不改任务时刻。')
   if(runtimeConfig.mowerAlpha)diagnostic('MOWER_CONTINUOUS_MOOD_MODEL','本地心情及读取值使用连续数值，未复现游戏心情条像素与识别误差。关闭菲亚梅塔防呆时，接近满心情的微小缺额可能产生密集充能；模拟保留该策略，不添加额外冷却。')
-  backups=createBackupPlanController(schedule,state,{canUseFiammetta:id=>hasOperatorSkill({operatorRecords},id,'dorm_exchangeAp[000]')})
+  backups=createBackupPlanController(schedule,state,{disableDrones:options.production?.droneTarget==='none',canUseFiammetta:id=>hasOperatorSkill({operatorRecords},id,'dorm_exchangeAp[000]')})
   for(const d of backups.diagnostics)diagnostic(d.code,d.message)
  }catch(error){diagnostic('INVALID_RUNTIME',String(error));return report}
  const total=warmupHours+sampleHours,initial=state.initialMorale??{...state.morale}

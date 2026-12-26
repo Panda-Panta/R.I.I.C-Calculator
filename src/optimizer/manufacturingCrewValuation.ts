@@ -8,16 +8,16 @@ import { eligibleSingleRecoveryTargets, hasSingleRecoverySkill } from '../engine
 import { getTemporalSkillBoundaries } from '../engine/timeDependentSkills'
 import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
 import { compiledScheduleToRuntimeConfig } from '../scheduler/scheduleAdapter'
-import { createRosterRuntime, type RuntimeConfig } from '../scheduler/rosterRuntime'
+import { createRosterRuntimeFromOwnedConfig, type RuntimeConfig } from '../scheduler/rosterRuntime'
 import { getMowerSourceRuntime } from '../scheduler/mowerSourceRuntime'
 import { initializeMowerAlphaMoodLimits } from '../scheduler/mowerMoodLimits'
 import { MowerOperatorState } from '../scheduler/mowerOperatorState'
-import { physicalBackupOperatorIds } from './combinationModel'
+import { cloneWorkspace, physicalBackupOperatorIds } from './combinationModel'
 import { projectRosterConfig } from './rosterProjection'
 import { projectControlOutput } from './controlImpact'
 import { productionRoomId } from './productionSingletons'
 import { applyGeneratedWarmupPolicy, isWarmupOperatorInFacility } from './generatedWarmupPolicy'
-import { applyGeneratedRecoveryPolicy } from './generatedRecoveryPolicy'
+import { applyCompiledRecoveryPolicy } from './generatedRecoveryPolicy'
 import type { ManufacturingCrewColumn, ManufacturingCrewDomain } from './manufacturingCrewDomain'
 import type { CycleCrewColumn } from './crewAssignmentKernel'
 
@@ -66,6 +66,23 @@ const EPS = 1e-8
 const MORALE_BOUNDARIES = [0, 4, 8, 12, 16, 18, 20, 24]
 const clamp = (mood: number, upper: number) => mood < EPS ? 0 : mood > upper - EPS ? upper : mood
 const cellKey = (row: ManufacturingCrewColumn) => JSON.stringify([row.groupOrigin, row.roomId])
+// Only reused within a single column, with fixed seats, support, skills and policy.
+// Rates depend on activity, Ling/Dusk at 12 and full-morale Abyssal members.
+// Output also distinguishes Totter's four-point bands and strict gap > 12.
+function moodKey(actors: Actor[], moods: Record<string, number>, output: boolean): string {
+  let key = ''
+  for (const actor of actors) {
+    const mood = moods[actor.id]!
+    if (mood <= 0) key += 'z'
+    else if (mood <= EPS) key += 'e'
+    else if (output) {
+      const gap = Math.max(0, 24 - mood)
+      key += Math.floor(gap / 4) + (gap > 12 ? 'l' : mood > 12 ? 'h' : 'm')
+    } else key += mood >= 24 - EPS ? 'f' : mood > 12 ? 'h' : 'l'
+  }
+  return key
+}
+interface WorkProjections { scores: Map<string, number>; lastBoundary: number }
 class Unsupported extends Error { constructor(readonly code: string, message: string) { super(message) } }
 class Interrupted extends Error { constructor(readonly reason: 'timeLimit' | 'workLimit' | 'cancelled') { super(reason) } }
 function requireValue(value: unknown, code: string, message: string): asserts value { if (!value) throw new Unsupported(code, message) }
@@ -138,13 +155,21 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
     const byDorm = dorms.map(room => room.level > 0 ? room.slots.flatMap((slot, index) => slot.occupant.kind === 'free' ? [{ roomId: room.roomId, index }] : []) : [])
     const freeBeds: { roomId: MowerRoomId; index: number }[] = []
     for (let index = 0; index < Math.max(0, ...byDorm.map(beds => beds.length)); index++) for (const beds of byDorm) if (beds[index]) freeBeds.push(beds[index]!)
-    const runtime = (workspace: RosterWorkspace) => {
-      tick(); const compiled = compileRosterSchedule(workspace)
+    const configFrom = (workspace: RosterWorkspace) => {
+      const compiled = compileRosterSchedule(workspace)
       requireValue(!compiled.diagnostics.some(d => d.severity === 'error' || d.code === 'UNKNOWN_POLICY'), 'CREW_COMPILE', '条件参考排班不能完整编译。')
-      const config = compiledScheduleToRuntimeConfig(compiled); config.mowerAlpha = true
+      return compiledScheduleToRuntimeConfig(compiled)
+    }
+    const runtime = (workspace: RosterWorkspace, prepareRecovery = false) => {
+      tick()
+      // Recovery is derived in the default runtime. Only its unchanged config
+      // can be reused to build the separate alpha runtime for valuation.
+      let config = configFrom(workspace)
+      if (prepareRecovery && applyCompiledRecoveryPolicy(workspace, config)) config = configFrom(workspace)
+      config.mowerAlpha = true
       return config
     }
-    const baseRuntime = runtime(empty), lowData = getMowerSourceRuntime(createRosterRuntime(baseRuntime)).data
+    const baseRuntime = runtime(empty), lowData = getMowerSourceRuntime(createRosterRuntimeFromOwnedConfig(baseRuntime)).data
     requireValue(baseRuntime.mowerSourceRules && baseRuntime.mowerPolicy, 'CREW_RUNTIME_POLICY', '缺少明确的 Mower 参考策略。')
     const lowActors = new Map<string, Actor>(), templates = new Map<string, RosterWorkspace>(), configs = new Map<string, AppConfig>(), recoveryCache = new Map<string, Record<string, number>>()
     const cycleIds = new Map<string, string>(), profiles = new Set<string>(), byCell = new Map<string, Map<string, ManufacturingCrewMainProfile>>()
@@ -207,7 +232,7 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       return config
     }
     function referenceConfig(row: ManufacturingCrewColumn, moods: Record<string, number>): AppConfig {
-      tick(); const template = configTemplate(row), target = productionRoomId(row.roomId)
+      const template = configTemplate(row), target = productionRoomId(row.roomId)
       const config = { ...template, operatorMorale: { ...template.operatorMorale, ...moods }, rooms: template.rooms.map(room => room.id === target ? { ...room, operatorIds: [...row.seatOperatorIds], operatorCount: row.ids.length } : room) }
       config.zeroMoraleOperatorIds = [...new Set([...template.zeroMoraleOperatorIds, ...Object.entries(moods).filter(([, mood]) => mood <= EPS).map(([id]) => id)])]
       return config
@@ -243,7 +268,11 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       for (const actor of actors) { requireValue(Number.isFinite(rates[actor.id]) && rates[actor.id]! > 0, 'CREW_RECOVERY_RATE', '参考恢复率缺失、未量化或非正。'); selected[actor.id] = rates[actor.id]! }
       recoveryCache.set(key, selected); return selected
     }
-    function depletion(row: ManufacturingCrewColumn, actors: Actor[], moods: Record<string, number>): Record<string, number> {
+    function depletion(row: ManufacturingCrewColumn, actors: Actor[], moods: Record<string, number>, cache?: Map<string, Record<string, number>>): Record<string, number> {
+      tick() // Keep the reference-config budget and cancellation point on hits.
+      const key = cache ? moodKey(actors, moods, false) : ''
+      const cached = cache?.get(key)
+      if (cached) return cached
       const snapshot = currentMoraleRates(referenceConfig(row, moods))
       requireValue(!snapshot.unquantified.length, 'CREW_UNQUANTIFIED_MORALE', snapshot.unquantified.join('；'))
       const rates: Record<string, number> = {}
@@ -255,13 +284,21 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
         if (observed === undefined && moods[actor.id] !== undefined && moods[actor.id]! <= EPS) rates[actor.id] = 0
         else { requireValue(Number.isFinite(observed) && observed! >= 0, 'CREW_DEPLETION_RATE', '消耗率缺失、未量化或为负；不能当成永久在岗。'); rates[actor.id] = observed! }
       }
+      cache?.set(key, rates)
       return rates
     }
-    function pointScore(row: ManufacturingCrewColumn, actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, at: number, temporal: boolean): number {
+    function pointScore(row: ManufacturingCrewColumn, actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, at: number, cache?: WorkProjections): number {
       tick(); result.stats.projections++
       const moods = Object.fromEntries(actors.map(actor => [actor.id, clamp(initial[actor.id]! - rates[actor.id]! * at, actor.upperLimit)])), target = productionRoomId(row.roomId)
-      const output = projectControlOutput(referenceConfig(row, moods), { selectedRoomIds: [target], timeContext: { workHoursByOperator: new Map(actors.map(actor => [actor.id, temporal ? at : 0])), warmupModel: 'continuous' } }).rooms[0]
+      tick()
+      // Keep every integration midpoint. Continuous curves require the exact
+      // elapsed time until the last warmup threshold or cap has been reached.
+      const key = cache ? moodKey(actors, moods, true) + ':' + Math.min(at, cache.lastBoundary) : ''
+      const cached = cache?.scores.get(key)
+      if (cached !== undefined) return cached
+      const output = projectControlOutput(referenceConfig(row, moods), { selectedRoomIds: [target], timeContext: { workHoursByOperator: new Map(actors.map(actor => [actor.id, cache?.lastBoundary ? at : 0])), warmupModel: 'continuous' } }).rooms[0]
       requireValue(output && !output.diagnostics.length && Number.isFinite(output.daily.score), 'CREW_UNQUANTIFIED_OUTPUT', output?.diagnostics.join('；') ?? '产出投影缺失。')
+      cache?.scores.set(key, output.daily.score)
       return output.daily.score
     }
     function cuts(actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, end: number, temporal: boolean): number[] {
@@ -272,12 +309,13 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       }
       return [...new Set(points)].sort((a, b) => a - b)
     }
-    function integrate(row: ManufacturingCrewColumn, actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, start: number, end: number, temporal: boolean): number {
+    function integrate(row: ManufacturingCrewColumn, actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, start: number, end: number, cache: WorkProjections): number {
       if (end <= start) return 0
+      const temporal = cache.lastBoundary > 0
       const points = [start, ...cuts(actors, initial, rates, end, temporal).filter(at => at > start && at < end), end]; let value = 0
       for (let i = 0; i < points.length - 1; i++) {
         const a = points[i]!, b = points[i + 1]!, count = temporal ? Math.max(1, Math.ceil((b - a) / window.maxIntegrationStepHours)) : 1
-        for (let k = 0; k < count; k++) { tick(); const left = a + (b - a) * k / count, right = a + (b - a) * (k + 1) / count; value += pointScore(row, actors, initial, rates, (left + right) / 2, temporal) * (right - left) }
+        for (let k = 0; k < count; k++) { tick(); const left = a + (b - a) * k / count, right = a + (b - a) * (k + 1) / count; value += pointScore(row, actors, initial, rates, (left + right) / 2, cache) * (right - left) }
       }
       return value
     }
@@ -290,7 +328,7 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       if (row.role === 'backup') requireValue(row.ids.every(id => !isWarmupOperatorInFacility(id, baseline.mainPlan.facilities[row.roomId].type, domain.inventory)), 'CREW_WARMUP_BACKUP', '普通替班会被主班召回，不能保证暖机成员按耗尽休息。')
     }
     function mainProfile(row: ManufacturingCrewColumn): ManufacturingCrewMainProfile {
-      result.stats.mainEvaluations++; const workspace = structuredClone(background(row, 'main')), room = workspace.mainPlan.facilities[row.roomId]
+      result.stats.mainEvaluations++; const workspace = cloneWorkspace(background(row, 'main')), room = workspace.mainPlan.facilities[row.roomId]
       row.seatOperatorIds.forEach((id, index) => {
         const slot = room.slots[index]
         requireValue(slot, 'CREW_COLUMN_SEATS', '物理工位不足。')
@@ -298,27 +336,28 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       })
       const warmup = applyGeneratedWarmupPolicy(workspace, domain.inventory)
       requireValue(warmup.valid, 'CREW_WARMUP_POLICY', warmup.diagnostics.map(d => d.message).join('；'))
-      applyGeneratedRecoveryPolicy(workspace)
-      const compiled = runtime(workspace), policy = compiled.mowerPolicy!, data = getMowerSourceRuntime(createRosterRuntime(compiled)).data
+      const compiled = runtime(workspace, true), policy = compiled.mowerPolicy!, data = getMowerSourceRuntime(createRosterRuntimeFromOwnedConfig(compiled)).data
       const actors = cohortIds(row).map(id => { requireValue(data.operators[id], 'CREW_RUNTIME_ACTOR', '主班成员缺少实际运行时身份。'); return actorState(data.operators[id]!) })
       requireValue(actors.every(actor => !actor.workaholic && !actor.independentRest && !actor.multiGroup && actor.restingPriority !== 'standby'), 'CREW_UNSUPPORTED_REST_COHORT', '此有限模型只量化完整普通换班群体。')
       const groupPeers = Object.values(data.operators).filter(actor => actor.group === row.groupId && !actor.room.startsWith('dorm'))
       requireValue(groupPeers.every(actor => !actor.exhaustRequire || actors.some(member => member.id === actor.name)), 'CREW_FIXED_EXHAUST_ANCHOR', '固定且不随组休息的耗尽锚点不在此孤立周期模型内。')
       const exhaustMargin = groupPeers.some(actor => actor.restInFull) ? 10 : 30
       const recovery = recoveryRates(row, actors), moods = Object.fromEntries(actors.map(actor => [actor.id, actor.upperLimit])), phases: (WorkPhase | RestPhase)[] = []
-      const temporal = actors.some(actor => getTemporalSkillBoundaries(actor.id, { operatorRecords: records }).length), end = window.warmupHours + window.sampleHours
+      const end = window.warmupHours + window.sampleHours
+      const rateCache = new Map<string, Record<string, number>>()
+      const projections = { scores: new Map<string, number>(), lastBoundary: Math.max(0, ...actors.flatMap(actor => getTemporalSkillBoundaries(actor.id, { operatorRecords: records }))) }
       let time = 0, integral = 0, active = 0
       for (let index = 0; time < end - EPS; index++) {
         tick(); requireValue(index < maxPhases, 'CREW_PHASE_LIMIT', '有限参考事件数超过上限；没有假定已经收敛。')
-        const initial = { ...moods }, rates = depletion(row, actors, moods), mandatory = actors.filter(actor => actor.exhaustRequire), margin = exhaustMargin
+        const initial = { ...moods }, rates = depletion(row, actors, moods, rateCache), mandatory = actors.filter(actor => actor.exhaustRequire), margin = exhaustMargin
         const due = mandatory.length ? mandatory.map(actor => exhaustDue(moods[actor.id]!, actor.lowerLimit, rates[actor.id]!, margin)) : actors.map(actor => rates[actor.id]! > 0 ? Math.max(0, (moods[actor.id]! - normalThreshold(actor, policy.restingThreshold)) / rates[actor.id]!) : Infinity)
         const duration = Math.min(Math.min(...due), end - time)
         for (const at of cuts(actors, initial, rates, duration, false).slice(0, -1)) {
-          const t = Math.min(duration, at + 1e-7), sample = Object.fromEntries(actors.map(actor => [actor.id, clamp(initial[actor.id]! - rates[actor.id]! * t, actor.upperLimit)])), actual = depletion(row, actors, sample)
+          const t = Math.min(duration, at + 1e-7), sample = Object.fromEntries(actors.map(actor => [actor.id, clamp(initial[actor.id]! - rates[actor.id]! * t, actor.upperLimit)])), actual = depletion(row, actors, sample, rateCache)
           requireValue(actors.every(actor => sample[actor.id]! <= EPS || Math.abs(actual[actor.id]! - rates[actor.id]!) < EPS), 'CREW_VARIABLE_DEPLETION', '主段内存在未支持的消耗率变化。')
         }
         const lo = Math.max(0, window.warmupHours - time)
-        if (duration > lo) { integral += integrate(row, actors, initial, rates, lo, duration, temporal); active += duration - lo }
+        if (duration > lo) { integral += integrate(row, actors, initial, rates, lo, duration, projections); active += duration - lo }
         phases.push({ role: 'main', start: time, duration, initial, rates, mandatory: mandatory.map(actor => actor.id), marginMinutes: mandatory.length ? margin : null })
         for (const actor of actors) moods[actor.id] = clamp(moods[actor.id]! - rates[actor.id]! * duration, actor.upperLimit)
         time += duration; if (time >= end - EPS) break
@@ -342,7 +381,7 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       const initial = Object.fromEntries(actors.map(actor => [actor.id, actor.upperLimit])), rates = depletion(row, actors, initial), recovery = recoveryRates(row, actors)
       const maximum = Math.max(0, ...choices.flatMap(p => p.phases.filter(phase => phase.role === 'backup').map(phase => phase.duration))), points = cuts(actors, initial, rates, maximum, false)
       const segments: { start: number; end: number; score: number }[] = []
-      for (let i = 0; i < points.length - 1; i++) { tick(); const start = points[i]!, end = points[i + 1]!; segments.push({ start, end, score: pointScore(row, actors, initial, rates, (start + end) / 2, false) }) }
+      for (let i = 0; i < points.length - 1; i++) { tick(); const start = points[i]!, end = points[i + 1]!; segments.push({ start, end, score: pointScore(row, actors, initial, rates, (start + end) / 2) }) }
       const cumulative = (at: number) => segments.reduce((sum, segment) => sum + Math.max(0, Math.min(at, segment.end) - segment.start) * segment.score, 0)
       const compatibleCycleKeys: string[] = [], scoreByCycleKey: Record<string, number> = {}
       for (const profile of choices) {
@@ -393,10 +432,11 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
           if (result.mainProfiles) result.mainProfiles[row.id] = profile
           // Close a new clock against the already valid initial cover immediately.
           // A budget stop must not discard its old compatible clock/table values.
+          if (!newCycle) return
           const original = initialBackups.get(cellKey(row))
           const cover = original && original.ids.every(id => !row.ids.includes(id)) ? original
             : availableBackups.get(cellKey(row))?.find(candidate => candidate.ids.every(id => !row.ids.includes(id)))
-          if (newCycle && cover && (values.get(cover.id)?.role === 'backup' || availableBackups.size > 0)) {
+          if (cover && (values.get(cover.id)?.role === 'backup' || availableBackups.size > 0)) {
             try {
               validate(cover)
               extendBackup(cover, [profile])

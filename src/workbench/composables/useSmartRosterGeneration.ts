@@ -8,6 +8,7 @@ import type { WorkbenchSession } from '../session'
 import type { useRosterWorkbenchStore } from '../store'
 
 type VerifiedRosterSnapshot = SmartRosterResult & { score: number }
+const INVENTORY_STORAGE_KEY = 'arcinc-operator-inventory-v1'
 
 function isVerifiedIncumbent(report: SmartRosterResult | null | undefined): report is VerifiedRosterSnapshot {
   return report?.status === 'draft' && !!report.workspace && typeof report.score === 'number' && Number.isFinite(report.score) &&
@@ -22,6 +23,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
   const hasVerifiedIncumbent = ref(false)
   interface GenerationJob {
     worker: Worker | null
+    entries: OwnedOperatorInput[]
     incumbent: VerifiedRosterSnapshot | null
     adopt: (report: SmartRosterResult) => void
   }
@@ -39,7 +41,10 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
   function stopGeneration(): void {
     const job = activeJob
     activeJob = null
-    if (job) releaseWorker(job)
+    if (job) {
+      job.incumbent = null
+      releaseWorker(job)
+    }
     isGeneratingRoster.value = false
     generationProgress.value = null
     hasVerifiedIncumbent.value = false
@@ -60,13 +65,21 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
     stopGeneration()
     replaceStatusMessage.value = '排班已变更，自动排班计算已中止，请重新生成。'
   }, { deep: true, flush: 'sync' })
-  onBeforeUnmount(stopGeneration)
+  watch(operatorInventory, checkActiveInventory, { deep: true, flush: 'sync' })
+  function onInventoryStorage(event: StorageEvent): void {
+    if (event.key === INVENTORY_STORAGE_KEY || event.key === null) checkActiveInventory()
+  }
+  if (typeof window !== 'undefined') window.addEventListener('storage', onInventoryStorage)
+  onBeforeUnmount(() => {
+    if (typeof window !== 'undefined') window.removeEventListener('storage', onInventoryStorage)
+    stopGeneration()
+  })
 
   function resolveGenerationInventory(): OwnedOperatorInput[] {
     if (operatorInventory.value.enabled && operatorInventory.value.valid && operatorInventory.value.entries.length > 0) {
       return operatorInventory.value.entries
     } else if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-      const rawInv = localStorage.getItem('arcinc-operator-inventory-v1')
+      const rawInv = localStorage.getItem(INVENTORY_STORAGE_KEY)
       if (rawInv) {
         try {
           const parsedInv = JSON.parse(rawInv)
@@ -82,6 +95,42 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
       }
     }
     return []
+  }
+
+  // Imported rows may be re-emitted by the settings panel with a new array identity.
+  function checkActiveInventory(): void {
+    const job = activeJob
+    if (!job) return
+    try {
+      const current = resolveGenerationInventory()
+      if (current.length === job.entries.length && job.entries.every((entry, index) => {
+        const row = current[index]
+        return row?.operator === entry.operator && row.elitePhase === entry.elitePhase && row.level === entry.level
+      })) return
+    } catch {
+      // If the fallback storage is unreadable, the input can no longer be confirmed.
+    }
+    stopGeneration()
+    replaceStatusMessage.value = '干员库已变更或无法读取，自动排班计算已中止，请重新生成。'
+  }
+
+  // Recheck before applying results because same-tab storage writes do not emit storage events.
+  function isCurrentJob(job: GenerationJob): boolean {
+    if (activeJob !== job) return false
+    checkActiveInventory()
+    return activeJob === job
+  }
+
+  function finishInterrupted(job: GenerationJob, error?: string): void {
+    if (!isCurrentJob(job)) return
+    const incumbent = job.incumbent
+    stopGeneration()
+    if (incumbent) {
+      job.adopt(incumbent)
+      replaceStatusMessage.value = `${error ?? '已结束优化'}，保留本次完整仿真确认的较优排班（加权预测：${incumbent.score.toFixed(1)} 分/日）。`
+    } else {
+      replaceStatusMessage.value = error ? `${error}。尚无可保留的已验证排班。` : '已中止自动排班计算。'
+    }
   }
 
   function handleAutoGenerate(explicitConfig?: SmartRosterConfig): void {
@@ -131,9 +180,6 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
     baseWorkspace.productionWeights = weights
     const cleanEntries: OwnedOperatorInput[] = JSON.parse(JSON.stringify(inventoryEntries))
     const isVitest = typeof process !== 'undefined' && Boolean(process.env?.VITEST)
-    const optimizationOptions = normalizeSmartRosterComparisonOptions(config)
-    const enableBackupGeneration = config?.enableBackupGeneration === true
-    const fastScreening = config?.fastScreening === true
     const runOptions = {
       productionWeights: weights,
       seed: (config?.seed !== undefined && config.seed >= 0)
@@ -143,10 +189,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
 
       simulationWarmupHours: config?.simulationWarmupHours ?? (isVitest ? 6 : 24),
       simulationSampleHours: config?.simulationSampleHours ?? (isVitest ? 18 : 72),
-      enableDeepSearch: config?.enableDeepSearch ?? false,
-      ...(fastScreening ? { fastScreening: true } : {}),
-      enableBackupGeneration,
-      ...optimizationOptions,
+      ...normalizeSmartRosterComparisonOptions(config),
       droneTarget: config?.droneTarget ?? 'none',
       droneRoomId: config?.droneRoomId || undefined,
     }
@@ -164,7 +207,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
             calculation.valuation?.stopReason === 'workLimit' || calculation.assignment && calculation.assignment.termination !== 'complete'
           optimizationNote = `${budgetReached ? '已到计算预算' : '分配计算受当前支持范围限制'}，采用完整仿真验证后的较优方案。`
         } else if (calculation?.status === 'invalid') {
-          optimizationNote = runOptions.enableDeepSearch || runOptions.enableBackupGeneration || runOptions.enableMainOptimization
+          optimizationNote = runOptions.enableHighQualitySearch || runOptions.enableDeepSearch || runOptions.enableBackupGeneration || runOptions.enableMainOptimization
             ? '分配优化未完成，已采用完整仿真验证的方案。'
             : '分配优化未完成，已验证并保留初始方案。'
         } else if (calculation?.status === 'unsupported') {
@@ -175,7 +218,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
         const comparisonLabel = jointBackup ? '联合主副表比较' : '持续优化'
         const comparisonWarning = report.diagnostics.filter(d =>
           d.code === 'MAIN_OPTIMIZATION_NO_QUALIFIED_RESULT' || d.code === 'MAIN_OPTIMIZATION_FAILED' ||
-          d.code.startsWith('JOINT_BACKUP_')).map(d => d.message).join('；')
+          d.code.startsWith('JOINT_BACKUP_') || d.code.startsWith('HIGH_QUALITY_')).map(d => d.message).join('；')
         let comparisonNote = ''
         if (comparison?.qualityRepaired) {
           comparisonNote = `${comparisonLabel}已采用工休完整性合格的方案。`
@@ -197,7 +240,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
         timelineData.value = null
         calculationError.value = null
         calculationStatus.value = report.calculationReport
-          ? fastScreening
+          ? runOptions.fastScreening
             ? `当前显示本次排班验证产出（高速粗排筛选，预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按精确时钟完整仿真计算并生成时间轴。`
             : `当前显示本次排班验证产出（预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按收益设置独立计算并生成时间轴。`
           : '排班已生成。点击「计算产出」可按收益设置计算产出并生成时间轴。'
@@ -207,7 +250,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
       }
     }
 
-    const job: GenerationJob = { worker: null, incumbent: null, adopt: onSmartRosterComplete }
+    const job: GenerationJob = { worker: null, entries: cleanEntries, incumbent: null, adopt: onSmartRosterComplete }
     activeJob = job
     function rememberIncumbent(report: SmartRosterResult): void {
       if (activeJob !== job || !isVerifiedIncumbent(report)) return
@@ -233,20 +276,19 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
           } else if (event.data.type === 'incumbent') {
             rememberIncumbent(event.data.report)
           } else if (event.data.type === 'complete') {
+            if (!isCurrentJob(job)) return
             // Release the snapshot before adopting its own workspace so that
             // the edit watcher cannot cancel a successful result application.
             stopGeneration()
             onSmartRosterComplete(event.data.report)
           } else if (event.data.type === 'error') {
-            stopGeneration()
-            replaceStatusMessage.value = `自动排班生成失败：${event.data.error}`
+            finishInterrupted(job, `自动排班生成失败：${event.data.error}`)
           }
         }
         worker.onerror = (err) => {
-          if (activeJob !== job) return
-          stopGeneration()
-          replaceStatusMessage.value = `自动排班任务发生错误：${err.message || 'Worker 执行失败'}`
+          finishInterrupted(job, `自动排班任务发生错误：${err.message || 'Worker 执行失败'}`)
         }
+        worker.onmessageerror = () => finishInterrupted(job, '自动排班任务发生错误：无法读取 Worker 消息')
         worker.postMessage({
           base: baseWorkspace,
           entries: cleanEntries,
@@ -261,26 +303,20 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
 
     try {
       const report = runSmartRoster(baseWorkspace, cleanEntries, runOptions, receiveProgress)
-      if (activeJob !== job) return
+      if (!isCurrentJob(job)) return
       stopGeneration()
       onSmartRosterComplete(report)
     } catch (err: unknown) {
-      if (activeJob !== job) return
-      stopGeneration()
-      replaceStatusMessage.value = `自动排班生成失败：${err instanceof Error ? err.message : String(err)}`
+      finishInterrupted(job, `自动排班生成失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
       if (activeJob === job) stopGeneration()
     }
   }
 
   function handleAbortAutoGenerate(): void {
-    const job = activeJob
-    const incumbent = job?.incumbent
-    stopGeneration()
-    if (job && incumbent) {
-      job.adopt(incumbent)
-      replaceStatusMessage.value = `已结束优化，保留本次完整仿真确认的较优排班（加权预测：${incumbent.score.toFixed(1)} 分/日）。`
-    } else {
+    if (activeJob) finishInterrupted(activeJob)
+    else if (isGeneratingRoster.value) {
+      stopGeneration()
       replaceStatusMessage.value = '已中止自动排班计算。'
     }
   }

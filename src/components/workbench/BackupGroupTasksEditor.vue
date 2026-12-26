@@ -1,7 +1,7 @@
 <template>
   <section class="group-tasks" aria-label="绑组任务">
     <h3>绑组任务</h3>
-    <p>副表可要求现有绑组整组上下班。整组上班在副表生效时执行一次。下班也可以持续到副表退出。</p>
+    <p>整组上班或下班可在副表生效时执行一次，也可强制保持到副表退出。下班还可选择允许协调回班的持续休息。</p>
     <template v-if="state.error">
       <p class="task-error" role="alert">{{ state.error }}</p>
       <n-button type="error" secondary size="small" @click="emit('update:value', [])">清除无效绑组任务</n-button>
@@ -20,7 +20,7 @@
           @update:value="updateAction(index, $event)"
         />
         <n-select
-          :value="task.mode" :options="modeOptions" :disabled="task.action === 'on'" size="small"
+          :value="task.mode" :options="modeOptions[task.action]" size="small"
           aria-label="执行方式" :data-test="`backup-group-task-mode-${index}`"
           @update:value="updateMode(index, $event)"
         />
@@ -51,11 +51,15 @@ const actionOptions = [
   { label: '整组下班', value: 'off' },
   { label: '整组上班', value: 'on' },
 ]
-const modeOptions = [
-  { label: '生效时执行一次', value: 'once' },
-  { label: '持续休息（允许协调回班）', value: 'while_active' },
-  { label: '强制休息（禁止协调回班）', value: 'forced' },
-]
+const once = { label: '生效时执行一次', value: 'once' }
+const modeOptions = {
+  on: [once, { label: '强制保持上班', value: 'forced' }],
+  off: [
+    once,
+    { label: '持续休息（允许协调回班）', value: 'while_active' },
+    { label: '强制休息（禁止协调回班）', value: 'forced' },
+  ],
+}
 const state = computed(() => {
   try { return { tasks: readMowerBackupGroupTasks(props.value), error: '' } }
   catch (error) { return { tasks: [], error: error instanceof Error ? error.message : String(error) } }
@@ -79,10 +83,12 @@ function updateGroup(index: number, group: string) {
   if (availableOptions.value.some(option => option.value === group)) updateTask(index, { group })
 }
 function updateAction(index: number, action: MowerBackupGroupTask['action']) {
-  updateTask(index, action === 'on' ? { action, mode: 'once' } : { action })
+  const reset = action === 'on' && state.value.tasks[index]?.mode === 'while_active'
+  updateTask(index, reset ? { action, mode: 'once' } : { action })
 }
 function updateMode(index: number, mode: MowerBackupGroupTask['mode']) {
-  if (state.value.tasks[index]?.action === 'off') updateTask(index, { mode })
+  const task = state.value.tasks[index]
+  if (task && modeOptions[task.action].some(option => option.value === mode)) updateTask(index, { mode })
 }
 function addTask(group: string) {
   if (availableOptions.value.some(option => option.value === group)) {

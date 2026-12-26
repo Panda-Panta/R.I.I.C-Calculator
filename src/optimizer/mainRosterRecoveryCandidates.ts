@@ -21,6 +21,7 @@ interface Options {
   maxCandidates?: number
   userBase?: RosterWorkspace
   allowFreeCombinations?: boolean
+  chargeOnly?: boolean
 }
 const FIA = id('菲亚梅塔')
 const MAX_CANDIDATES = 8
@@ -38,6 +39,28 @@ const memberKey = (members: readonly string[]): string => [...new Set(members.ma
 const orderedTargetKey = (members: readonly string[]): string => members.map(id).join('|')
 const originalRecoverySlot = (room: MowerFacility, slot: MowerSlot | undefined): boolean => room.type === 'dormitory' &&
   slot?.occupant.kind === 'operator' && (id(slot.occupant.operatorId) === FIA || slot.dormitoryResident !== false)
+
+/**
+ * Preserve the anchor. When synthesis repeats its generated Fiammetta list on
+ * another primary, spend the other existing trial on a different recovery plan.
+ * A different order is already a distinct plan. Existing slots and references
+ * remain protected by the same checks used during explicit optimization.
+ */
+export function proposeDistinctChargePlan(
+  anchor: RosterWorkspace, alternative: RosterWorkspace, inventory: OperatorInventory, options: Options,
+): Candidate | undefined {
+  const order = (workspace: RosterWorkspace) => {
+    for (const room of Object.values(workspace.mainPlan.facilities)) {
+      if (room.type !== 'dormitory' || room.level <= 0) continue
+      const slot = room.slots.find(slot => slot.occupant.kind === 'operator' && id(slot.occupant.operatorId) === FIA)
+      if (slot) return orderedTargetKey(slot.replacements)
+    }
+    return undefined
+  }
+  const original = order(anchor)
+  if (!original || original !== order(alternative)) return undefined
+  return generateMainRosterRecoveryCandidates(alternative, inventory, {...options, maxCandidates: 1, chargeOnly: true}).candidates[0]
+}
 
 /** Recovery proposals only: static group value, initial consumption and dormitory
  * snapshots are search hints. The caller retains the original anchor and must
@@ -168,6 +191,11 @@ export function generateMainRosterRecoveryCandidates(
       draft.mainPlan.facilities[fia.room.roomId].slots[fia.index]!.replacements = ordered
       family.push({ id: `recovery-fia-${label}`, workspace: draft })
     }
+    if (options.chargeOnly) {
+      if (byRate[0]) targets('work-rate', byRate[0].targets)
+      if (!fiaDrafts.length && byValue[0]) targets('whole-group', byValue[0].targets)
+      return {candidates: fiaDrafts, diagnostics}
+    }
     if (byValue[0]) targets('whole-group', byValue[0].targets)
     if (byPressure[0]) targets('recovery-pressure', byPressure[0].targets)
     if (byRate[0]) targets('work-rate', byRate[0].targets)
@@ -182,6 +210,7 @@ export function generateMainRosterRecoveryCandidates(
     }
     if (groups.some(group => group.value === null)) diagnostics.push({ code: 'RECOVERY_GROUP_VALUE_UNKNOWN', message: '部分完整组产出边际未知；保留耗速/床位压力提案，不将未知视为零收益。' })
   }
+  if (options.chargeOnly) return {candidates, diagnostics}
   // Keep the first complete-group proposal first, including the one-candidate
   // path, but do not fill a larger budget before other recovery families exist.
   if (limit === 1 && fiaDrafts[0]) {

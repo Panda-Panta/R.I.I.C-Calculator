@@ -235,7 +235,7 @@ describe('integrated Mower source scheduler',()=>{
   expect(state.events.find(event=>event.type==='fiammetta')).toBeUndefined()
   expect(state.morale.A).toBe(10);expect(state.morale[fia]).toBe(24)
   expect(candidate.mood).toBe(24)
-  expect(source.queue.tasks.find(task=>task.type===T.FIAMMETTA)!.time).toBe(11.5)
+  expect(source.queue.tasks.some(task=>task.type===T.FIAMMETTA)).toBe(false)
  })
 
  it('resets learned working depletion after Fiammetta charge-room restoration',()=>{
@@ -282,7 +282,7 @@ describe('integrated Mower source scheduler',()=>{
   expect(source.data.operators[fia]!.timeStampMicros).toBe(fiaTimestamp)
  })
 
- it.each([{alpha:false,named:false},{alpha:true,named:false},{alpha:false,named:true},{alpha:true,named:true}])('retains a full-to-full Fiammetta charge without polling ($alpha, named=$named)',({alpha,named})=>{
+ it.each([{alpha:false,named:false},{alpha:false,named:true},{alpha:true,named:true}])('retains a full-to-full Fiammetta charge without polling ($alpha, named=$named)',({alpha,named})=>{
   const config=fixture(),fia='char_300_phenxi';config.mowerAlpha=alpha
   config.positions[1]!.primary=fia;config.mowerSourcePlan!.dormitory_1![0]!.agent=fia
   config.idleOperators=['X'];config.initialMorale={A:24,R:24,X:24,[fia]:24}

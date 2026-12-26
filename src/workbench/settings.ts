@@ -47,20 +47,31 @@ export interface SmartRosterConfig {
   allowFreeCombinations?: boolean
   optimizationMaxSimulations?: number
   optimizationTimeBudgetMs?: number
+  /** High-quality comparison has independent budgets and always uses exact clocks. */
+  enableHighQualitySearch?: boolean
+  enableNeuralRanking?: boolean
+  highQualityMaxSimulations?: number
+  highQualityTimeBudgetMs?: number
   droneTarget: 'gold' | 'exp' | 'trading' | 'none'
   droneRoomId?: string
   seed: number
 }
 
 type SmartRosterOptimizationConfig = Pick<SmartRosterConfig,
-  'enableMainOptimization' | 'allowFreeCombinations' | 'optimizationMaxSimulations' | 'optimizationTimeBudgetMs'>
-type SmartRosterComparisonConfig = SmartRosterOptimizationConfig & Pick<SmartRosterConfig, 'enableBackupGeneration'>
+  'enableMainOptimization' | 'allowFreeCombinations' | 'optimizationMaxSimulations' | 'optimizationTimeBudgetMs' |
+  'enableHighQualitySearch' | 'enableNeuralRanking' | 'highQualityMaxSimulations' | 'highQualityTimeBudgetMs'>
+type SmartRosterComparisonConfig = SmartRosterOptimizationConfig & Pick<SmartRosterConfig,
+  'enableDeepSearch' | 'fastScreening' | 'enableBackupGeneration'>
 
 export const SMART_ROSTER_OPTIMIZATION_DEFAULTS: Required<SmartRosterOptimizationConfig> = {
   enableMainOptimization: false,
   allowFreeCombinations: false,
   optimizationMaxSimulations: 3,
   optimizationTimeBudgetMs: 30000,
+  enableHighQualitySearch: false,
+  enableNeuralRanking: false,
+  highQualityMaxSimulations: 24,
+  highQualityTimeBudgetMs: 180000,
 }
 
 export function getSmartRosterComparisonSimulationLimit(config: Pick<SmartRosterConfig, 'enableBackupGeneration'> = {}): number {
@@ -79,15 +90,38 @@ export function normalizeSmartRosterOptimizationOptions(config: SmartRosterOptim
     allowFreeCombinations: config.allowFreeCombinations === true,
     optimizationMaxSimulations: boundedInteger(config.optimizationMaxSimulations, SMART_ROSTER_OPTIMIZATION_DEFAULTS.optimizationMaxSimulations, 1, getSmartRosterComparisonSimulationLimit()),
     optimizationTimeBudgetMs: boundedInteger(config.optimizationTimeBudgetMs, SMART_ROSTER_OPTIMIZATION_DEFAULTS.optimizationTimeBudgetMs, 1000, 300000),
+    enableHighQualitySearch: config.enableHighQualitySearch === true,
+    enableNeuralRanking: config.enableNeuralRanking === true,
+    highQualityMaxSimulations: boundedInteger(config.highQualityMaxSimulations, SMART_ROSTER_OPTIMIZATION_DEFAULTS.highQualityMaxSimulations, 1, 96),
+    highQualityTimeBudgetMs: boundedInteger(config.highQualityTimeBudgetMs, SMART_ROSTER_OPTIMIZATION_DEFAULTS.highQualityTimeBudgetMs, 1000, 1800000),
   }
 }
 
 /** Apply the selected comparison mode only when assembling a confirmed request. */
-export function normalizeSmartRosterComparisonOptions(config: SmartRosterComparisonConfig = {}): Required<SmartRosterOptimizationConfig> {
+export function normalizeSmartRosterComparisonOptions(config: Partial<SmartRosterComparisonConfig> = {}): SmartRosterComparisonConfig {
   const options = normalizeSmartRosterOptimizationOptions(config)
+  const shared = {
+    enableBackupGeneration: config.enableBackupGeneration === true,
+    allowFreeCombinations: options.allowFreeCombinations,
+  }
+  if (options.enableHighQualitySearch) {
+    return {
+      ...shared,
+      enableDeepSearch: false,
+      enableMainOptimization: false,
+      enableHighQualitySearch: true,
+      enableNeuralRanking: options.enableNeuralRanking,
+      highQualityMaxSimulations: options.highQualityMaxSimulations,
+      highQualityTimeBudgetMs: options.highQualityTimeBudgetMs,
+    }
+  }
   return {
-    ...options,
+    ...shared,
+    enableDeepSearch: config.enableDeepSearch ?? false,
+    ...(config.fastScreening === true ? { fastScreening: true } : {}),
+    enableMainOptimization: options.enableMainOptimization,
     optimizationMaxSimulations: Math.min(getSmartRosterComparisonSimulationLimit(config), options.optimizationMaxSimulations),
+    optimizationTimeBudgetMs: options.optimizationTimeBudgetMs,
   }
 }
 

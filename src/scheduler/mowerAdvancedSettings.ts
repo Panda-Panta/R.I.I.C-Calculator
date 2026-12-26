@@ -1,3 +1,4 @@
+import {normalizeMowerDroneRoom} from '../domain/droneCapacity'
 import type { RosterWorkspace } from '../domain/roster'
 import type { SimulationAssumptions } from './types'
 
@@ -29,5 +30,6 @@ export function mowerAdvancedAssumptions(workspace: RosterWorkspace): Partial<Si
   for (const [source, target] of Object.entries(fields)) {
     if (Object.prototype.hasOwnProperty.call(raw, source)) result[target] = (raw as Record<string, unknown>)[source]
   }
+  if ('drone_room' in raw && raw.drone_room != null) result.droneRoom = normalizeMowerDroneRoom(raw.drone_room, workspace)
   return result as Partial<SimulationAssumptions>
 }

@@ -263,6 +263,31 @@ describe('bounded free primary combinations across actual production rooms', () 
     expect(result.diagnostics.some(issue => issue.code === 'MAIN_FREE_SKILL_UNAVAILABLE')).toBe(true)
   })
 
+  it('does not spend the six room pairs on leading rooms without a transferable primary', () => {
+    const { workspace } = fixture()
+    const inventory = compileOperatorInventory(fullCatalogIdleInventory())
+    const facilities = workspace.mainPlan.facilities
+    const otherRooms = ['room_2_1', 'room_2_2', 'room_2_3'] as const
+    Object.assign(facilities.room_1_1, { level: 1, slots: [slot('安德切尔', '断罪者')] })
+    Object.assign(facilities.room_1_2, { level: 1, slots: [slot('杜林', '斑点')] })
+    const names = ['砾', '夜烟', '红云']
+    const backups = ['Castle-3', '泡泡', '火神']
+    for (const [index, roomId] of otherRooms.entries()) {
+      Object.assign(facilities[roomId], { type: 'manufacture', level: 1, product: 'gold', slots: [slot(names[index]!, backups[index]!)] })
+    }
+    const before = structuredClone(workspace)
+    const result = generateMainRosterFreeCandidates(workspace, inventory, { allowFreeCombinations: true })
+    expect(result.candidates.length, JSON.stringify(result.diagnostics)).toBeGreaterThan(0)
+    expect(result.diagnostics.some(issue => issue.code === 'MAIN_FREE_SKILL_UNAVAILABLE')).toBe(true)
+    for (const candidate of result.candidates) {
+      const rooms = candidate.workspace.mainPlan.facilities
+      expect(rooms.room_1_1).toEqual(before.mainPlan.facilities.room_1_1)
+      expect(rooms.room_1_2).toEqual(before.mainPlan.facilities.room_1_2)
+      expect(otherRooms.filter(roomId => JSON.stringify(rooms[roomId]) !== JSON.stringify(facilities[roomId]))).toHaveLength(2)
+    }
+    expect(workspace).toEqual(before)
+  })
+
   it('retains ordered special references and unknown metadata exactly', () => {
     const input = fixture()
     input.inventory = held([...input.inventory.operators.map(operator => operator.name), '但书', '龙舌兰'])
@@ -328,6 +353,20 @@ describe('bounded free primary combinations across actual production rooms', () 
     expect(generateMainRosterFreeCandidates(input.workspace, input.inventory, { allowFreeCombinations: true }).candidates).toEqual([])
   })
 
+  it('backfills from lower ranks when every higher-scoring single swap has an unknown relief', () => {
+    const { workspace, inventory } = fixture()
+    const original = names(workspace, 'room_1_2')
+    vi.spyOn(production, 'productionWorkspaceHourlyScore').mockImplementation(probe => {
+      const single = names(probe, 'room_1_2').some(actor => original.includes(actor))
+      if (single && names(probe, 'room_1_1').includes(id('断罪者'))) return undefined
+      return single ? 100 : 1
+    })
+    const result = generateMainRosterFreeCandidates(workspace, inventory, { allowFreeCombinations: true, maxCandidates: 1 })
+    expect(result.diagnostics.some(issue => issue.code === 'MAIN_FREE_UNQUANTIFIED')).toBe(true)
+    expect(result.candidates).toHaveLength(1)
+    expect(names(result.candidates[0]!.workspace, 'room_1_1').sort()).toEqual(original.sort())
+  })
+
   it('uses a hard enumeration/output budget and stable payload deduplication', () => {
     const input = fixture(), projection = vi.spyOn(production, 'productionWorkspaceHourlyScore')
     const first = generateMainRosterFreeCandidates(input.workspace, input.inventory, { allowFreeCombinations: true, maxCandidates: 99 })
@@ -363,7 +402,8 @@ describe('bounded free primary combinations across actual production rooms', () 
     const projection = vi.spyOn(production, 'productionWorkspaceHourlyScore').mockReturnValue(1)
     const result = generateMainRosterFreeCandidates(input.workspace, inventory, { allowFreeCombinations: true, ...(userBase ? { userBase } : {}) })
     expect(result.candidates, JSON.stringify(result.diagnostics)).toHaveLength(4)
-    expect(projection.mock.calls.length).toBeLessThanOrEqual(192)
+    // At most four admitted primaries need both relief snapshots, plus four full repairs.
+    expect(projection.mock.calls.length).toBeLessThanOrEqual(withRecovery ? 60 + 8 + 12 : 64 + 8)
     expect(result.diagnostics.some(issue => issue.code === 'MAIN_FREE_STATE_LIMIT')).toBe(true)
     expect(result.diagnostics.find(issue => issue.code === 'MAIN_FREE_BUDGET')!.message).toContain('64/64')
     if (withRecovery) expect(result.diagnostics.find(issue => issue.code === 'MAIN_FREE_BUDGET')!.message).toContain('主位 60、独立恢复尝试 4')

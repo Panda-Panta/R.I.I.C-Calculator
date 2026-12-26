@@ -39,7 +39,7 @@
 
 ## 纳入范围
 
-共 913 个索引文件，其中应用 TypeScript/Vue/CSS 文件 319 个，业务测试文件 424 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
+共 929 个索引文件，其中应用 TypeScript/Vue/CSS 文件 326 个，业务测试文件 428 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
 
 ### 根目录管理入口
 
@@ -158,8 +158,10 @@ scripts/
 ├── benchmark-duty-model.mjs
 ├── benchmark-neighborhood.mjs
 ├── check_skills.mjs
+├── collect-roster-ranker.ts
 ├── diagnose_roster.ts
 ├── dump_sheet1.py
+├── evaluate-roster-ranker.ts
 ├── import-gamedata.mjs
 ├── pack-release.ps1
 ├── prepare-cpu-browser-check.mjs
@@ -168,6 +170,7 @@ scripts/
 ├── profile-neighborhood.mjs
 ├── riic-catalog-evidence.mjs
 ├── riic-catalog-evidence.spec.mjs
+├── roster-ranker-examples.ts
 ├── sync-riic-catalog.mjs
 ├── sync-tools.ps1
 ├── test-audit.spec.ts
@@ -175,6 +178,7 @@ scripts/
 ├── test-sync-tools.ps1
 ├── tools-sync-core.psm1
 ├── trace-252-shiftrun.ts
+├── train-roster-ranker.ts
 └── update-project-structure.mjs
 ```
 
@@ -189,6 +193,7 @@ src/
 │       ├── BackupGroupTasksEditor.vue
 │       ├── BackupPlanEditor.spec.ts
 │       ├── BackupPlanEditor.vue
+│       ├── BackupPolicyOverrides.vue
 │       ├── BackupTaskCapacity.spec.ts
 │       ├── BaseMap.spec.ts
 │       ├── BaseMap.vue
@@ -367,6 +372,8 @@ src/
 │   ├── candidateSimulationPool.spec.ts
 │   ├── candidateSimulationPool.ts
 │   ├── candidateSimulationWorker.ts
+│   ├── chargeOrderSearch.spec.ts
+│   ├── chargeOrderSearch.ts
 │   ├── combinationAllocation.spec.ts
 │   ├── combinationAllocation.ts
 │   ├── combinationCandidates.spec.ts
@@ -416,6 +423,11 @@ src/
 │   ├── generatedWarmupPolicy.ts
 │   ├── globalPerCapitaReplacement.spec.ts
 │   ├── globalPerCapitaReplacement.ts
+│   ├── highQualityAdmission.ts
+│   ├── highQualityProposals.spec.ts
+│   ├── highQualityProposals.ts
+│   ├── highQualitySearch.spec.ts
+│   ├── highQualitySearch.ts
 │   ├── incomeComparison.spec.ts
 │   ├── incomeComparison.ts
 │   ├── inventoryAdmission.spec.ts
@@ -480,6 +492,7 @@ src/
 │   ├── mowerLearnedCandidates.spec.ts
 │   ├── multiStartSearch.spec.ts
 │   ├── multiStartSearch.ts
+│   ├── neuralRosterRanker.ts
 │   ├── presencePlacementPlanner.ts
 │   ├── primaryBackupNeighborhood.spec.ts
 │   ├── primaryBackupNeighborhood.ts
@@ -503,6 +516,8 @@ src/
 │   ├── rosterIncomeSearch.ts
 │   ├── rosterIncomeSearchParallel.spec.ts
 │   ├── rosterProjection.ts
+│   ├── rosterRankerFeatures.ts
+│   ├── rosterRankerWeights.json
 │   ├── rosterSearchRoutes.spec.ts
 │   ├── runOrderGains.spec.ts
 │   ├── runOrderGains.ts
@@ -809,6 +824,7 @@ src/
 │   ├── mowerShiftProtection.ts
 │   ├── mowerSimulationBoundaries.spec.ts
 │   ├── mowerSingleRecoveryRouting.spec.ts
+│   ├── mowerSingleRestingGroup.spec.ts
 │   ├── mowerSkipFlags.spec.ts
 │   ├── mowerSourceContract.spec.ts
 │   ├── mowerSourceRuntime.spec.ts

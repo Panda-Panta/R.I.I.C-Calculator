@@ -19,6 +19,17 @@ function fixture(){
 }
 
 describe('shared follower resting group prediction',()=>{
+ it.each([true,false])('preserves recovery obligations while previewing a different binding, cover available=%s',available=>{
+  const data=fixture(),plan:MowerTaskPlan={room_1_2:['B']}
+  data.groupShiftState.b=true
+  data.groupRecoveryFullMembers.b=['B']
+  data.groupRecoveryReturnMicros.b=3600000000
+  if(!available)Object.assign(data.operators.C!,{currentRoom:'train',currentIndex:1})
+  expect(mowerGetRestingPlan(data,data.shiftGroupMembers('a'),[],plan)).toBe(available)
+  expect(data.groupRecoveryFullMembers).toEqual({b:['B']})
+  expect(data.groupRecoveryReturnMicros).toEqual({b:3600000000})
+  expect(data.groupShiftState).toEqual({a:false,b:true})
+ })
  it('lets a shared standby follower leave without a bed when its new binding has a recovering anchor',()=>{
   const data=fixture(),plan:MowerTaskPlan={},state=data.groupShiftState,replacement=data.operators.S!.replacement
   expect(mowerGetRestingPlan(data,data.shiftGroupMembers('a'),[],plan)).toBe(true)

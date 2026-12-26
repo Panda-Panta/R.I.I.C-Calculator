@@ -59,7 +59,7 @@ describe('alpha primitives over frozen October 3 input cases',()=>{
  })
 })
 
-describe('84e3926 native complete-preview displaced-bed decisions',()=>{
+describe('alpha displaced-bed decisions on the original 84e3926 preview inputs',()=>{
  for(const sample of currentOracle.cases)it(sample.name,()=>{
   const raw=sample.input.data
   const operators=Object.fromEntries(Object.entries(raw.operators).map(([name,options])=>[name,new MowerOperatorState(options as MowerOperatorOptions)]))
@@ -73,7 +73,13 @@ describe('84e3926 native complete-preview displaced-bed decisions',()=>{
   const model:MowerShiftModel={count:0,evaluate:()=>[],swap:state=>projectMowerArrangements(state,[]),transition:()=>({}),activate:()=>{}}
   const before=JSON.stringify(data)
   expect(()=>prepareMowerShiftCycle(data,task,queue,model)).not.toThrow()
-  expect(task.plan).toEqual(sample.result.plan)
+  // In 721c6c3 _get_resting_plan skips A (already resting), keeps S at B's
+  // post and admits B to the empty bed. try_reorder gives B the first bed
+  // because A's projected mood has reached its cap. Standby is unchanged.
+  const expected=sample.input.roster.conf.resting_standby
+   ?sample.result.plan
+   :{dormitory_1:['Current','Current','B','N','A']}
+  expect(task.plan).toEqual(expected)
   expect(task.dormFillPlan).toEqual(sample.result.fill)
   expect(JSON.stringify(data)).toBe(before)
  })

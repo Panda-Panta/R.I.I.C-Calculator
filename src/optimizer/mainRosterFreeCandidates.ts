@@ -7,7 +7,7 @@ import { createRosterRuntime } from '../scheduler/rosterRuntime'
 import { getMowerSourceRuntime } from '../scheduler/mowerSourceRuntime'
 import { compiledScheduleToRuntimeConfig, isOrdinaryReplacementCandidate as ordinary } from '../scheduler/scheduleAdapter'
 import { preservesFormedCombinations } from './combinationIntegrity'
-import { physicalBackupOperatorIds, shiftSnapshot } from './combinationModel'
+import { cloneWorkspace, physicalBackupOperatorIds, shiftSnapshot } from './combinationModel'
 import { applyGeneratedWarmupPolicy } from './generatedWarmupPolicy'
 import { productionWorkspaceHourlyScore } from './productionSingletons'
 import { recoveryGroupCapacityIssues } from './recoveryGroupCapacity'
@@ -18,7 +18,8 @@ interface Candidate { id: string; workspace: RosterWorkspace }
 interface Diagnostic { code: string; message: string }
 interface Position { roomId: MowerRoomId; index: number; operatorId: string }
 interface RoomPair { left: Position[]; right: Position[] }
-interface RankedProposal { workspace: RosterWorkspace; score: number; key: string; order: number; changedRooms: MowerRoomId[]; repairOf?: string }
+interface Proposal { workspace: RosterWorkspace; score: number; order: number; changedRooms: MowerRoomId[] }
+interface RankedProposal extends Proposal { key: string; repairOf?: string }
 export interface MainRosterFreeCandidateOptions {
   lockedPositions?: ReadonlySet<string>
   lockedOperators?: ReadonlySet<string>
@@ -223,19 +224,36 @@ export function generateMainRosterFreeCandidates(
       if (positions.length) rooms.push(positions)
     }
     const pairs: RoomPair[] = []
+    const operators = new Map(inventory.operators.map(operator => [operator.charId, operator]))
+    const transferable = (positions: Position[], destination: MowerRoomId) => {
+      const type = workspace.mainPlan.facilities[destination].type === 'manufacture' ? 'MANUFACTURE' : 'TRADING'
+      const eligible = positions.filter(position => operators.get(position.operatorId)?.skills.some(skill => skill.roomType === type))
+      if (eligible.length < positions.length) report('MAIN_FREE_SKILL_UNAVAILABLE', '跨房干员缺少目标设施的实际解锁技能；不提升练度。')
+      return eligible
+    }
+    // Single and double swaps both require eligible transfers in each direction.
+    // Don't spend either budget on a room pair with no such exchange.
     for (let left = 0; left < rooms.length; left++) for (let right = left + 1; right < rooms.length; right++) {
-      if (pairs.length < ROOM_PAIR_LIMIT) pairs.push({ left: rooms[left]!, right: rooms[right]! })
+      const a = transferable(rooms[left]!, rooms[right]![0]!.roomId)
+      const b = transferable(rooms[right]!, rooms[left]![0]!.roomId)
+      if (!a.length || !b.length) continue
+      if (pairs.length < ROOM_PAIR_LIMIT) pairs.push({ left: a, right: b })
       else report('MAIN_FREE_PAIR_LIMIT', '跨房对预算已到；未枚举其他房对，不表示它们无解。')
     }
     pairCount = pairs.length
     if (!pairCount) { report('MAIN_FREE_NO_ROOM_PAIR', '没有两个同时可调整的完整独立生产房；保留用户位置和人员锁。'); return finish() }
-    const ranked: RankedProposal[] = []
+    const proposals: Proposal[] = []
     const seen = new Set([fingerprint(workspace)])
-    const supports = (actor: string, roomId: MowerRoomId) => {
-      const facility = workspace.mainPlan.facilities[roomId].type === 'manufacture' ? 'MANUFACTURE' : 'TRADING'
-      return inventory.operators.find(operator => operator.charId === actor)?.skills.some(skill => skill.roomType === facility)
+    const project = (snapshot: RosterWorkspace): number | undefined => {
+      staticCalls++
+      try {
+        const value = productionWorkspaceHourlyScore(snapshot, inventory)
+        if (value !== undefined && Number.isFinite(value)) return value
+      } catch { /* Keep an unknown projection out of the ranking. */ }
+      report('MAIN_FREE_UNQUANTIFIED', '实际主班或普通替班上下文不能完整量化，未用零分替代。')
+      return undefined
     }
-    const admit = (proposal: RosterWorkspace, changedRooms: MowerRoomId[], order: number, repairOf?: string): RankedProposal | undefined => {
+    const admit = ({ workspace: proposal, changedRooms, order, score }: Proposal, repairOf?: string): RankedProposal | undefined => {
       const key = fingerprint(proposal)
       if (seen.has(key)) return
       seen.add(key)
@@ -253,32 +271,20 @@ export function generateMainRosterFreeCandidates(
       if (errors.length || invalidResource || recovery) {
         report('MAIN_FREE_REJECTED', invalidResource ?? recovery ?? errors.map(issue => issue.message).join('；')); return
       }
-      const project = (snapshot: RosterWorkspace): number | undefined => {
-        staticCalls++
-        try {
-          const value = productionWorkspaceHourlyScore(snapshot, inventory)
-          return value !== undefined && Number.isFinite(value) ? value : undefined
-        } catch { return undefined }
-      }
-      const score = project(proposal)
-      if (score === undefined || changedRooms.some(roomId => project(shiftSnapshot(proposal, 'backup', roomId)) === undefined)) {
-        report('MAIN_FREE_UNQUANTIFIED', '实际主班或普通替班上下文不能完整量化，未用零分替代。'); return
-      }
+      if (changedRooms.some(roomId => project(shiftSnapshot(proposal, 'backup', roomId)) === undefined)) return
       return { workspace: proposal, score, key, order, changedRooms, ...(repairOf ? { repairOf } : {}) }
     }
     const offer = (exchanges: readonly [Position, Position][]): void => {
       if (rawStates >= rawLimit) return
       states++; rawStates++
-      if (exchanges.some(([a, b]) => !supports(a.operatorId, b.roomId) || !supports(b.operatorId, a.roomId))) {
-        report('MAIN_FREE_SKILL_UNAVAILABLE', '跨房干员缺少目标设施的实际解锁技能；不提升练度。'); return
-      }
-      const proposal = structuredClone(workspace)
+      const proposal = cloneWorkspace(workspace)
       for (const [a, b] of exchanges) {
         proposal.mainPlan.facilities[a.roomId].slots[a.index]!.occupant = { kind: 'operator', operatorId: b.operatorId }
         proposal.mainPlan.facilities[b.roomId].slots[b.index]!.occupant = { kind: 'operator', operatorId: a.operatorId }
       }
-      const row = admit(proposal, [...new Set(exchanges.flatMap(([a, b]) => [a.roomId, b.roomId]))], states)
-      if (row) ranked.push(row)
+      const score = project(proposal)
+      const [a, b] = exchanges[0]!
+      if (score !== undefined) proposals.push({ workspace: proposal, changedRooms: [a.roomId, b.roomId], score, order: states })
     }
     // Spread singles across room pairs before consuming the bounded repair domain.
     for (const pair of pairs) for (const a of pair.left) for (const b of pair.right) offer([[a, b]])
@@ -289,15 +295,24 @@ export function generateMainRosterFreeCandidates(
       }
     }
     if (rawStates >= rawLimit) report('MAIN_FREE_STATE_LIMIT', `主位提案预算 ${rawLimit} 已到；未扩大搜索或放宽准入。`)
-    const rank = (a: RankedProposal, b: RankedProposal) => b.score - a.score || a.order - b.order || a.key.localeCompare(b.key)
-    ranked.sort(rank)
+    const rank = (a: Proposal, b: Proposal) => b.score - a.score || a.order - b.order
+    // Only the first four admissible primaries can reach repair or output.
+    // Keep checking lower-ranked proposals until those slots are actually filled.
+    const ranked: RankedProposal[] = []
+    for (const proposal of proposals.sort(rank)) {
+      const row = admit(proposal)
+      if (row) ranked.push(row)
+      if (ranked.length === (repairEnabled ? OUTPUT_LIMIT : limit)) break
+    }
     const repairs: RankedProposal[] = []
     if (repairEnabled) for (const raw of ranked.slice(0, OUTPUT_LIMIT)) {
       states++; repairStates++
       const repair = independentRecoveryProposal(raw.workspace, raw.changedRooms, options.userBase!, protectedPositions, locked, special)
       if (repair.issue) { report('MAIN_FREE_RECOVERY_UNSUPPORTED', repair.issue); continue }
       if (!repair.workspace) continue
-      const row = admit(repair.workspace, raw.changedRooms, raw.order, raw.key)
+      const score = project(repair.workspace)
+      if (score === undefined) continue
+      const row = admit({ workspace: repair.workspace, changedRooms: raw.changedRooms, order: raw.order, score }, raw.key)
       if (row) repairs.push(row)
     }
     else if (options.allowFreeCombinations) report('MAIN_FREE_RECOVERY_NEEDS_USER_BASE', '缺少原始 userBase，不能证明同步组为内部生成；只保留主位提案。')

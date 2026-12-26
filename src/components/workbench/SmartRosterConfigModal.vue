@@ -52,7 +52,7 @@
             />
           </div>
         </div>
-        <div class="checkbox-row">
+        <div v-if="!form.enableHighQualitySearch" class="checkbox-row">
           <label class="checkbox-label" for="fast-screening">
             <input
               id="fast-screening"
@@ -71,9 +71,52 @@
 
       <fieldset class="config-fieldset">
         <legend class="fieldset-legend">
-          <span class="phase-badge phase-3">可选</span> 持续主班优化
+          <span class="phase-badge phase-3">可选</span> 高优搜索
         </legend>
         <div class="checkbox-row">
+          <label class="checkbox-label" for="enable-high-quality-search">
+            <input id="enable-high-quality-search" v-model="form.enableHighQualitySearch" type="checkbox" class="mower-checkbox" data-test="enable-high-quality-search" />
+            <span class="checkbox-text">
+              <strong>在快速排班基础上搜索更高产出方案</strong>
+              <small class="checkbox-hint">按独立预算分批比较，沿用采样时长和产出权重。耗时更长，不保证找到最优方案。</small>
+            </span>
+          </label>
+        </div>
+        <template v-if="form.enableHighQualitySearch">
+          <p class="stage-description" data-test="high-quality-description">已有副表会按原样参与仿真。没有副表时，开启联合生成才会尝试新增副表。高速粗排、持续主班优化、额外深度比较和原追加预算已暂停，关闭高优搜索可恢复原设置。</p>
+          <div class="field-row">
+            <div class="field-item">
+              <label for="high-quality-max-simulations">
+                <span>追加完整仿真次数</span>
+                <small class="field-tip">1–96 次，每批最多 4 个方案</small>
+              </label>
+              <input id="high-quality-max-simulations" v-model.number="form.highQualityMaxSimulations" type="number" min="1" max="96" step="1" class="mower-num-input" data-test="high-quality-max-simulations" />
+            </div>
+            <div class="field-item">
+              <label for="high-quality-time-budget-seconds">
+                <span>搜索时间预算（秒）</span>
+                <small class="field-tip">1–1800 秒，到时完成当前批次后停止</small>
+              </label>
+              <input id="high-quality-time-budget-seconds" v-model.number="highQualityTimeBudgetSeconds" type="number" min="1" max="1800" step="1" class="mower-num-input" data-test="high-quality-time-budget-seconds" />
+            </div>
+          </div>
+          <div class="checkbox-row">
+            <label class="checkbox-label" for="enable-neural-ranking">
+              <input id="enable-neural-ranking" v-model="form.enableNeuralRanking" type="checkbox" class="mower-checkbox" data-test="enable-neural-ranking" />
+              <span class="checkbox-text">
+                <strong>神经网络辅助排序（实验）</strong>
+                <small class="checkbox-hint" data-test="neural-ranking-description">仅在本地调整候选的验证顺序，不上传数据。入选方案仍须在相同预热和采样时长下完成完整仿真，产出未必更高。</small>
+              </span>
+            </label>
+          </div>
+        </template>
+      </fieldset>
+
+      <fieldset class="config-fieldset">
+        <legend class="fieldset-legend">
+          <span class="phase-badge phase-3">可选</span> {{ form.enableHighQualitySearch ? '高优搜索组合设置' : '持续主班优化' }}
+        </legend>
+        <div v-if="!form.enableHighQualitySearch" class="checkbox-row">
           <label class="checkbox-label" for="enable-main-optimization">
             <input id="enable-main-optimization" v-model="form.enableMainOptimization" type="checkbox" class="mower-checkbox" data-test="enable-main-optimization" />
             <span class="checkbox-text">
@@ -84,7 +127,7 @@
         </div>
         <div class="checkbox-row">
           <label class="checkbox-label" for="allow-free-combinations">
-            <input id="allow-free-combinations" v-model="form.allowFreeCombinations" :disabled="!form.enableMainOptimization || form.enableBackupGeneration" type="checkbox" class="mower-checkbox" data-test="allow-free-combinations" />
+            <input id="allow-free-combinations" v-model="form.allowFreeCombinations" :disabled="!form.enableHighQualitySearch && (!form.enableMainOptimization || form.enableBackupGeneration)" type="checkbox" class="mower-checkbox" data-test="allow-free-combinations" />
             <span class="checkbox-text">
               <strong>允许自由组合</strong>
               <small class="checkbox-hint" data-test="free-combinations-description">允许打散自动构造的内部预设组合，按实际驻员重新评价联动；输入中已配置工位与人员继续锁定。</small>
@@ -94,7 +137,7 @@
       </fieldset>
 
       <!-- Optional additional comparison -->
-      <fieldset class="config-fieldset">
+      <fieldset v-if="!form.enableHighQualitySearch" class="config-fieldset">
         <legend class="fieldset-legend">
           <span class="phase-badge phase-3">可选</span> 额外深度比较
         </legend>
@@ -136,7 +179,7 @@
         </div>
       </fieldset>
 
-      <fieldset class="config-fieldset">
+      <fieldset v-if="!form.enableHighQualitySearch" class="config-fieldset">
         <legend class="fieldset-legend">
           <span class="phase-badge phase-3">预算</span> 追加比较预算
         </legend>
@@ -359,6 +402,10 @@ const optimizationTimeBudgetSeconds = computed({
   get: () => (form.value.optimizationTimeBudgetMs ?? SMART_ROSTER_OPTIMIZATION_DEFAULTS.optimizationTimeBudgetMs) / 1000,
   set: (seconds: number) => { form.value.optimizationTimeBudgetMs = Number(seconds) * 1000 },
 })
+const highQualityTimeBudgetSeconds = computed({
+  get: () => (form.value.highQualityTimeBudgetMs ?? SMART_ROSTER_OPTIMIZATION_DEFAULTS.highQualityTimeBudgetMs) / 1000,
+  set: (seconds: number) => { form.value.highQualityTimeBudgetMs = Number(seconds) * 1000 },
+})
 
 watch(
   () => props.open ?? props.visible ?? false,
@@ -401,26 +448,30 @@ const handleReset = () => {
 
 const handleConfirm = () => {
   if (!weightsValid.value) return
-  const optimizationOptions = normalizeSmartRosterComparisonOptions(form.value)
   // Sanitize numeric ranges
-  const config: SmartRosterConfig = {
+  const common: Omit<SmartRosterConfig, 'enableDeepSearch'> = {
     productionWeights: normalizeProductionWeights(form.value.productionWeights),
     trials: legacyCount(form.value.trials, DEFAULT_CONFIG.trials),
     maxStaticEvals: Math.max(500, Math.min(10000, Math.floor(form.value.maxStaticEvals) || 500)),
     simulationTopK: legacyCount(form.value.simulationTopK, DEFAULT_CONFIG.simulationTopK),
     simulationSampleHours: Math.max(24, Math.min(168, Math.floor(form.value.simulationSampleHours) || 24)),
     simulationWarmupHours: Math.max(6, Math.min(48, Math.floor(form.value.simulationWarmupHours) || 6)),
-    enableDeepSearch: Boolean(form.value.enableDeepSearch),
-    ...(form.value.fastScreening === true ? { fastScreening: true } : {}),
-    enableBackupGeneration: form.value.enableBackupGeneration === true,
-    ...optimizationOptions,
     droneTarget: facilities.value.find(f => f.roomId === selectedRoom.value)?.target ?? 'none',
     droneRoomId: selectedRoom.value === 'none' ? '' : selectedRoom.value,
     seed: Number.isInteger(form.value.seed) ? form.value.seed : -1,
   }
 
+  const config: SmartRosterConfig = { ...common, ...normalizeSmartRosterComparisonOptions(form.value) }
+  // The active request excludes incompatible switches. Keep their saved values for switching back.
+  const preferences = {
+    ...normalizeSmartRosterOptimizationOptions(form.value),
+    ...config,
+    enableDeepSearch: form.value.enableDeepSearch,
+    enableMainOptimization: form.value.enableMainOptimization,
+    ...(form.value.fastScreening === true ? { fastScreening: true } : {}),
+  }
   try {
-    localStorage.setItem(STORAGE_KEY_SMART_ROSTER, JSON.stringify(config))
+    localStorage.setItem(STORAGE_KEY_SMART_ROSTER, JSON.stringify(preferences))
   } catch {
     // ignore storage quota error
   }
@@ -471,6 +522,7 @@ const handleConfirm = () => {
 }
 
 .config-fieldset {
+  min-width: 0;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
   padding: 12px 14px 14px;
@@ -522,7 +574,7 @@ const handleConfirm = () => {
 
 .field-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin-top: 4px;
 }
@@ -538,6 +590,7 @@ const handleConfirm = () => {
 }
 
 .field-item {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -560,6 +613,7 @@ const handleConfirm = () => {
 
 .mower-num-input,
 .mower-select-input {
+  min-width: 0;
   background: #101921;
   border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: 6px;
@@ -601,6 +655,7 @@ const handleConfirm = () => {
 }
 
 .mower-checkbox {
+  flex-shrink: 0;
   margin-top: 3px;
   accent-color: #a855f7;
   width: 16px;

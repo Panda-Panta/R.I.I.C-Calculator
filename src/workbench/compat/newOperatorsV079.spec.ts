@@ -14,6 +14,8 @@ describe('v079 operators through Mower entry points', () => {
     const document = JSON.parse(readFileSync(new URL('./fixtures/mower-252-3gold.json', import.meta.url), 'utf8'))
     document.plan1.central.plans = names.slice(0, 5).map(agent => ({ agent, group: '', replacement: [] }))
     document.plan1.meeting.plans[0].agent = '镜匠'
+    // The fixture's central 森蚺 is no longer on the roster after the replacement above.
+    document.plan1.dormitory_4.plans[0].replacement = ['奥尔佳', '温蒂', '清流']
     const exported = exportMowerJson(importMowerJson(JSON.stringify(document)))
     const decoded = decodeRosterFrom16QrChunks(encodeRosterTo16QrChunks(exported, 14))
     const workspace = importMowerJson(decoded)

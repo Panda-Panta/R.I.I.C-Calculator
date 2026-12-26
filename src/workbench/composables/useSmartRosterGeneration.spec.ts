@@ -12,6 +12,7 @@ import { createDefaultConfig } from '../../domain/defaults'
 import { calculate } from '../../engine/calculate'
 import type { RosterWorkspace } from '../../domain/roster'
 import type { SmartRosterResult } from '../../optimizer/smartRoster'
+import * as smartRoster from '../../optimizer/smartRoster'
 import { EDITION } from '../../domain/edition'
 import { exportMowerJson } from '../compat/mowerJson'
 
@@ -29,6 +30,7 @@ let api: ReturnType<typeof useSmartRosterGeneration>
 let session: ReturnType<typeof createWorkbenchSession>
 let store: ReturnType<typeof useRosterWorkbenchStore>
 let calculationApi: ReturnType<typeof useWorkbenchCalculation>
+let persistence: ReturnType<typeof useWorkbenchPersistence>
 const config = { seed: 42, trials: 10, maxStaticEvals: 500, simulationTopK: 10,
   simulationSampleHours: 24, simulationWarmupHours: 6, enableDeepSearch: false, droneTarget: 'none' as const }
 function completed(workspace: RosterWorkspace): SmartRosterResult {
@@ -46,7 +48,7 @@ beforeEach(() => {
   wrapper = mount(defineComponent({ setup() {
     api = useSmartRosterGeneration(store, session)
     calculationApi = useWorkbenchCalculation(store, session, computed(() => ({ isValid: true, criticalErrors: [], warnings: [], issues: [], power: { generation: 810, consumption: 810, margin: 0, sufficient: true } })))
-    useWorkbenchPersistence(store, session)
+    persistence = useWorkbenchPersistence(store, session)
     return () => h('div')
   } }))
 })
@@ -158,6 +160,38 @@ it('defaults legacy requests to fast generation without freely combining presets
   })
 })
 
+it('uses independent high-quality budgets and reports the exact-clock result and its diagnostic', () => {
+  const incoming = { ...config, enableHighQualitySearch: true, enableNeuralRanking: true,
+    highQualityMaxSimulations: 0, highQualityTimeBudgetMs: -1, enableBackupGeneration: true,
+    enableMainOptimization: true, allowFreeCombinations: true, enableDeepSearch: true, fastScreening: true,
+    optimizationMaxSimulations: 7, optimizationTimeBudgetMs: 30000 }
+  const original = structuredClone(incoming)
+  api.handleConfirmSmartRosterConfig(incoming)
+  const worker = workers[0]!
+  const { options, base } = worker.postMessage.mock.calls[0]![0]
+  expect(options).toMatchObject({ enableHighQualitySearch: true, enableNeuralRanking: true,
+    highQualityMaxSimulations: 1, highQualityTimeBudgetMs: 1000, enableBackupGeneration: true,
+    allowFreeCombinations: true, enableDeepSearch: false, enableMainOptimization: false,
+    simulationWarmupHours: 6, simulationSampleHours: 24, seed: 42 })
+  expect(options).not.toHaveProperty('fastScreening')
+  expect(options).not.toHaveProperty('optimizationMaxSimulations')
+  expect(options).not.toHaveProperty('optimizationTimeBudgetMs')
+  expect(incoming).toEqual(original)
+  const report = completed(base)
+  const message = '高优搜索未找到合格方案，保留快速结果。'
+  report.diagnostics.push({ code: 'HIGH_QUALITY_NO_QUALIFIED_RESULT', message })
+  deliver(worker.onmessage!, report)
+  expect(session.replaceStatusMessage.value).toContain(message)
+  expect(session.calculationStatus.value).not.toContain('高速粗排')
+})
+
+it('does not send saved neural settings outside high-quality search', () => {
+  api.handleConfirmSmartRosterConfig({ ...config, enableNeuralRanking: true, highQualityMaxSimulations: 96 })
+  const { options } = workers[0]!.postMessage.mock.calls[0]![0]
+  expect(options).not.toHaveProperty('enableNeuralRanking')
+  expect(options).not.toHaveProperty('highQualityMaxSimulations')
+})
+
 it('forwards explicit main optimization and free-combination budgets without changing the config', () => {
   const incoming = { ...config, enableMainOptimization: true, allowFreeCombinations: true, optimizationMaxSimulations: 5, optimizationTimeBudgetMs: 90000 }
   const original = structuredClone(incoming)
@@ -228,6 +262,113 @@ it.each(['main', 'backup'] as const)('keeps confirmed %s snapshots private until
   deliver(callback, stale)
   deliverIncumbent(callback, stale)
   expect(store.workspace.name).toBe('confirmed best')
+})
+
+it('invalidates generation when an import removes the primary, ignoring late progress, completion and errors', async () => {
+  api.handleConfirmSmartRosterConfig({ ...config, enableHighQualitySearch: true })
+  const worker = workers[0]!, callback = worker.onmessage!, error = worker.onerror!, messageError = worker.onmessageerror!
+  const original = JSON.stringify(store.workspace)
+  const stale = completed(worker.postMessage.mock.calls[0]![0].base)
+  stale.workspace!.mainPlan.facilities.room_1_1.slots[0]!.occupant = { kind: 'operator', operatorId: 'char_123_fang' }
+  deliverIncumbent(callback, stale)
+  persistence.handleInventoryImported([{ operator: '芬', elitePhase: 1, level: 55 }], '芬,1,55')
+  expect(api.hasVerifiedIncumbent.value).toBe(true)
+  persistence.handleInventoryImported([{ operator: '香草', elitePhase: 1, level: 55 }], '香草,1,55')
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(api.hasVerifiedIncumbent.value).toBe(false)
+  expect(worker.terminate).toHaveBeenCalledOnce()
+  const importMessage = session.replaceStatusMessage.value
+  callback({ data: { type: 'progress', progress: { phase: 'searching', phaseProgress: .9, label: 'stale', incumbent: stale } } } as MessageEvent)
+  deliverIncumbent(callback, stale)
+  api.handleAbortAutoGenerate()
+  deliver(callback, stale)
+  error({ message: 'late' } as ErrorEvent)
+  messageError()
+  await nextTick()
+  expect(api.generationProgress.value).toBeNull()
+  expect(session.replaceStatusMessage.value).toBe(importMessage)
+  expect(session.calculationReport.value).toBeNull()
+  expect(JSON.stringify(store.workspace)).toBe(original)
+  expect(session.operatorInventory.value.entries[0]!.operator).toBe('香草')
+})
+
+it('stops immediately on a change to the same operator’s level', () => {
+  api.handleConfirmSmartRosterConfig(config)
+  session.operatorInventory.value.entries[0]!.level--
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(session.replaceStatusMessage.value).toContain('干员库已变更')
+})
+
+it.each(['storage', 'complete', 'abort', 'error'])('checks a changed fallback inventory on %s', action => {
+  const key = 'arcinc-operator-inventory-v1'
+  session.operatorInventory.value.enabled = false
+  localStorage.setItem(key, JSON.stringify({ text: '芬,1,55' }))
+  api.handleConfirmSmartRosterConfig(config)
+  const worker = workers[0]!, callback = worker.onmessage!
+  const stale = completed(worker.postMessage.mock.calls[0]![0].base)
+  stale.workspace!.name = 'stale'
+  deliverIncumbent(callback, stale)
+  localStorage.setItem(key, JSON.stringify({ text: '香草,1,55' }))
+  if (action === 'storage') window.dispatchEvent(new StorageEvent('storage', { key }))
+  if (action === 'complete') deliver(callback, stale)
+  if (action === 'abort') api.handleAbortAutoGenerate()
+  if (action === 'error') worker.onmessageerror!()
+  expect(store.workspace.name).not.toBe('stale')
+  expect(session.calculationReport.value).toBeNull()
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(session.replaceStatusMessage.value).toContain('干员库已变更')
+})
+
+it.each(['error', 'onerror', 'onmessageerror'])('keeps the best verified snapshot and its report on Worker %s', async failure => {
+  api.handleConfirmSmartRosterConfig({ ...config, enableHighQualitySearch: true })
+  const worker = workers[0]!, callback = worker.onmessage!
+  const best = completed(worker.postMessage.mock.calls[0]![0].base)
+  best.workspace!.name = 'verified'
+  deliverIncumbent(callback, best)
+  const worse = structuredClone(best)
+  worse.workspace!.name = 'worse'
+  worse.score = 90
+  deliverIncumbent(callback, worse)
+  if (failure === 'error') callback({ data: { type: 'error', error: '内部异常' } } as MessageEvent)
+  else if (failure === 'onerror') worker.onerror!({ message: '内部异常' } as ErrorEvent)
+  else worker.onmessageerror!()
+  deliver(callback, worse)
+  await nextTick()
+  expect(worker.terminate).toHaveBeenCalledOnce()
+  expect(store.workspace.name).toBe('verified')
+  expect(session.calculationReport.value).toBe(best.calculationReport)
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(api.hasVerifiedIncumbent.value).toBe(false)
+  expect(session.replaceStatusMessage.value).toContain(failure === 'onmessageerror' ? '无法读取 Worker 消息' : '内部异常')
+  expect(session.replaceStatusMessage.value).toContain('保留本次完整仿真确认的较优排班')
+})
+
+it('reports Worker failure without inventing a verified result', () => {
+  api.handleConfirmSmartRosterConfig(config)
+  const worker = workers[0]!, before = JSON.stringify(store.workspace)
+  worker.onerror!({ message: '未能执行' } as ErrorEvent)
+  expect(session.replaceStatusMessage.value).toContain('未能执行')
+  expect(session.replaceStatusMessage.value).toContain('尚无可保留的已验证排班')
+  expect(session.calculationReport.value).toBeNull()
+  expect(JSON.stringify(store.workspace)).toBe(before)
+})
+
+it('keeps a verified snapshot received in progress before a synchronous fallback error', () => {
+  vi.stubGlobal('Worker', undefined)
+  const run = vi.spyOn(smartRoster, 'runSmartRoster').mockImplementationOnce((base, _entries, _options, progress) => {
+    const incumbent = completed(base)
+    incumbent.workspace!.name = 'verified fallback'
+    progress?.({ phase: 'searching', phaseProgress: .3, label: '比较', incumbent })
+    throw new Error('同步中断')
+  })
+  try {
+    api.handleConfirmSmartRosterConfig({ ...config, enableHighQualitySearch: true })
+    expect(store.workspace.name).toBe('verified fallback')
+    expect(session.calculationReport.value).not.toBeNull()
+    expect(session.replaceStatusMessage.value).toContain('同步中断')
+    expect(session.replaceStatusMessage.value).toContain('保留本次完整仿真确认的较优排班')
+    expect(session.isGeneratingRoster.value).toBe(false)
+  } finally { run.mockRestore() }
 })
 
 it.each(['blocked', 'workspace', 'score', 'report', 'summary', 'report score'] as const)('does not retain an unknown or incomplete incumbent: %s', kind => {

@@ -142,15 +142,17 @@ export function humanizeBackupTrigger(source: unknown): string {
   let text = str
   // Replace operator accessors: op_data.operators['干员'].is_working() -> [干员工作中]
   text = text.replace(
-    /op_data\.operators\[['"]([^'"\[\]]+)['"]\]\.(is_working\(\)|is_resting\(\)|current_mood\(\)|current_room)/g,
+    /op_data\.operators\[['"]([^'"\[\]]+)['"]\]\.(is_working\(\)|is_resting\(\)|current_mood\(\)|current_room|current_index)/g,
     (_, opName, prop) => {
       if (prop === 'is_working()') return `${opName}工作中`
       if (prop === 'is_resting()') return `${opName}休息中`
       if (prop === 'current_mood()') return `${opName}心情`
       if (prop === 'current_room') return `${opName}所在房间`
+      if (prop === 'current_index') return opName + '当前槽位'
       return `${opName}.${prop}`
     },
   )
+  text = text.replace(/op_data\.facility_has_crafting_plan\(\s*(?:'factory'|"factory"|factory)\s*\)/g, '加工站有加工计划')
   text = text.replace(/op_data\.party_time/g, '线索交流开启')
   text = text.replace(/\band\b/g, ' 且 ')
   text = text.replace(/\bor\b/g, ' 或 ')

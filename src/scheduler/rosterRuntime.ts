@@ -28,6 +28,7 @@ export interface RuntimePosition {
 export interface RuntimeBed { id: string; roomId: string; vip: boolean; managedRecovery?: boolean }
 export interface RuntimeConfig {
  majorMaintenanceStartHours?:number
+ majorMaintenanceDurationHours?:number
  /** The application simulation selects the October 3 source contract. */
  mowerDormIsolation?:string[][]
  mowerAlpha?:boolean;mowerDormOrder?:string[]
@@ -119,10 +120,18 @@ export interface RuntimeRates {
   thresholds?: (operatorId: string, state: RuntimeState) => number[]
 }
 export function createRosterRuntime(config: RuntimeConfig): RuntimeState {
-  const s: RuntimeState = { config: structuredClone(config), time: 0, occupants: {}, morale: {}, bedOccupants: {}, events: [], diagnostics: [], lastFiammettaTime: -Infinity }
+  return createRosterRuntimeFromOwnedConfig(structuredClone(config))
+}
+
+/** Only for freshly compiled, local configurations. The runtime owns all nested
+ * structures. Use createRosterRuntime when the caller keeps the input. */
+export function createRosterRuntimeFromOwnedConfig(config: RuntimeConfig): RuntimeState {
+  const s: RuntimeState = { config, time: 0, occupants: {}, morale: {}, bedOccupants: {}, events: [], diagnostics: [], lastFiammettaTime: -Infinity }
   const ids = new Set<string>()
+  const primaries = new Set<string>()
   for (const p of config.positions) {
-    if (s.occupants[p.id] || Object.values(s.occupants).includes(p.primary)) throw new Error('Duplicate roster occupancy')
+    if (s.occupants[p.id] || primaries.has(p.primary)) throw new Error('Duplicate roster occupancy')
+    primaries.add(p.primary)
     s.occupants[p.id] = p.primary
     ids.add(p.primary); p.candidates.forEach(id => ids.add(id))
   }

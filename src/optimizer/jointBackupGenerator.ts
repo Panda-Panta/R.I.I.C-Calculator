@@ -77,11 +77,6 @@ function migrationClosure(a: RosterWorkspace, b: RosterWorkspace, rooms: readonl
   return operators
 }
 
-function primaryPosition(workspace: RosterWorkspace, operator: string) {
-  return slots(workspace).find(position => position.slot.occupant.kind === 'operator'
-    && resolveId(position.slot.occupant.operatorId) === operator)
-}
-
 function commonState(workspace: RosterWorkspace): string {
   return canonical({ ...workspace, name: undefined,
     mainPlan: { ...workspace.mainPlan, id: undefined, name: undefined, facilities: undefined } })
@@ -118,7 +113,8 @@ export function generateJointBackupCandidates(
   const owned = new Set(inventory.operators.map(operator => operator.charId))
   const lockedPositions = new Set([...(options.lockedPositions ?? [])].map(key => key.replace(/:(\d+)$/, '_$1')))
   const lockedOperators = new Set([...(options.lockedOperators ?? [])].map(resolveId))
-  const triggers: { trigger: GeneratedBackupTrigger; expression: string; index: number }[] = []
+  type Condition = { trigger: GeneratedBackupTrigger; expression: string; index: number }
+  const triggers: Condition[] = [], observerSets = new Set<string>()
   for (const [index, source] of options.triggers.entries()) {
     try {
       const expression = generatedBackupTriggerExpression(source)
@@ -132,11 +128,21 @@ export function generateJointBackupCandidates(
         continue
       }
       compileBackupExpression(expression, new Set())
+      // We already try both endpoint directions. Complementing the same
+      // observers only repeats their steady-state policies, not necessarily F.
+      const key = canonical([...trigger.observers].sort((a, b) => a.operatorId.localeCompare(b.operatorId)))
+      if (observerSets.has(key)) continue
+      observerSets.add(key)
       triggers.push({ trigger, expression, index })
     } catch (error) { reject('INVALID_TRIGGER', error instanceof Error ? error.message : '自动副表观察条件无效') }
   }
   if (!triggers.length) return finish()
-  type Prepared = JointBackupMainCandidate & { exported: Record<string, unknown> }
+  type Prepared = JointBackupMainCandidate & {
+    exported: Record<string, unknown>
+    primaries: Map<string, { roomId: MowerRoomId; index: number }>
+    common: string
+    rooms: Map<MowerRoomId, string>
+  }
   const prepared: Prepared[] = [], inputFingerprints = new Set<string>()
   for (const candidate of mainCandidates) {
     try {
@@ -149,6 +155,8 @@ export function generateJointBackupCandidates(
         reject('NONDEFAULT_BACKUP_GROUPS', '首版不修改或接管已有非默认副表分组')
         continue
       }
+      const fingerprint = canonical(workspace)
+      if (inputFingerprints.has(fingerprint)) continue
       const physicalIssues = validatePhysicalRoster(workspace)
       if (physicalIssues.length) {
         reject('INVALID_MAIN', `主表${candidate.id}未通过实体排班验证：${physicalIssues[0]!.message}`)
@@ -163,28 +171,31 @@ export function generateJointBackupCandidates(
         reject('INVALID_MAIN_COMPILATION', `主表${candidate.id}含无法编译的岗位或人员`)
         continue
       }
-      const fingerprint = canonical(workspace)
-      if (inputFingerprints.has(fingerprint)) continue
       const document = JSON.parse(exportMowerJson(workspace)) as Record<string, unknown>
       const exported = document[workspace.compatibility.defaultPlanKey]
       if (!exported || typeof exported !== 'object' || Array.isArray(exported)) {
         reject('UNEXPORTABLE_MAIN', `主表${candidate.id}缺少可导出的完整计划`)
         continue
       }
+      const primaries: Prepared['primaries'] = new Map()
+      for (const { roomId, index, slot } of slots(workspace)) {
+        if (slot.occupant.kind === 'operator') primaries.set(resolveId(slot.occupant.operatorId), { roomId, index })
+      }
+      const rooms = new Map(MOWER_ROOM_IDS.map(roomId => [roomId, canonical(workspace.mainPlan.facilities[roomId])]))
       inputFingerprints.add(fingerprint)
-      prepared.push({ ...candidate, exported: exported as Record<string, unknown> })
+      prepared.push({ ...candidate, exported: exported as Record<string, unknown>, primaries, common: commonState(workspace), rooms })
     } catch (error) { reject('INVALID_MAIN', error instanceof Error ? error.message : '主表格式无效') }
   }
-  const fingerprints = new Set<string>(), policies = new Set<string>()
+  const fingerprints = new Set<string>()
   const changedRoomsFor = (a: Prepared, b: Prepared): MowerRoomId[] | undefined => {
-    if (commonState(a.workspace) !== commonState(b.workspace)) {
+    if (a.common !== b.common) {
       reject('INCOMPATIBLE_MAIN_CONFIGURATION', '主副输入的策略或兼容元数据不同，不能丢弃或改写未知配置')
       return
     }
     const changedRooms: MowerRoomId[] = []
     for (const roomId of MOWER_ROOM_IDS) {
       const left = a.workspace.mainPlan.facilities[roomId], right = b.workspace.mainPlan.facilities[roomId]
-      if (canonical(left) === canonical(right)) continue
+      if (a.rooms.get(roomId) === b.rooms.get(roomId)) continue
       if (!left || !right || !['manufacture', 'trading'].includes(left.type) || left.type !== right.type) {
         reject('UNSUPPORTED_NONPRODUCTION_DIFFERENCE', '仅支持完整制造/贸易房间的差异，不改外部岗位')
         return
@@ -252,87 +263,77 @@ export function generateJointBackupCandidates(
     cached.set(key, value)
     return value
   }
-  const rankPairs = (eligible: LegalPair[], trigger: GeneratedBackupTrigger): { pair: LegalPair; reverse: boolean }[] => {
-    const ranked: { pair: LegalPair; crossover?: number; order: number; reverse: boolean }[] = []
-    for (const [order, pair] of eligible.entries()) {
+  // Compare conditions before filling the F budget. Otherwise the first
+  // observer can occupy every slot, even when it misses a second dependency.
+  type Proposal = Condition & { pair: LegalPair; crossover?: number; reverse: boolean }
+  const ranked: Proposal[] = []
+  for (const condition of triggers) {
+    const { trigger } = condition
+    for (const pair of pairs) {
+      if (trigger.observers.some(observer => {
+        const first = pair.a.primaries.get(observer.operatorId), second = pair.b.primaries.get(observer.operatorId)
+        return !first || !second || first.roomId !== observer.roomId || second.roomId !== observer.roomId
+          || first.index !== second.index || pair.closure.has(observer.operatorId)
+      })) {
+        reject('OBSERVER_NOT_EXTERNAL', '观察者须在两输入的同一外部主班岗位，且不能落入副表主替/组绑定迁移闭包')
+        continue
+      }
+      const proposal: Proposal = { ...condition, pair, reverse: false }
+      ranked.push(proposal)
       const a = score(pair.a, []), b = score(pair.b, [])
-      if (a === undefined || b === undefined) { ranked.push({ pair, order, reverse: false }); continue }
+      if (a === undefined || b === undefined) continue
       const onGap = a - b
-      let crossover = 0
       const offGaps: number[] = []
-      // For an AND trigger, each nonempty absence subset is a possible false
-      // state. These hypothetical copies are not admitted plans or F queries.
+      // An AND is false if either observer rests or both do. Only credit a
+      // crossover when the same endpoint wins in every projected false state.
       for (let mask = 1; mask < 2 ** trigger.observers.length; mask++) {
         const absent = trigger.observers.filter((_observer, index) => mask & 2 ** index).map(observer => observer.operatorId)
         const offA = score(pair.a, absent), offB = score(pair.b, absent)
         if (offA === undefined || offB === undefined) break
-        const offGap = offA - offB
-        offGaps.push(offGap)
-        if (onGap > 1e-7 && offGap < -1e-7 || onGap < -1e-7 && offGap > 1e-7) {
-          crossover = Math.max(crossover, Math.min(Math.abs(onGap), Math.abs(offGap)))
-        }
+        offGaps.push(offA - offB)
       }
-      if (offGaps.length !== 2 ** trigger.observers.length - 1) { ranked.push({ pair, order, reverse: false }); continue }
-      // Favor the smaller worst-state regret; no state probabilities or duty
-      // ratio are invented. G still supplies only a proposal direction hint.
-      const change = Math.min(onGap, -Math.max(...offGaps)) - Math.min(-onGap, Math.min(...offGaps))
-      const reverse = trigger.activeWhen === 'all-present' ? change > 1e-7 : change < -1e-7
-      ranked.push({ pair, crossover, order, reverse })
+      if (offGaps.length !== 2 ** trigger.observers.length - 1) continue
+      const preferAOn = Math.min(onGap, -Math.max(...offGaps))
+      const preferBOn = Math.min(-onGap, Math.min(...offGaps))
+      const change = preferAOn - preferBOn
+      proposal.reverse = trigger.activeWhen === 'all-present' ? change > 1e-7 : change < -1e-7
+      const margin = Math.max(preferAOn, preferBOn)
+      if (margin > 1e-7) proposal.crossover = margin
     }
-    return ranked.sort((a, b) => {
-      // A quantified crossover is a useful proposal hint. Unknown peers keep
-      // their relative order; they never receive an invented zero score.
-      const first = a.crossover !== undefined && a.crossover > 0
-      const second = b.crossover !== undefined && b.crossover > 0
-      return Number(second) - Number(first) || (first && second ? b.crossover! - a.crossover! : 0) || a.order - b.order
-    })
   }
-  // Fair across pairs before spending another trigger polarity on the same pair.
-  for (const { trigger, expression, index } of triggers) {
-    const eligible = pairs.filter(({ a, b, closure }) => {
-      if (trigger.observers.some(observer => {
-        const first = primaryPosition(a.workspace, observer.operatorId), second = primaryPosition(b.workspace, observer.operatorId)
-        return !first || !second || first.roomId !== observer.roomId || second.roomId !== observer.roomId
-          || first.index !== second.index || closure.has(observer.operatorId)
-      })) {
-        reject('OBSERVER_NOT_EXTERNAL', '观察者须在两输入的同一外部主班岗位，且不能落入副表主替/组绑定迁移闭包')
-        return false
-      }
-      return true
+  // For equal worst-case margins prefer the condition covering more absence
+  // states. Unquantified or non-crossing peers stay in stable input order.
+  ranked.sort((a, b) => a.crossover === undefined ? (b.crossover === undefined ? 0 : 1)
+    : b.crossover === undefined ? -1 : b.crossover - a.crossover || b.trigger.observers.length - a.trigger.observers.length)
+  const covered = new Set<LegalPair>()
+  const first: Proposal[] = [], rest: Proposal[] = []
+  for (const proposal of ranked) {
+    (covered.has(proposal.pair) ? rest : first).push(proposal)
+    covered.add(proposal.pair)
+  }
+  // Give each pair its strongest condition before trying other conditions or
+  // reversing endpoints. Static margins are proposals only, never F bounds.
+  const ordered = [...first, ...rest]
+  for (const second of [false, true]) for (const { trigger, expression, index, pair: { a, b, changedRooms }, reverse } of ordered) {
+    const [main, overlay] = reverse !== second ? [b, a] as const : [a, b] as const
+    const plan = Object.fromEntries(changedRooms.map(room => [room, structuredClone(overlay.exported[room])]))
+    const workspace = structuredClone(main.workspace)
+    workspace.compatibility.backupPlans = [{
+      name: GENERATED_BACKUP_PLAN_NAME, trigger: expression,
+      trigger_timing: GENERATED_BACKUP_TIMING, exit_trigger_timing: GENERATED_BACKUP_TIMING, plan,
+    }]
+    // This known presence bit must be promoted before fingerprint/F: an
+    // imported document without backup_plans otherwise drops the new plan.
+    workspace.compatibility.importedHasBackupPlans = true
+    const fingerprint = canonical(workspace)
+    if (fingerprints.has(fingerprint)) continue
+    fingerprints.add(fingerprint)
+    result.candidates.push({
+      id: `generated-backup:${main.id}:${overlay.id}:${index + 1}`,
+      workspace, mainId: main.id, overlayId: overlay.id,
+      generatedBackup: { version: 'joint-production-v1', trigger: structuredClone(trigger) },
     })
-    const ranked = rankPairs(eligible, trigger)
-    // Cover distinct endpoint pairs before spending another proposal on a
-    // reversed state policy. Unknown projections retain stable input order.
-    for (const second of [false, true]) for (const { pair: { a, b, changedRooms }, reverse } of ranked) {
-        const [main, overlay] = reverse !== second ? [b, a] as const : [a, b] as const
-        // Complementary predicates with reversed endpoints have the same
-        // steady state map. This is proposal diversity, not proof that their
-        // startup transitions or Native F results would be identical.
-        const on = trigger.activeWhen === 'all-present' ? overlay : main
-        const off = trigger.activeWhen === 'all-present' ? main : overlay
-        const policy = canonical({ observers: [...trigger.observers].sort((a, b) => a.operatorId.localeCompare(b.operatorId)),
-          on: on.workspace, off: off.workspace })
-        if (policies.has(policy)) continue
-        const plan = Object.fromEntries(changedRooms.map(room => [room, structuredClone(overlay.exported[room])]))
-        const workspace = structuredClone(main.workspace)
-        workspace.compatibility.backupPlans = [{
-          name: GENERATED_BACKUP_PLAN_NAME, trigger: expression,
-          trigger_timing: GENERATED_BACKUP_TIMING, exit_trigger_timing: GENERATED_BACKUP_TIMING, plan,
-        }]
-        // This known presence bit must be promoted before fingerprint/F: an
-        // imported document without backup_plans otherwise drops the new plan.
-        workspace.compatibility.importedHasBackupPlans = true
-        const fingerprint = canonical(workspace)
-        if (fingerprints.has(fingerprint)) continue
-        fingerprints.add(fingerprint)
-        policies.add(policy)
-        result.candidates.push({
-          id: `generated-backup:${main.id}:${overlay.id}:${index + 1}`,
-          workspace, mainId: main.id, overlayId: overlay.id,
-          generatedBackup: { version: 'joint-production-v1', trigger: structuredClone(trigger) },
-        })
-        if (result.candidates.length >= limit) return finish()
-    }
+    if (result.candidates.length >= limit) return finish()
   }
   return finish()
 }

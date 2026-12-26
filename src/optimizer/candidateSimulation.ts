@@ -19,6 +19,8 @@ export interface CandidateSimulationJob {
   incomeComparison?: boolean
   /** Explicit admission to the bounded generated main/backup family, not a user setting. */
   generatedBackup?: GeneratedBackupDescriptor
+  /** Exact original user plans for high-quality comparisons. Never mix these with generated rules. */
+  retainedBackupPlans?: readonly unknown[]
 }
 
 // Candidate ranking needs a summary, not the full event/production trace.
@@ -144,7 +146,12 @@ function collectSpecialOperators(
 }
 
 export function simulateCandidateWithProgress(job: CandidateSimulationJob, onProgress?: (progress: ScheduleSimulationProgress) => void): CandidateSimulationResult {
-  if (job.generatedBackup !== undefined) {
+  if (job.retainedBackupPlans !== undefined) {
+    if (!Array.isArray(job.retainedBackupPlans) || !job.retainedBackupPlans.length || job.generatedBackup !== undefined ||
+        job.incomeComparison || JSON.stringify(job.retainedBackupPlans) !== JSON.stringify(job.workspace.compatibility.backupPlans)) {
+      return { completed: false, simScore: 0, diagnostics: ['RETAINED_BACKUP_PLANS_MISMATCH'] }
+    }
+  } else if (job.generatedBackup !== undefined) {
     const admission = validateGeneratedBackupCandidate(job)
     if (!admission.valid) return { completed: false, simScore: 0, diagnostics: admission.diagnostics }
   } else if (!job.incomeComparison && job.workspace.compatibility.backupPlans.length) return { completed: false, simScore: 0, diagnostics: ['AUTOMATIC_BACKUP_PLANS_FORBIDDEN'] }

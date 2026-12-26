@@ -213,6 +213,16 @@ describe('validateRosterWorkspace', () => {
     expect(result.warnings.some((item) => item.code === 'NO_REPLACEMENT')).toBe(false)
   })
 
+  it.each([['dormitory_1', 0, false], ['dormitory_1', 1, true], ['dormitory_1', 2, false], ['room_1_1', 0, true]] as const)(
+    'flags Mower-incompatible Fiammetta position %s.%i while preserving local editing', (roomId, slotIndex, invalid) => {
+      const ws = createDefaultWorkspace()
+      ws.mainPlan.facilities[roomId].slots[slotIndex]!.occupant = {kind: 'operator', operatorId: 'char_300_phenxi'}
+      const result = validateRosterWorkspace(ws)
+      expect(result.warnings.some(w => w.roomId === roomId && w.slotIndex === slotIndex && w.message.includes('2 号位'))).toBe(invalid)
+      expect(result.criticalErrors).toEqual([])
+    },
+  )
+
   it('warns when Fiammetta in dormitory has no replacements', () => {
     const ws = createDefaultWorkspace()
     ws.mainPlan.facilities.dormitory_4.slots[0] = {
@@ -537,7 +547,7 @@ describe('effective backup validation', () => {
     [null, '必须为列表'],
     [[{group: ' 主班 '}], '有效组名'],
     [[{group: '主班', action: null}], '上下班类型无效'],
-    [[{group: '主班', action: 'on', mode: 'forced'}], '上班任务只执行一次'],
+    [[{group: '主班', action: 'on', mode: 'while_active'}], '上班任务仅支持执行一次'],
     [[{group: '主班'}, {group: '主班', mode: 'forced'}], '不能重复'],
     [[{group: '独立副表分组'}], '组名不存在'],
   ])('checks the native group task format before calculation: %j', (groupTasks, message) => {
@@ -552,7 +562,7 @@ describe('effective backup validation', () => {
     expect(validateRosterWorkspace(ws).criticalErrors.some(issue => issue.message.includes('副表 无效任务') && issue.message.includes(message))).toBe(true)
   })
 
-  it.each(['conditional', 'default'])('does not treat an unconditional backup in %s as globally reachable', groupId => {
+  it.each(['conditional', 'default'])('recognizes a sole unconditional backup in the always-active default group: %s', groupId => {
     const ws = createDefaultWorkspace()
     ws.compatibility.unrecognizedFields.backup_groups = [
       {id: 'conditional', name: '条件分组', trigger: 'False'},
@@ -562,8 +572,8 @@ describe('effective backup validation', () => {
     ws.mainPlan.facilities.room_1_1.slots[0] = {occupant: {kind: 'operator', operatorId: 'char_123_fang'}, groupId: 'group', replacements: ['char_240_wyvern']}
     ws.compatibility.backupPlans = [{name: 'standby', trigger: 'True', group_ids: [groupId], type: 'global', conf: {resting_standby: '芬'}}]
     const result = validateRosterWorkspace(ws)
-    expect(result.criticalErrors).toEqual([])
-    expect(result.warnings.some(issue => issue.message.includes('缺少决定上下班'))).toBe(true)
+    expect(result.criticalErrors.some(issue => issue.message.includes('缺少决定上下班'))).toBe(groupId === 'default')
+    expect(result.warnings.some(issue => issue.message.includes('缺少决定上下班'))).toBe(groupId !== 'default')
     // Membership in all groups makes the sole unconditional overlay provable.
     ws.compatibility.backupPlans = [{name: 'standby', trigger: 'True', group_ids: ['default', 'conditional', 'always'], type: 'global', conf: {resting_standby: '芬'}}]
     expect(validateRosterWorkspace(ws).criticalErrors.some(issue => issue.message.includes('缺少决定上下班'))).toBe(true)

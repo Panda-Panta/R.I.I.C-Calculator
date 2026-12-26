@@ -15,6 +15,49 @@ function workspace() {
 
 afterEach(() => vi.restoreAllMocks())
 describe('workbench bridge consumes current Mower alpha contracts', () => {
+  function chargeRoster() {
+    const ws = workspace()
+    ws.mainPlan.facilities.room_1_1.slots[0]!.occupant = {kind: 'current'}
+    ws.mainPlan.facilities.dormitory_1.slots[0] = {occupant: {kind: 'operator', operatorId: id('菲亚梅塔')}, groupId: null, replacements: [id('砾')]}
+    return ws
+  }
+
+  it.each([false, true])('resolves a Current charge target before checking the effective roster, backup=%s', backup => {
+    const ws = chargeRoster()
+    if (backup) ws.compatibility.backupPlans = [{name: 'charge', trigger: 'True', conf: {workaholic: '砾'}}]
+    const {report, error} = runScheduleSimulationBridge(ws, {sampleHours: .01, recordSegments: true}, {currentOccupants: {room_1_1: ['砾']}, idleOperators: []})
+    expect(error).toBeUndefined()
+    expect(report?.success).toBe(true)
+    expect(report?.segments[0]?.occupants.room_1_1_0).toBe(id('砾'))
+    expect(report?.events.filter(event => event.type === 'backup-plan').map(event => event.active)).toEqual(backup ? [true] : [])
+  })
+
+  it('rejects a charge target absent after resolving Current', () => {
+    const {report} = runScheduleSimulationBridge(chargeRoster(), {sampleHours: .01}, {currentOccupants: {room_1_1: ['芬']}, idleOperators: []})
+    expect(report?.success).toBe(false)
+    expect(report?.diagnostics).toContainEqual(expect.objectContaining({code: 'INVALID_FIAMMETTA_TARGET', message: expect.stringContaining('砾')}))
+  })
+
+  it('still blocks explicit absences and self-references during workspace validation', () => {
+    const ws = chargeRoster()
+    ws.mainPlan.facilities.dormitory_1.slots[0]!.replacements = [id('菲亚梅塔')]
+    expect(runScheduleSimulationBridge(ws, {sampleHours: .01}).error).toContain('充能目标 菲亚梅塔')
+    ws.mainPlan.facilities.dormitory_1.slots[0]!.replacements = [id('砾')]
+    ws.mainPlan.facilities.room_1_1.slots[0]!.occupant = {kind: 'operator', operatorId: id('芬')}
+    expect(runScheduleSimulationBridge(ws, {sampleHours: .01}).error).toContain('充能目标 砾')
+  })
+
+  it('rejects an activated overlay that removes the only Current charge target', () => {
+    const ws = chargeRoster()
+    ws.compatibility.backupPlans = [{name: 'remove', trigger: "op_data.operators['砾'].current_room == room_1_1",
+      plan: {room_1_1: {plans: [{agent: '芬', replacement: ['香草']}]}}}]
+    const {report, error} = runScheduleSimulationBridge(ws, {sampleHours: .01}, {currentOccupants: {room_1_1: ['砾']}, idleOperators: []})
+    expect(error).toBeUndefined()
+    expect(report?.success).toBe(false)
+    expect(report?.diagnostics).toContainEqual(expect.objectContaining({code: 'BACKUP_EXECUTION_FAILED', message: expect.stringContaining('充能目标 砾')}))
+    expect(report?.events.some(event => event.type === 'backup-plan' && event.active)).toBe(false)
+  })
+
   it('activates and exits a backup through the default bridge without resetting physical occupancy', () => {
     const ws = workspace(), before = structuredClone(ws)
     ws.mainPlan.conf.resting_priority = [id('芬')]

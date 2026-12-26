@@ -39,6 +39,7 @@ export class MowerOperatorState {
  private _group:string
  private _replacement:string[]
  private _groupBindings:MowerGroupBinding[]
+ shiftGroup:string|undefined
  temporaryDormFill:boolean
  dormMoodFallback:string
  restMoodReleaseLimit:number|undefined
@@ -91,6 +92,7 @@ export class MowerOperatorState {
    this._group=src._group
    this._replacement=src._replacement
    this._groupBindings=src._groupBindings
+   this.shiftGroup=src.shiftGroup
    this.temporaryDormFill=src.temporaryDormFill&&(!srcAlpha||(cr.charCodeAt(0)===100&&cr.startsWith('dorm')))
    this.dormMoodFallback=keepFallback?srcFallback:''
    this.restMoodReleaseLimit=srcAlpha&&cr?undefined:src.restMoodReleaseLimit
@@ -228,6 +230,7 @@ export class MowerOperatorState {
   this[OPERATOR_OWNER]?._invalidateAllOperatorCaches()
  }
  get multiGroup(){return this._groupBindings.length>1}
+ get hasNormalShift(){return !this.multiGroup||!!this.shiftGroup}
  get independentRest(){return this._groupBindings.length>1&&!this.room.startsWith('dorm')&&this._groupBindings.some(binding=>!binding.group)}
  replacementsForGroup(group:string):string[]{return this._groupBindings.length>1?this._groupBindings.find(binding=>binding.group===group)?.replacement??[]:this._replacement}
  setProjectedPosition(room:string,index:number):void{
@@ -282,11 +285,11 @@ export const restingMood=(op:MowerOperatorState|undefined,nowMicros:number)=>{if
 export interface MowerMoodPolicy {restingThreshold:number;groupRestingThresholds?:Record<string,number>;rescueThreshold:number;experimentalDormLogic?:boolean;alpha?:boolean}
 /** Independent multi-group rest uses the global ratio, regardless of the first binding. */
 export function restingThresholdFor(
- op:{group?:string;multiGroup?:boolean},
+ op:{group?:string;multiGroup?:boolean;shiftGroup?:string},
  policy:Pick<MowerMoodPolicy,'restingThreshold'|'groupRestingThresholds'>,
 ):number {
  const {groupRestingThresholds:thresholds,restingThreshold}=policy
- return op.group&&!op.multiGroup&&thresholds&&Object.prototype.hasOwnProperty.call(thresholds,op.group)
+ return op.group&&(!op.multiGroup||op.shiftGroup===op.group)&&thresholds&&Object.prototype.hasOwnProperty.call(thresholds,op.group)
   ?thresholds[op.group]!:restingThreshold
 }
 export const rescueMoodThreshold=(op:MowerOperatorState,policy:MowerMoodPolicy)=>op.lowerLimit+(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)*policy.rescueThreshold

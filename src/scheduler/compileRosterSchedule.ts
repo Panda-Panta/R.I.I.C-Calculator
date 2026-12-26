@@ -1,4 +1,5 @@
 import { isMowerGroupRestingThresholds, mowerAdvancedAssumptions } from './mowerAdvancedSettings'
+import { mowerChargeTargetIssue } from '../domain/mowerRosterRules'
 import {mowerPlanEntries} from './mowerPlanOrder'
 import {readMowerOperatorList} from './mowerBackupConfig'
 import {MOWER_OPERATOR_LIST_FIELDS as LIST_POLICIES} from '../domain/roster'
@@ -43,6 +44,7 @@ export function compileRosterSchedule(workspace: RosterWorkspace, options: Parti
     else assumptions.dormIsolation = assumptions.dormIsolation.map(group => [...new Set(group.map(resolveOperatorCharId))])
   }
   if(assumptions.majorMaintenanceStartHours!==undefined&&(!Number.isFinite(assumptions.majorMaintenanceStartHours)||assumptions.majorMaintenanceStartHours<0))invalid('assumptions.majorMaintenanceStartHours','Maintenance start must be a nonnegative finite hour offset')
+  if(assumptions.majorMaintenanceDurationHours!==undefined&&(!Number.isFinite(assumptions.majorMaintenanceDurationHours)||assumptions.majorMaintenanceDurationHours<0))invalid('assumptions.majorMaintenanceDurationHours','Maintenance duration must be nonnegative and finite')
   if(assumptions.runOrderSimulationMode!==undefined&&assumptions.runOrderSimulationMode!=='ideal')invalid('assumptions.runOrderSimulationMode','Invalid simulation run-order mode')
   for (const key of ['enableMastery','enableParty','leifengMode'] as const) if (typeof assumptions[key] !== 'boolean') invalid('assumptions.'+key, 'Native scheduling switch must be boolean')
   for(const key of ['droneIntervalHours','maaGapHours'] as const)if(!Number.isFinite(assumptions[key])||assumptions[key]!<0)invalid('assumptions.'+key,'Native service interval must be nonnegative and finite')
@@ -124,6 +126,14 @@ export function compileRosterSchedule(workspace: RosterWorkspace, options: Parti
     if (runCandidates.length) runOrderPolicies.push({ roomId: facility.roomId, orderedOperatorIds: runCandidates })
     return { roomId: facility.roomId, type: facility.type, level: facility.level, product: facility.product, capacity: facility.slots.length, slots }
   })
+  // Resolve Current and finish reading all facilities before validating charge references.
+  for (const policy of fiammettaPolicies) {
+    policy.orderedTargets.forEach((target, index) => {
+      const message = mowerChargeTargetIssue(target, Object.prototype.hasOwnProperty.call(operators, target))
+      if (message) diagnostics.push({ code: 'INVALID_FIAMMETTA_TARGET', severity: 'error',
+        path: `${policy.roomId}.slots.${policy.slotIndex}.replacements.${index}`, message })
+    })
+  }
   if(typeof assumptions.dormOrder!=='string')invalid('assumptions.dormOrder','dorm_order must be a string')
   else {
     const error=mowerDormOrderError(assumptions.dormOrder,restPools.flatMap(pool=>pool.freeSlotIndices.map(index=>pool.roomId+'_'+index)))

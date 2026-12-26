@@ -51,7 +51,7 @@ import {mowerReplacementDependencyNames,mowerReplacementReservations,planMowerPr
 import {reconcileMowerUrgentRecovery,mowerUrgentPendingSupporters,recordMowerUrgentSupport,recordMowerUrgentRecovery,inheritMowerUrgentRecovery} from './mowerUrgentRecovery'
 import {validateMowerCoordinationSupport} from './mowerAlphaExhaustSupport'
 import {planMowerExhaustSupport} from './mowerExhaustPlanning'
-import {selectMowerFiaTarget,mowerFiaReadyMicros} from './mowerFiammetta'
+import {selectMowerFiaTarget,mowerFiaReadyMicros,mowerFiaTargetsFull} from './mowerFiammetta'
 import {prepareMowerDormSelection,mowerArrangementReadIndexes} from './mowerSelection'
 import {cloneMowerShiftTask,prepareMowerShiftCycle,recordMowerDormAdmissionSingle,type MowerShiftModel} from './mowerShiftCycle'
 import {prepareMowerRunEntry,nextMowerRunRecoveryMicros} from './mowerRunLifecycle'
@@ -62,7 +62,7 @@ import {mowerUnfinishedReturnMembers,splitMowerRecoveryTask} from './mowerGroupR
 import {mowerMandatoryReleaseNames,prepareMowerRelease} from './mowerRelease'
 import {nextMowerMoodPlanningWake,type MowerPlanningWake} from './mowerPlanningWake'
 import {mowerProtectedShift,prepareMowerShiftBeds} from './mowerShiftProtection'
-import {mowerHeldRestGroups,MowerForcedRestBlocked,syncMowerBackupGroupTasks} from './mowerBackupGroupTasks'
+import {mowerForcedWorkGroups,mowerHeldRestGroups,MowerForcedRestBlocked,syncMowerBackupGroupTasks} from './mowerBackupGroupTasks'
 export interface MowerBackupContext {appendEmptyTask:boolean;restoreOnDeactivate:boolean;customTimeMicros?:number}
 export interface MowerPhysicalMutationEpochs {
  occ:number
@@ -2078,14 +2078,16 @@ function scheduleFiaAndExhaust(s:RuntimeState,rates:RuntimeRates,existingSource?
      observeRoom(s,rates,op.room,undefined,[index],undefined,undefined,EMPTY_STRING_SET,source)
      return data.nowMicros+toMowerMicros(Math.max(0,(24-s.morale[fia.operatorId]!)/2))
     })
-    const task=new MowerTask({type:T.FIAMMETTA});task.timeMicros=ready;queue.tasks.push(task)
+    if(ready>data.nowMicros||!mowerFiaTargetsFull(data,fia.orderedTargets)){
+     const task=new MowerTask({type:T.FIAMMETTA});task.timeMicros=ready;queue.tasks.push(task)
+    }
    }
   }
  }
- const ops=data.operatorList()
+ const ops=data.operatorList(),working=mowerForcedWorkGroups(data)
  for(let i=0;i<ops.length;i++){
   const op=ops[i]!
-  if(!op.exhaustRequire||op.isResting()||!op.isHigh()||!data.plan[op.currentRoom]||op.currentMood(data.nowMicros)>op.lowerLimit+2||mowerPendingExhaust(queue.tasks,op.name))continue
+  if(!op.exhaustRequire||working.has(op.group)||op.isResting()||!op.isHigh()||!data.plan[op.currentRoom]||op.currentMood(data.nowMicros)>op.lowerLimit+2||mowerPendingExhaust(queue.tasks,op.name))continue
   observeRoom(s,rates,op.currentRoom,undefined,[op.currentIndex],undefined,undefined,EMPTY_STRING_SET,source)
   const rate=-physicalRate(s,rates,op.name,op.currentRoom),mood=s.morale[op.name]!,group=op.group?data.group(op.group).map(n=>data.operators[n]!):[]
   const fullGroups=new Set(data.operatorList().filter(p=>p.restInFull&&p.group&&!p.room.startsWith('dorm')).map(p=>p.group))
@@ -2409,7 +2411,7 @@ function runMowerPlanningStart(s:RuntimeState,rates:RuntimeRates,source:MowerSou
  const ec=perf.emptyCorr
  const corrMeta:MowerCorrectionMeta={dormSuppressed:false,empty:false,usedPending:false}
  let proceed:boolean
- if(ec&&ec.data===corrData&&ec.syncEpoch===corrSyncEpoch&&ec.posEpoch===corrData.posMutationEpoch&&ec.idleEpoch===corrIdleRefreshEpoch&&corrData.nowMicros<=ec.validUntilMicros&&corrData.alpha&&!corrData.waitingRecoveryNames.size&&!corrData.busyRestingNames.size&&!corrData.backupExplicitTasks.length&&corrData.excludedCandidates.size===ec.exclSize&&corrData.dormMoodEstimates.size===ec.estSize&&corrData.operatorList().length===ec.opCount&&(corrData.pendingGroupTransitions===EMPTY_GROUP_TRANSITIONS||!hasOwnKeys(corrData.pendingGroupTransitions))){
+ if(ec&&ec.data===corrData&&ec.syncEpoch===corrSyncEpoch&&ec.posEpoch===corrData.posMutationEpoch&&ec.idleEpoch===corrIdleRefreshEpoch&&corrData.nowMicros<=ec.validUntilMicros&&corrData.alpha&&!corrData.waitingRecoveryNames.size&&!corrData.busyRestingNames.size&&!corrData.backupExplicitTasks.length&&!hasOwnKeys(corrData.groupRecoveryFullMembers)&&corrData.excludedCandidates.size===ec.exclSize&&corrData.dormMoodEstimates.size===ec.estSize&&corrData.operatorList().length===ec.opCount&&(corrData.pendingGroupTransitions===EMPTY_GROUP_TRANSITIONS||!hasOwnKeys(corrData.pendingGroupTransitions))){
   corrMeta.empty=true
   proceed=true
  }else{
@@ -2623,8 +2625,12 @@ function previewMowerShiftTask(s:RuntimeState,rates:RuntimeRates,source:MowerSou
   const previewRules=task.backupShiftConditions?model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup):data
   if(!normalizeMowerSharedArrangement(previewRules,task.plan,task.groupShiftTransitions,task.backupExplicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
   if(!task.arrangementStarted){
-   const forced=mowerHeldRestGroups(previewRules,true)
-   const blocked=Object.entries(mowerArrangementGroupTransitions(previewRules,task.plan))
+   const forced=mowerHeldRestGroups(previewRules,true),working=mowerForcedWorkGroups(previewRules)
+   const projected=mowerArrangementGroupTransitions(previewRules,task.plan)
+   if(working.size)for(const group of working){
+    if(task.groupShiftTransitions[group]??projected[group])throw new MowerShiftPreviewError('副表要求整组强制上班，等待副表退出')
+   }
+   const blocked=Object.entries(projected)
     .filter(([group,resting])=>!resting&&data.groupIsResting(group)&&forced.has(group)).map(([group])=>group)
    if(blocked.length)throw new MowerForcedRestBlocked(blocked)
   }
@@ -2635,7 +2641,7 @@ function previewMowerShiftTask(s:RuntimeState,rates:RuntimeRates,source:MowerSou
    const effective=task.backupShiftConditions?model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup):data
    const projected=projectMowerArrangements(data,[task.plan]),recalls=Object.values(data.operators).some(op=>op.isHigh()&&op.isResting()&&projected.operators[op.name]?.currentRoom===op.room&&!op.room.startsWith('dorm'))
    if(recalls&&task.ordinaryCoordination&&task.backupShiftConditions&&JSON.stringify(task.backupShiftConditions)!==JSON.stringify(data.planConditions))throw new MowerShiftPreviewError('副表改变召回条件，保留任务等待实际配置确认')
-   if(!validateMowerCoordinationSupport(effective,task.plan,task.coordinationRequestNames,buildMowerSolverOptions(s,rates,source,perf)))throw new MowerShiftPreviewError('替班交接条件已变化，保留原任务等待依赖释放')
+   if(!validateMowerCoordinationSupport(effective,task.plan,coordinationMembers(effective,task.coordinationRequestNames),{...buildMowerSolverOptions(s,rates,source,perf),requestNames:task.coordinationRequestNames}))throw new MowerShiftPreviewError('替班交接条件已变化，保留原任务等待依赖释放')
   }
   if(task.preferredReplacementRestore&&task.backupShiftConditions){
    const effective=model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup),reserved=mowerReplacementReservations(effective,mowerReservationTasks(source,task)),current=planMowerPreferredReplacementRestore(effective,reserved.reservedNames,reserved.reservedSlots)
@@ -2654,30 +2660,40 @@ function previewMowerShiftTask(s:RuntimeState,rates:RuntimeRates,source:MowerSou
  if(task.backupShiftConditions){model.activate(task.backupShiftConditions,task);bumpMowerAllPhysicalEpochs(s);perf.syncEpoch++;perf.physicalEpoch++;data=getMowerSourceRuntime(s).data;task.backupShiftActive=true}
  return {parked:false,previewNoop,data}
 }
+// Expand anew when a pending support task is retried under an effective backup.
+function coordinationMembers(data:MowerSchedulingData,requestNames:readonly string[]):string[] {
+ const members=new Set<string>()
+ for(const name of requestNames){
+  const op=data.operators[name]
+  if(op?.group)for(const member of data.shiftGroupMembersReadonly(op.group))members.add(member)
+  else if(op)members.add(name)
+ }
+ return [...members]
+}
 function dispatchMowerExhaustOffTask(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,task:MowerTask,data:MowerSchedulingData):{parked:boolean;skipPlanning:boolean} {
  const queue=source.queue
- const first=data.operators[task.metadata.split(',')[0]!],group=task.backupGroupRequest?.group??first?.group
- const members=group?data.shiftGroupMembers(group):first?[first.name]:[],plan:MowerTaskPlan={}
+ const requestNames=task.coordinationRequestNames.length?task.coordinationRequestNames:task.metadata.split(',')
+ const members=coordinationMembers(data,requestNames),plan:MowerTaskPlan={}
  const pendingSupport=queue.tasks.find(other=>other!==task&&other.exhaustSupport&&other.coordinationRequestNames.some(name=>members.includes(name)))
  if(pendingSupport){
   const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
-  task.coordinationRequestNames=[...members]
+  task.coordinationRequestNames=requestNames.slice()
   retainMowerFailedTask(s,data,task,'等待已排定的替班交接',rooms);task.coordinationDependencyWait=true
   return {parked:true,skipPlanning:false}
  }
  let skipPlanning=false
- const solverOpts=buildMowerSolverOptions(s,rates,source,perf)
+ const solverOpts={...buildMowerSolverOptions(s,rates,source,perf),requestNames}
  mowerGetRestingPlan(data,[...members],[],plan,solverOpts)
  if(Object.keys(plan).length){
   const reorder=mowerTryReorder(data,plan);if(reorder)Object.assign(plan,reorder)
-  const departure=new MowerTask({time:s.time,type:T.SHIFT_OFF,plan});inheritMowerUrgentRecovery(departure,task);if(task.backupGroupRequest)departure.backupGroupRequest=task.backupGroupRequest;departure.ordinaryCoordination=task.ordinaryCoordination;departure.coordinationRequestNames=task.ordinaryCoordination?[...members]:[];queue.tasks.push(departure)
+  const departure=new MowerTask({time:s.time,type:T.SHIFT_OFF,plan});inheritMowerUrgentRecovery(departure,task);if(task.backupGroupRequest)departure.backupGroupRequest=task.backupGroupRequest;departure.ordinaryCoordination=task.ordinaryCoordination;departure.coordinationRequestNames=task.ordinaryCoordination?requestNames.slice():[];queue.tasks.push(departure)
  }else{
   const support=planMowerExhaustSupport(data,members,solverOpts)
   if(support&&Object.keys(support).length){
-   const supportTask=new MowerTask({time:s.time,type:T.SELF_CORRECTION,plan:support});supportTask.exhaustSupport=true;if(task.backupGroupRequest)supportTask.backupGroupRequest=task.backupGroupRequest;supportTask.ordinaryCoordination=task.ordinaryCoordination;supportTask.coordinationRequestNames=[...members]
+   const supportTask=new MowerTask({time:s.time,type:T.SELF_CORRECTION,plan:support});supportTask.exhaustSupport=true;if(task.backupGroupRequest)supportTask.backupGroupRequest=task.backupGroupRequest;supportTask.ordinaryCoordination=task.ordinaryCoordination;supportTask.coordinationRequestNames=requestNames.slice()
    queue.tasks.push(supportTask);skipPlanning=true
    const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
-   task.coordinationRequestNames=[...members]
+   task.coordinationRequestNames=requestNames.slice()
    retainMowerFailedTask(s,data,task,'等待替班交接完成',rooms);task.coordinationDependencyWait=true
   }
   else {
@@ -2945,9 +2961,8 @@ function settleMowerSourceLoop(s:RuntimeState,rates:RuntimeRates,onPhase:((phase
     }
     if(!running&&!task.backupShiftActive&&!task.productShiftLocked&&!task.backupExplicitSlots.size&&task.ordinaryCoordination&&(task.exhaustSupport||task.type===T.SHIFT_OFF||task.type===T.EXHAUST_OFF)&&!mowerOrdinaryCoordinationNeeded(data,task.coordinationRequestNames.length?task.coordinationRequestNames:task.metadata.split(','))){queue.consume(task);delete source.activeTask;continue}
     if(!running&&data.alpha&&task.exhaustSupport&&!task.arrangementStarted&&!task.backupShiftActive&&!task.productShiftLocked){
-     const reqNames=task.coordinationRequestNames,names:string[]=[]
-     for(let i=0;i<reqNames.length;i++)if(data.operators[reqNames[i]!])names.push(reqNames[i]!)
-     task.plan=names.length?planMowerExhaustSupport(data,names,buildMowerSolverOptions(s,rates,source,perf))??{}:{}
+     const requestNames=task.coordinationRequestNames,names=coordinationMembers(data,requestNames)
+     task.plan=names.length?planMowerExhaustSupport(data,names,{...buildMowerSolverOptions(s,rates,source,perf),requestNames})??{}:{}
      if(task.backupShiftIntent)task.backupShiftIntent=clonePlan(task.plan)
      task.groupShiftTransitions=mowerArrangementGroupTransitions(data,task.plan)
     }
@@ -3017,7 +3032,11 @@ function settleMowerSourceLoop(s:RuntimeState,rates:RuntimeRates,onPhase:((phase
       queue.tasks.push(new MowerTask({time:task.time,type:T.FIAMMETTA,plan:{[data.operators[fia.operatorId]!.room]:[target,fia.operatorId]},metadata:target}))
       const qt=queue.tasks
       for(let i=0;i<qt.length;i++){const old=qt[i]!;if(old.type===T.SHIFT_ON&&planContainsName(old.plan,target)){old.time=task.time+1/3600;queue.sort();break}}
-     }else if(fia)queue.tasks.push(new MowerTask({time:task.time+(24-(fia.threshold??21.6))/2,type:T.FIAMMETTA}))
+     }else if(fia&&!mowerFiaTargetsFull(data,fia.orderedTargets)){
+      const delay=(24-(fia.threshold??21.6))/2
+      // At threshold 1 an excluded target would requeue at this same instant forever.
+      if(delay>0)queue.tasks.push(new MowerTask({time:task.time+delay,type:T.FIAMMETTA}))
+     }
      queue.consume(task)
     }else if(!running&&task.type===T.EXHAUST_OFF&&!hasOwnKeys(task.plan)){
      const exhRes=dispatchMowerExhaustOffTask(s,rates,source,perf,onPhase,task,data)

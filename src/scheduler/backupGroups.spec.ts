@@ -36,13 +36,13 @@ describe('backup group runtime',()=>{
   const data=f.source.data
   data.operators.char_123_fang!.currentRoom=''
   f.controller.evaluate('END')
-  expect(f.source.data.backupGroup).toBe('b')
+  expect(f.source.data.backupGroup).toEqual(['default','b'])
   expect(f.controller.active[0]).toBe(true)
   f.source.data.backupGroup='default'
   f.source.data.operators.char_123_fang!.currentRoom='room_1_1';f.source.data.operators.char_123_fang!.currentIndex=0
   expect(f.state.mowerShiftModel!.select!(f.source.data).conditions[0]).toBe(true)
  })
- it('uses the default exclusive only when all custom conditions are false',()=>{
+ it('keeps the default exclusive when all custom conditions are false',()=>{
   const f=fixture(workspace=>{workspace.compatibility.unrecognizedFields.backup_groups=[{id:'a',name:'A',trigger:'False'},{id:'b',name:'B',trigger:'False'}]})
   f.controller.evaluate('END')
   expect(f.controller.active).toEqual([true,true,false,false,false,false])
@@ -52,16 +52,16 @@ describe('backup group runtime',()=>{
   const f=fixture(workspace=>{workspace.compatibility.unrecognizedFields.backup_groups=[{id:'a',name:'A',trigger:"op_data.inventory_count('赤金') > 0"},{id:'b',name:'B',trigger:'False'}]})
   expect(f.state.mowerBackupObservationWakeMicros).toBeTypeOf('function')
  })
- it('retains a selected group without enabled backups and excludes default globals',()=>{
+ it('keeps defaults active and reselects legacy groups in document order',()=>{
   const f=fixture(),data=f.source.data,op=data.operators.char_123_fang!
   op.currentRoom='';op.currentIndex=-1
   f.controller.evaluate('END')
-  expect(f.controller.active).toEqual([false,false,false,false,false,false])
-  expect(f.source.data.backupGroup).toBe('b')
-  op.currentRoom='room_1_1';op.currentIndex=0
+  expect(f.controller.active).toEqual([true,true,false,false,false,false])
+  expect(f.source.data.backupGroup).toEqual(['default','b'])
+  f.source.data.operators.char_123_fang!.currentRoom='room_1_1';f.source.data.operators.char_123_fang!.currentIndex=0
   f.controller.evaluate('END')
-  expect(f.source.data.backupGroup).toBe('b')
-  expect(f.controller.active).toEqual([false,false,false,false,false,false])
+  expect(f.source.data.backupGroup).toEqual(['default','a'])
+  expect(f.controller.active).toEqual([true,true,true,true,false,false])
  })
  it('keeps the active exclusive even when an earlier one is eligible',()=>{
   const f=fixture(),data=f.source.data
@@ -69,17 +69,17 @@ describe('backup group runtime',()=>{
   data.operators.char_123_fang!.currentRoom='room_1_1'
   data.operators.char_123_fang!.currentIndex=0
   const selected=f.state.mowerShiftModel!.select!(data)
-  expect(selected).toEqual({groupId:'a',conditions:[false,false,true,false,true,false]})
+  expect(selected).toEqual({groupId:['default','a'],conditions:[true,true,true,false,true,false]})
  })
  it('keeps projected group selection isolated until activation',()=>{
   const f=fixture(),task=new MowerTask({type:T.SELF_CORRECTION,plan:{room_1_1:['char_240_wyvern']}})
   f.source.data.operators.char_123_fang!.currentRoom='room_1_1'
   f.source.data.operators.char_123_fang!.currentIndex=0
   prepareMowerShiftBackup(f.source.data,task,f.state.mowerShiftModel!)
-  expect(task.backupGroup).toBe('b')
+  expect(task.backupGroup).toEqual(['default','b'])
   expect(f.source.data.backupGroup).toBe('default')
   f.state.mowerShiftModel!.activate(task.backupShiftConditions!,task)
-  expect(f.source.data.backupGroup).toBe('b')
+  expect(f.source.data.backupGroup).toEqual(['default','b'])
  })
  it('roundtrips groups and types through calculator JSON export',()=>{
   const f=fixture(),json=exportMowerJson(f.workspace)
@@ -87,5 +87,36 @@ describe('backup group runtime',()=>{
   expect(JSON.parse(exportMowerJson(imported))).toEqual(JSON.parse(json))
   expect((imported.compatibility.unrecognizedFields.backup_groups as {trigger:unknown}[])[1]!.trigger).toEqual({left:'True',operator:'',right:''})
   expect((imported.compatibility.backupPlans[0] as {trigger:unknown}).trigger).toEqual({left:'True',operator:'',right:''})
+ })
+})
+
+describe('Mower alpha concurrent backup groups',()=>{
+ it('resolves asymmetric exclusions in declaration order and reserves all shared memberships',()=>{
+  const f=fixture(w=>{
+   w.compatibility.unrecognizedFields.backup_groups=[
+    {id:'a',name:'A',exclusive_with:[]},
+    {id:'b',name:'B',exclusive_with:['a']},
+    {id:'c',name:'C',trigger:'True',exclusive_with:[]},
+   ]
+   w.compatibility.backupPlans=[
+    {trigger:'True'},
+    {group_ids:['a','c'],type:'exclusive',trigger:'True'},
+    {group_ids:['c'],type:'exclusive',trigger:'True'},
+    {group_ids:['a'],type:'exclusive',trigger:'True'},
+    {group_ids:['b'],trigger:'True'},
+    {group_ids:['default'],type:'exclusive',trigger:'True'},
+   ]
+  })
+  const data=f.source.data,select=f.state.mowerShiftModel!.select!
+  expect(select(data)).toEqual({groupId:['default','a','c'],conditions:[true,true,false,false,false,true]})
+  data.planConditions=[true,false,true,false,false,true]
+  expect(select(data).conditions).toEqual([true,false,true,true,false,true])
+  expect((f.workspace.compatibility.unrecognizedFields.backup_groups as {exclusive_with:string[]}[])[0]!.exclusive_with).toEqual([])
+ })
+ it.each([['a'],['default'],['absent'],['b','b'],'b',null].map(excluded=>({excluded})))('rejects malformed exclusions %#',({excluded})=>{
+  expect(()=>fixture(w=>{w.compatibility.unrecognizedFields.backup_groups=[
+   {id:'a',name:'A',exclusive_with:excluded},
+   {id:'b',name:'B'},
+  ]})).toThrow(/互斥/)
  })
 })

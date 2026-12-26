@@ -5,6 +5,8 @@ import type { MowerRoomId, MowerSlot, RosterWorkspace } from '../domain/roster'
 import { createDefaultWorkspace } from '../workbench/defaults'
 import { generateContextualCrewCandidates } from './jointBackupCrewSeeds'
 import { generateProductionShiftAlternatives } from './jointBackupMainAlternatives'
+import { generateJointBackupCandidates } from './jointBackupGenerator'
+import { selectJointBackupTriggers } from './jointBackupObservers'
 import { isWarmupOperatorInFacility } from './generatedWarmupPolicy'
 import { preservesFormedCombinations } from './combinationIntegrity'
 import * as production from './productionSingletons'
@@ -44,6 +46,39 @@ function fixture() {
 afterEach(() => vi.restoreAllMocks())
 
 describe('bounded contextual complete manufacturing crews', () => {
+  it('skips rotations that demote or displace a charge target without rewriting the list', () => {
+    const {workspace, candidates} = fixture()
+    const target = slot('菲亚梅塔', '砾')
+    workspace.mainPlan.facilities.dormitory_1.slots[0] = target
+    const inventory = compileOperatorInventory(fullCatalogIdleInventory())
+    const before = structuredClone(workspace)
+    const contextual = generateContextualCrewCandidates(candidates, inventory)
+    const reversed = generateProductionShiftAlternatives(candidates, inventory)
+    expect(contextual.candidates).toHaveLength(0)
+    expect(reversed.candidates.some(candidate => candidate.id.includes('room_1_1'))).toBe(false)
+    expect(workspace).toEqual(before)
+  })
+
+  it('observes both 森蚺 and Lancet-2 when either absence reverses the automation advantage', () => {
+    const input = fixture()
+    input.workspace.mainPlan.facilities.room_1_3.slots = [slot('Lancet-2', '夜刀')]
+    input.workspace.mainPlan.conf.workaholic = []
+    const inventory = held([...input.inventory.operators.map(operator => operator.name), '夜刀'])
+    const entries = inventory.operators.map(({ charId: operator, elitePhase, level }) => ({ operator, elitePhase, level }))
+    const crews = generateContextualCrewCandidates(input.candidates, inventory).candidates
+    const alternatives = generateProductionShiftAlternatives([...crews, ...input.candidates], inventory).candidates
+    const mains = [...input.candidates, ...crews, ...alternatives].slice(0, 4)
+    const triggers = selectJointBackupTriggers(mains, inventory)
+    expect(triggers[0]!.observers).toHaveLength(1)
+    const result = generateJointBackupCandidates(mains, entries, { triggers, maxCandidates: 4 })
+    expect(result.candidates).toHaveLength(4)
+    const preferred = result.candidates.find(candidate => candidate.mainId === crews[1]!.id && candidate.overlayId === crews[0]!.id)
+    expect(preferred?.generatedBackup.trigger).toEqual({ activeWhen: 'all-present', observers: [
+      { operatorId: id('森蚺'), roomId: 'central', requirePositiveMood: true },
+      { operatorId: id('Lancet-2'), roomId: 'room_1_3' },
+    ] })
+  })
+
   it('naturally creates the real automation/additive complementary pair excluded by singleton admission', () => {
     const input = fixture()
     expect(generateProductionShiftAlternatives(input.candidates, input.inventory).candidates.every(candidate =>

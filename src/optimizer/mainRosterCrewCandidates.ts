@@ -5,7 +5,7 @@ import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
 import { compiledScheduleToRuntimeConfig, isOrdinaryReplacementCandidate as ordinary } from '../scheduler/scheduleAdapter'
 import { createRosterRuntime } from '../scheduler/rosterRuntime'
 import { getMowerSourceRuntime } from '../scheduler/mowerSourceRuntime'
-import { physicalBackupOperatorIds, shiftSnapshot } from './combinationModel'
+import { cloneWorkspace, physicalBackupOperatorIds, shiftSnapshot } from './combinationModel'
 import { preservesFormedCombinations } from './combinationIntegrity'
 import { applyGeneratedWarmupPolicy, isWarmupOperatorInFacility } from './generatedWarmupPolicy'
 import { productionWorkspaceHourlyScore } from './productionSingletons'
@@ -197,7 +197,7 @@ export function generateMainRosterCrewCandidates(
       domains.push(domain)
       for (const [order, operator] of idle.slice(0, IDLE_SCAN_LIMIT).entries()) {
         if (calls >= SCORE_LIMIT) break
-        const probe = structuredClone(workspace)
+        const probe = cloneWorkspace(workspace)
         probe.mainPlan.facilities[roomId].slots[0]!.occupant = { kind: 'operator', operatorId: operator.charId }
         const value = score(probe); domain.scannedIdle++
         if (value !== undefined) idleScores.push({ actor: operator.charId, score: value, order })
@@ -209,7 +209,7 @@ export function generateMainRosterCrewCandidates(
       for (let a = 0; a < pool.length; a++) for (let b = a + 1; b < pool.length; b++) for (let c = b + 1; c < pool.length; c++) {
         domain.teams++
         if (calls >= SCORE_LIMIT) continue
-        const crew = [pool[a]!, pool[b]!, pool[c]!], probe = structuredClone(workspace)
+        const crew = [pool[a]!, pool[b]!, pool[c]!], probe = cloneWorkspace(workspace)
         install(probe, roomId, crew)
         const value = score(probe)
         if (value !== undefined) teams.push({ actors: crew, score: value, order: domain.teams })
