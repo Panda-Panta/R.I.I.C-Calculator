@@ -5,7 +5,7 @@ import {readMowerOperatorList} from './mowerBackupConfig'
 import {MOWER_OPERATOR_LIST_FIELDS as LIST_POLICIES} from '../domain/roster'
 import {mowerDormOrderError} from './mowerGlobalDormOrder'
 import {readMowerMoodLimits} from './mowerMoodLimits'
-import { isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
+import { allSlotReplacements, isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
 import { GAME_DATA_VERSION, OPERATOR_MAP } from '../domain/operators'
 import { resolveOperatorCharId } from '../domain/operatorIdentifiers'
 import type { MowerMainConf, RosterWorkspace } from '../domain/roster'
@@ -115,7 +115,7 @@ export function compileRosterSchedule(workspace: RosterWorkspace, options: Parti
       const role: CompiledSlot['role'] = slot.occupant.kind === 'free' ? 'free-rest' : isFiammetta ? 'fiammetta' : facility.type === 'dormitory' ? 'dorm-keeper' : 'work'
       if (role === 'free-rest') freeSlotIndices.push(slotIndex)
       if (isFiammetta && primaryOperatorId) fiammettaPolicies.push({ roomId: facility.roomId, slotIndex, operatorId: primaryOperatorId, orderedTargets: [...orderedCandidates] })
-      if (facility.type === 'trading') for (const id of orderedCandidates) {
+      if (facility.type === 'trading') for (const id of allSlotReplacements(orderedCandidates, groupBindings)) {
         if (isTradeRunOrderOperator(id)) runCandidates.push(id)
       }
       if (primaryOperatorId) operators[primaryOperatorId] = { operatorId: primaryOperatorId, morale: assumptions.operatorMorale[primaryOperatorId] ?? assumptions.initialMorale, roomId: facility.roomId, slotIndex }

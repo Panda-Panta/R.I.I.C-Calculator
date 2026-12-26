@@ -12,6 +12,8 @@ import { mowerCoordinationRequestFulfilled, mowerRecallMoodAdmissible, planMower
 import { syncMowerBackupGroupTasks } from './mowerBackupGroupTasks'
 import { MowerDormState, MowerSchedulingData } from './mowerSchedulingData'
 import { mowerArrangementGroupTransitions, commitMowerGroupShifts } from './mowerSharedGroups'
+import { makeMowerSchedulingData } from './mowerSourceRuntime'
+import { compiledScheduleToRuntimeConfig, createRosterRuntime } from './rosterRuntime'
 import { MowerTaskQueue } from './mowerTaskQueue'
 
 // Mower alpha 721c6c3 single_resting_group_tests.py: 讯使 covers 甲 but rests with 乙.
@@ -60,6 +62,35 @@ describe('one normal resting group outside a primary swap', () => {
       expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
       expect(report.events.filter(e => e.type === 'shift-off').map(e => e.operators)).toEqual([[id('伊内丝')]])
     })
+  it('reserves a runner from the second trade binding when 乙 goes off shift', () => {
+    const ws = roster(), rooms = ws.mainPlan.facilities
+    const trade = rooms.room_3_1
+    trade.level = 1
+    trade.type = 'trading'
+    trade.product = 'money'
+    trade.slots = rooms.contact.slots
+    rooms.contact.slots = []
+    const slot = trade.slots[0]!, runner = id('U-Official')
+    slot.groupBindings![0]!.replacements.unshift(runner)
+    expect(validateMowerRosterRules(ws)).toEqual([])
+    const schedule = compileRosterSchedule(ws, { operatorMorale: { [id('讯使')]: 12 } })
+    const report = simulateSchedule(schedule, { schedulingModel: 'mower-alpha', sampleHours: 1 })
+    expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
+    const worked = (name: string) => report.operators.find(op => op.operatorId === id(name))?.workHours ?? 0
+    expect.soft(worked('U-Official')).toBe(0)
+    expect.soft(worked('黑角')).toBeGreaterThan(0)
+    expect.soft(schedule.runOrderPolicies).toEqual([{ roomId: trade.roomId, orderedOperatorIds: [runner] }])
+    const config = compiledScheduleToRuntimeConfig(schedule)
+    expect.soft(config.excludedCandidates).toContain(runner)
+    expect(Object.keys(makeMowerSchedulingData(createRosterRuntime(config)).runOrderRooms)).toEqual([trade.roomId])
+    const other = rooms.meeting.slots[1]!
+    other.groupId = '丙'
+    other.replacements = [runner]
+    expect.soft(validateMowerRosterRules(ws).some(issue => issue.message.includes('丙 分组无法排班'))).toBe(true)
+    slot.replacements.unshift(id('但书'))
+    slot.groupBindings![0]!.replacements.push(id('但书'), id('佩佩'))
+    expect(compileRosterSchedule(ws).runOrderPolicies[0]?.orderedOperatorIds).toEqual([id('但书'), runner, id('佩佩')])
+  })
   it('counts a shared primary for their own recall and completed request', () => {
     const { data, a, f } = fixture()
     f.mood = 0

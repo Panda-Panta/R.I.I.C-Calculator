@@ -53,7 +53,9 @@ export function validateMowerRosterRules(workspace: RosterWorkspace): MowerRoste
   // otherwise be an ordinary substitute outside trade.
   const reservedRunners = new Set<string>()
   for (const {trading,slot} of entries) if (trading) {
-    for (const ref of slot.replacements) if (isTradeRunOrderOperator(ref)) reservedRunners.add(resolve(ref))
+    for (const binding of bindings(slot)) {
+      for (const ref of binding.replacements) if (isTradeRunOrderOperator(ref)) reservedRunners.add(resolve(ref))
+    }
   }
   const add = (entry: typeof entries[number], message: string, code: MowerRosterRuleIssue['code'] = 'INVALID_CONFIG') => issues.push({code, severity: 'critical', roomId: entry.roomId, slotIndex: entry.slotIndex, message})
   const isStandby = (name: string) => standby.has(name) && !workaholic.has(name) && !exhaust.has(name) && !restFull.has(name) && !['年', '司霆惊蛰', '九色鹿'].includes(OPERATOR_MAP.get(name)?.name ?? name)

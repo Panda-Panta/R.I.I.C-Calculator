@@ -35,7 +35,7 @@ import {deferMowerArrangementRetry} from './mowerArrangementRetry'
 import {mowerRefreshTradingSpec,refreshMowerRunOrderTime} from './mowerRunOrderRefresh'
 import {MowerArrangementError} from './mowerArrangementError'
 import {OPERATOR_MAP} from '../domain/operators'
-import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
+import {allSlotReplacements,isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import type {BackupTiming} from './backupPlans'
 import type {RuntimeState,RuntimeRates,RuntimeConfig} from './rosterRuntime'
 import {nextRosterMoraleEventHours,rosterMoraleEpoch} from './rosterMorale'
@@ -885,7 +885,7 @@ function getCompiledMakeDataTemplate(config:RuntimeConfig):CompiledMakeDataTempl
   if(!room.startsWith('room'))continue
   let isRo=false
   for(let j=0;j<slots.length&&!isRo;j++){
-   const rep=slots[j]!.replacement
+   const slot=slots[j]!,rep=allSlotReplacements(slot.replacement,slot.groupBindings)
    for(let k=0;k<rep.length;k++){
     const id=rep[k]!
     if(isTradeRunOrderOperator(id)&&((OPERATOR_MAP.get(id)?.name??id)!=='U-Official'||isConfiguredTradeRoom(config,room))){isRo=true;break}

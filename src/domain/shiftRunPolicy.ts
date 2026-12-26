@@ -26,6 +26,15 @@ export function addsPhysicalMowerRunner(before: MowerSlot | undefined, after: Mo
     !!after.groupBindings?.some((binding, i) => addsRunner(binding.replacements, before?.groupBindings?.[i]?.replacements))
 }
 
+// Mower utils/plan.py all_replacements: deduplicate per seat in declaration order.
+// Keep individual columns intact for the ordinary group replacement solver.
+export function allSlotReplacements(primary: readonly string[], bindings?: readonly {replacement: readonly string[]}[]): readonly string[] {
+  if (!bindings?.length && primary.length < 2) return primary
+  const names = new Set(primary)
+  for (const binding of bindings ?? []) for (const name of binding.replacement) names.add(name)
+  return [...names]
+}
+
 /** Trade replacement candidates; U-Official extends the pinned Mower list for this app. */
 export function isTradeRunOrderOperator(idOrName: string): boolean {
   return tradeRunners.has(OPERATOR_MAP.get(idOrName)?.name ?? idOrName)
