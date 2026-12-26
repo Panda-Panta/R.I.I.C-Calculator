@@ -161,7 +161,7 @@ describe('joint backup parallel batches', () => {
     if (!done.done) throw new Error('unexpected second batch')
     expect(done.value).toMatchObject({ selectedCandidateId: 'joint-0', score: 120, simulations: 3, evaluatedCandidates: 3, acceptedCandidates: 3 })
     expect(done.value.candidates.map(c => c.id)).toEqual(['joint-0', 'joint-1', 'joint-2'])
-    expect(snapshots.at(-1)).toBe('joint-0')
+    expect(snapshots[snapshots.length - 1]).toBe('joint-0')
     expect(progress).toEqual([1, 2, 3])
   })
 
@@ -218,10 +218,10 @@ describe('joint backup parallel batches', () => {
     const fixture = setup(), snapshots: JointBackupSearchResult[] = []
     const { run, batch } = startBatch({ ...fixture.request, onIncumbent: value => snapshots.push(value) })
     batch.onComplete(summary(130), 1)
-    const saved = snapshots.at(-1)!
+    const saved = snapshots[snapshots.length - 1]!
     run.return(saved)
     batch.onComplete(summary(150), 0)
-    expect(snapshots.at(-1)).toBe(saved)
+    expect(snapshots[snapshots.length - 1]).toBe(saved)
     expect(saved).toMatchObject({ selectedCandidateId: 'joint-1', simulations: 3, evaluatedCandidates: 1, score: 130 })
     expect(fixture.cache.get(batch.jobs[0]!)).toBeUndefined()
   })
