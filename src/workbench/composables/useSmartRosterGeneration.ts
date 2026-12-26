@@ -133,6 +133,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
     const isVitest = typeof process !== 'undefined' && Boolean(process.env?.VITEST)
     const optimizationOptions = normalizeSmartRosterComparisonOptions(config)
     const enableBackupGeneration = config?.enableBackupGeneration === true
+    const fastScreening = config?.fastScreening === true
     const runOptions = {
       productionWeights: weights,
       seed: (config?.seed !== undefined && config.seed >= 0)
@@ -143,6 +144,7 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
       simulationWarmupHours: config?.simulationWarmupHours ?? (isVitest ? 6 : 24),
       simulationSampleHours: config?.simulationSampleHours ?? (isVitest ? 18 : 72),
       enableDeepSearch: config?.enableDeepSearch ?? false,
+      ...(fastScreening ? { fastScreening: true } : {}),
       enableBackupGeneration,
       ...optimizationOptions,
       droneTarget: config?.droneTarget ?? 'none',
@@ -195,7 +197,9 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
         timelineData.value = null
         calculationError.value = null
         calculationStatus.value = report.calculationReport
-          ? `当前显示本次排班验证产出（预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按收益设置独立计算并生成时间轴。`
+          ? fastScreening
+            ? `当前显示本次排班验证产出（高速粗排筛选，预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按精确时钟完整仿真计算并生成时间轴。`
+            : `当前显示本次排班验证产出（预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按收益设置独立计算并生成时间轴。`
           : '排班已生成。点击「计算产出」可按收益设置计算产出并生成时间轴。'
       } else {
         const msgs = report.diagnostics.map(d => d.message).join('；')

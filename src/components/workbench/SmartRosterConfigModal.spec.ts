@@ -377,6 +377,61 @@ describe('SmartRosterConfigModal.vue', () => {
     expect(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)).toBeNull()
   })
 
+  it('defaults fastScreening to off and omits it when confirming without opt-in', async () => {
+    const wrapper = mountModal()
+    try {
+      expect(DEFAULT_CONFIG.fastScreening).toBe(false)
+      const checkbox = wrapper.get<HTMLInputElement>('[data-test="fast-screening"]')
+      expect(checkbox.element.checked).toBe(false)
+      expect(wrapper.get('[data-test="fast-screening-description"]').text()).toContain('Mower')
+      await wrapper.get('[data-test="confirm-btn"]').trigger('click')
+      const emitted = wrapper.emitted('confirm')?.[0]?.[0] as SmartRosterConfig
+      expect(emitted).not.toHaveProperty('fastScreening')
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)!)).not.toHaveProperty('fastScreening')
+    } finally { wrapper.unmount() }
+  })
+
+  it('persists explicit fastScreening opt-in, restores it, clears it when unchecked, and resets it to off', async () => {
+    const wrapper = mountModal()
+    try {
+      await wrapper.get('[data-test="fast-screening"]').setValue(true)
+      await wrapper.get('[data-test="confirm-btn"]').trigger('click')
+      expect(wrapper.emitted('confirm')?.[0]?.[0]).toMatchObject({ fastScreening: true })
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)!)).toMatchObject({ fastScreening: true })
+    } finally { wrapper.unmount() }
+
+    const restored = mountModal()
+    try {
+      expect(restored.get<HTMLInputElement>('[data-test="fast-screening"]').element.checked).toBe(true)
+      await restored.get('[data-test="reset-btn"]').trigger('click')
+      expect(restored.get<HTMLInputElement>('[data-test="fast-screening"]').element.checked).toBe(false)
+      expect(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)).toBeNull()
+    } finally { restored.unmount() }
+
+    localStorage.setItem(STORAGE_KEY_SMART_ROSTER, JSON.stringify({ ...DEFAULT_CONFIG, fastScreening: true }))
+    const toggleOff = mountModal()
+    try {
+      expect(toggleOff.get<HTMLInputElement>('[data-test="fast-screening"]').element.checked).toBe(true)
+      await toggleOff.get('[data-test="fast-screening"]').setValue(false)
+      await toggleOff.get('[data-test="confirm-btn"]').trigger('click')
+      expect(toggleOff.emitted('confirm')?.[0]?.[0]).not.toHaveProperty('fastScreening')
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)!)).not.toHaveProperty('fastScreening')
+    } finally { toggleOff.unmount() }
+  })
+
+  it.each([
+    ['missing', undefined], ['false', false], ['string true', 'true'],
+    ['number', 1], ['null', null], ['object', {}],
+  ])('strictly leaves fastScreening off for %s persisted preference without rewriting storage', (_label, value) => {
+    const saved = JSON.stringify({ simulationSampleHours: 48, seed: 17, ...(value !== undefined ? { fastScreening: value } : {}) })
+    localStorage.setItem(STORAGE_KEY_SMART_ROSTER, saved)
+    const wrapper = mountModal()
+    try {
+      expect(wrapper.get<HTMLInputElement>('[data-test="fast-screening"]').element.checked).toBe(false)
+      expect(localStorage.getItem(STORAGE_KEY_SMART_ROSTER)).toBe(saved)
+    } finally { wrapper.unmount() }
+  })
+
   it('emits close when cancel button is clicked', async () => {
     const wrapper = mountModal({ open: true })
 

@@ -11,6 +11,7 @@ import type {CandidateAvailability,CandidateRoom} from './combinationCandidates'
 import {rankStaffingCandidates} from './staffingQuality'
 import { facilityCapacity as capacity } from '../domain/facilities'
 import { isWarmupOperatorInFacility } from './generatedWarmupPolicy'
+import { cloneWorkspace } from './combinationModel'
 
 export const CANDIDATE_FACILITY_TYPES:Record<CandidateRoom,MowerFacilityType>={MANUFACTURE:'manufacture',TRADING:'trading',POWER:'power',CONTROL:'central',DORMITORY:'dormitory',HIRE:'contact',TRAINING:'train',MEETING:'meeting'}
 export interface LayoutAssignment {
@@ -55,6 +56,8 @@ export function compileCandidateLayout(candidate:CandidateAvailability):LayoutCo
 const KNOWN_ROOM_ID_SET = new Set<string>(MOWER_ROOM_IDS)
 const FIXED_ROOM_TYPES: Partial<Record<MowerRoomId, MowerFacilityType>> = {
   central: 'central', meeting: 'meeting', factory: 'factory', contact: 'contact', train: 'train', recycle: 'recycle',
+  dormitory_1: 'dormitory', dormitory_2: 'dormitory', dormitory_3: 'dormitory', dormitory_4: 'dormitory',
+  gaming_1: 'gaming', gaming_2: 'gaming', gaming_3: 'gaming',
 }
 
 export function validatePhysicalRoster(workspace:RosterWorkspace):DraftDiagnostic[]{
@@ -66,7 +69,7 @@ export function validatePhysicalRoster(workspace:RosterWorkspace):DraftDiagnosti
   if(!room)continue
   if(!Array.isArray(room.slots)){diagnostics.push({code:'INVALID_ROOM',message:`设施工位数据无效：${roomId}`});continue}
   if(room.roomId!==roomId)diagnostics.push({code:'ROOM_ID_MISMATCH',message:`${roomId}：设施标识与记录位置不一致`})
-  const expected=FIXED_ROOM_TYPES[roomId]??(roomId.startsWith('dormitory_')?'dormitory':roomId.startsWith('gaming_')?'gaming':undefined)
+  const expected=FIXED_ROOM_TYPES[roomId]
   if(expected&&room.type!==expected)diagnostics.push({code:'FIXED_ROOM_TYPE',message:`${roomId}：固定功能房类型不能改为${room.type}`})
  }
  for(const key in facilities){
@@ -140,33 +143,69 @@ export function generateRosterDraft(base:RosterWorkspace,entries:readonly OwnedO
  const tasks=contracts.flatMap(c=>c.assignments)
  const initial:SearchState={occupants:{},exact:{},placements:[]}
  const fillable:Record<string,boolean[]>={}
- for(const room of Object.values(base.mainPlan.facilities)){
+ const baseFacilities=base.mainPlan.facilities
+ for(const roomKey in baseFacilities){
+  const room=baseFacilities[roomKey as MowerRoomId]
   const cap=capacity(room.type,room.level)
-  initial.occupants[room.roomId]=Array.from({length:cap},(_,i)=>{const o=room.slots[i]?.occupant;return o?.kind==='operator'?resolveId(o.operatorId):''})
-  fillable[room.roomId]=Array.from({length:cap},(_,i)=>{const s=room.slots[i];return !s||(s.occupant.kind==='empty'&&!s.replacements.length&&!s.groupId&&!Object.keys(s.metadata??{}).length)})
+  const occArr=new Array<string>(cap)
+  const fillArr=new Array<boolean>(cap)
+  const slots=room.slots
+  for(let i=0;i<cap;i++){
+   const s=slots[i]
+   const o=s?.occupant
+   occArr[i]=o?.kind==='operator'?resolveId(o.operatorId):''
+   let hasMeta=false
+   if(s?.metadata){for(const _ in s.metadata){hasMeta=true;break}}
+   fillArr[i]=!s||(s.occupant.kind==='empty'&&!s.replacements.length&&!s.groupId&&!hasMeta)
+  }
+  initial.occupants[room.roomId]=occArr
+  fillable[room.roomId]=fillArr
  }
  let budgetExhausted=false
  const failures=new Set<string>()
  function search(index:number,state:SearchState):SearchState|null{
   if(index===tasks.length)return state
   const task=tasks[index]!
-  for(const roomId of MOWER_ROOM_IDS){
-   const room=base.mainPlan.facilities[roomId]
+  const taskOps=task.operatorIds
+  for(let ri=0;ri<MOWER_ROOM_IDS.length;ri++){
+   const roomId=MOWER_ROOM_IDS[ri]!
+   const room=baseFacilities[roomId]
    if(room.type!==task.facility)continue
    if(result.statesVisited>=maxStates){budgetExhausted=true;return null}
    result.statesVisited++
    if(room.level<task.minimumLevel||(task.product&&room.product!==task.product)){failures.add('设施等级或配方不匹配');continue}
    // roomKey separation is a retained template choice, not a universal game rule.
-   if(state.placements.some(p=>p.candidateId===task.candidateId&&p.roomKey!==task.roomKey&&p.roomId===roomId)){failures.add('模板要求不同房间');continue}
-   if(task.operatorIds.some(id=>Object.entries(state.occupants).some(([other,ids])=>other!==roomId&&ids.includes(id)))){failures.add('同一干员需要占用不同房间');continue}
-   const occupants=[...state.occupants[roomId]!],members=occupants.filter(Boolean)
-   const combined=[...new Set([...members,...task.operatorIds])]
-   if((task.occupancy==='exact'&&!sameMembers(combined,task.operatorIds))||(state.exact[roomId]&&!sameMembers(combined,state.exact[roomId]!))){failures.add('目标编组人数或成员冲突');continue}
-   const missing=task.operatorIds.filter(id=>!members.includes(id))
-   const empty=occupants.flatMap((id,i)=>!id&&fillable[roomId]![i]?[i]:[])
+   let sameCandidateOtherKey=false
+   for(let pi=0;pi<state.placements.length;pi++){
+    const p=state.placements[pi]!
+    if(p.candidateId===task.candidateId&&p.roomKey!==task.roomKey&&p.roomId===roomId){sameCandidateOtherKey=true;break}
+   }
+   if(sameCandidateOtherKey){failures.add('模板要求不同房间');continue}
+   let opInOtherRoom=false
+   for(const other in state.occupants){
+    if(other===roomId)continue
+    const ids=state.occupants[other]!
+    for(let oi=0;oi<taskOps.length;oi++){
+     if(ids.includes(taskOps[oi]!)){opInOtherRoom=true;break}
+    }
+    if(opInOtherRoom)break
+   }
+   if(opInOtherRoom){failures.add('同一干员需要占用不同房间');continue}
+   const curOcc=state.occupants[roomId]!
+   const occupants=curOcc.slice()
+   const members:string[]=[]
+   for(let i=0;i<occupants.length;i++){if(occupants[i])members.push(occupants[i]!)}
+   const combined=members.slice()
+   for(let i=0;i<taskOps.length;i++){const id=taskOps[i]!;if(!combined.includes(id))combined.push(id)}
+   if((task.occupancy==='exact'&&!sameMembers(combined,taskOps))||(state.exact[roomId]&&!sameMembers(combined,state.exact[roomId]!))){failures.add('目标编组人数或成员冲突');continue}
+   const missing:string[]=[]
+   for(let i=0;i<taskOps.length;i++){const id=taskOps[i]!;if(!members.includes(id))missing.push(id)}
+   const fillRoom=fillable[roomId]!
+   const empty:number[]=[]
+   for(let i=0;i<occupants.length;i++){if(!occupants[i]&&fillRoom[i])empty.push(i)}
    if(missing.length>empty.length){failures.add('工位不足或已被原班/Free保留');continue}
-   missing.forEach((id,i)=>occupants[empty[i]!]=id)
-   const next:SearchState={occupants:{...state.occupants,[roomId]:occupants},exact:task.occupancy==='exact'?{...state.exact,[roomId]:task.operatorIds}:state.exact,placements:[...state.placements,{candidateId:task.candidateId,roomKey:task.roomKey,roomId,operatorIds:[...task.operatorIds]}]}
+   for(let i=0;i<missing.length;i++)occupants[empty[i]!]=missing[i]!
+   const next:SearchState={occupants:{...state.occupants,[roomId]:occupants},exact:task.occupancy==='exact'?{...state.exact,[roomId]:taskOps}:state.exact,placements:[...state.placements,{candidateId:task.candidateId,roomKey:task.roomKey,roomId,operatorIds:[...taskOps]}]}
    const found=search(index+1,next)
    if(found)return found
    if(budgetExhausted)return null
@@ -175,13 +214,17 @@ export function generateRosterDraft(base:RosterWorkspace,entries:readonly OwnedO
  }
  const solved=search(0,initial)
  if(!solved){result.diagnostics.push({code:budgetExhausted?'SEARCH_BUDGET':'NO_PLACEMENT',message:budgetExhausted?'布局搜索预算用尽，未证明无解':'当前固定布局没有找到符合所选模板的摆放；'+[...failures].join('；')});return result}
- const draft=structuredClone(base)
+ const draft=cloneWorkspace(base)
  draft.name=base.name+' · 组合草案'
  const added:{roomId:MowerRoomId;slotIndex:number;operatorId:string}[]=[]
- for(const roomId of MOWER_ROOM_IDS){
+ for(let ri=0;ri<MOWER_ROOM_IDS.length;ri++){
+  const roomId=MOWER_ROOM_IDS[ri]!
   const room=draft.mainPlan.facilities[roomId]
-  for(const [index,operatorId] of solved.occupants[roomId]!.entries()){
-   if(!operatorId||initial.occupants[roomId]![index])continue
+  const solvedOcc=solved.occupants[roomId]!
+  const initOcc=initial.occupants[roomId]!
+  for(let index=0;index<solvedOcc.length;index++){
+   const operatorId=solvedOcc[index]!
+   if(!operatorId||initOcc[index])continue
    while(room.slots.length<=index)room.slots.push({occupant:{kind:'empty'},groupId:null,replacements:[]})
    room.slots[index]!.occupant={kind:'operator',operatorId}
    added.push({roomId,slotIndex:index,operatorId})
@@ -190,8 +233,13 @@ export function generateRosterDraft(base:RosterWorkspace,entries:readonly OwnedO
   }
  }
  // New output teams shift atomically. Existing groups and occupied slots stay untouched.
- const existingGroups=new Set(Object.values(base.mainPlan.facilities).flatMap(r=>r.slots.map(s=>s.groupId).filter(Boolean)))
- for(const roomId of MOWER_OUTPUT_ROOM_IDS){
+ const existingGroups=new Set<string>()
+ for(const roomKey in baseFacilities){
+  const slots=baseFacilities[roomKey as MowerRoomId].slots
+  for(let i=0;i<slots.length;i++){const g=slots[i]!.groupId;if(g)existingGroups.add(g)}
+ }
+ for(let ri=0;ri<MOWER_OUTPUT_ROOM_IDS.length;ri++){
+  const roomId=MOWER_OUTPUT_ROOM_IDS[ri]!
   const slots=added.filter(s=>s.roomId===roomId)
   if(slots.length<2||initial.occupants[roomId]!.some(Boolean))continue
   let group=`组合_${roomId}`;while(existingGroups.has(group))group+='_' ;existingGroups.add(group)
@@ -335,18 +383,31 @@ export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,
    reserved.add(opId)
   }
  }
- const permanent = new Set(draft.mainPlan.conf.workaholic.map(resolveId))
+ const workaholic = draft.mainPlan.conf.workaholic
+ const permanent = workaholic.length > 0 ? new Set<string>() : undefined
+ if (permanent) {
+  for (let i = 0; i < workaholic.length; i++) permanent.add(resolveId(workaholic[i]!))
+ }
  const seen = new Set<string>()
- const ordinaryPositions = added.filter(p => {
-  const room = facilities[p.roomId], slot = room.slots[p.slotIndex], key = `${p.roomId}:${p.slotIndex}`
-  if (room.type === 'dormitory' || slot?.occupant.kind !== 'operator' || permanent.has(resolveId(slot.occupant.operatorId)) || seen.has(key)) return false
-  seen.add(key); return true
- })
- // Filling gaps must not discard an existing ordered list or consume a backup for a permanent worker.
- const positions = ordinaryPositions.filter(p => {
-  const room = facilities[p.roomId]
-  return !room.slots[p.slotIndex]!.replacements.some(id => isOrdinaryReplacementCandidate(id, room.type))
- })
+ const ordinaryPositions: {roomId:MowerRoomId;slotIndex:number;operatorId:string}[] = []
+ const positions: {roomId:MowerRoomId;slotIndex:number;operatorId:string}[] = []
+ for (let i = 0; i < added.length; i++) {
+  const p = added[i]!
+  const room = facilities[p.roomId], slot = room.slots[p.slotIndex]
+  if (room.type === 'dormitory' || slot?.occupant.kind !== 'operator') continue
+  if (permanent && permanent.has(resolveId(slot.occupant.operatorId))) continue
+  const key = `${p.roomId}:${p.slotIndex}`
+  if (seen.has(key)) continue
+  seen.add(key)
+  ordinaryPositions.push(p)
+  let hasOrdinary = false
+  const reps = slot.replacements
+  for (let r = 0; r < reps.length; r++) {
+   if (isOrdinaryReplacementCandidate(reps[r]!, room.type)) { hasOrdinary = true; break }
+  }
+  // Filling gaps must not discard an existing ordered list or consume a backup for a permanent worker.
+  if (!hasOrdinary) positions.push(p)
+ }
  if (positions.length > 0) {
   const candidatesByRoomType = new Map<MowerFacilityType, string[]>()
   const getCandidateIds = (roomType: MowerFacilityType): string[] => {
@@ -368,7 +429,9 @@ export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,
   }
   // Same-room grouped slots with identical non-resting predecessor counts share identical assignment contexts & rankings.
   const sameGroupRankCache = new Map<string, string[]>()
-  const pools = positions.map(p => {
+  const pools = new Array<string[]>(positions.length)
+  for (let pi = 0; pi < positions.length; pi++) {
+   const p = positions[pi]!
    const room = facilities[p.roomId]
    const isRecycle = room.type === 'recycle'
    let cacheKey: string | undefined
@@ -377,71 +440,103 @@ export function assignBackups(draft:RosterWorkspace,inventory:OperatorInventory,
     let nonRestingPredecessors = 0
     for (let s = 0; s < p.slotIndex; s++) {
      const slot = room.slots[s]!
-     const isSameEmptyGroupMember =
-      slot.groupId?.trim() === g &&
-      !(slot.occupant.kind === 'operator' && permanent.has(resolveId(slot.occupant.operatorId))) &&
-      !slot.replacements.some(ref => isOrdinaryReplacementCandidate(ref, room.type))
+     let isSameEmptyGroupMember = slot.groupId?.trim() === g &&
+      !(slot.occupant.kind === 'operator' && permanent !== undefined && permanent.has(resolveId(slot.occupant.operatorId)))
+     if (isSameEmptyGroupMember) {
+      const sReps = slot.replacements
+      for (let r = 0; r < sReps.length; r++) {
+       if (isOrdinaryReplacementCandidate(sReps[r]!, room.type)) { isSameEmptyGroupMember = false; break }
+      }
+     }
      if (!isSameEmptyGroupMember) nonRestingPredecessors++
     }
     cacheKey = `${p.roomId}|${g}|${nonRestingPredecessors}`
     const hit = sameGroupRankCache.get(cacheKey)
-    if (hit !== undefined) return hit
+    if (hit !== undefined) { pools[pi] = hit; continue }
    }
    const candidateIds = getCandidateIds(room.type)
    // Any ordinary relief worker supplies the recycling staff bonus; a second RECYCLE skill is not required.
    const ranked = rankStaffingCandidates(draft, inventory, p, candidateIds, 'backup', { completingReliefTeam: true, allowNeutral: isRecycle })
    if (cacheKey !== undefined) sameGroupRankCache.set(cacheKey, ranked)
-   return ranked
-  })
+   pools[pi] = ranked
+  }
   // Bipartite augmentation avoids consuming a scarce multi-facility backup greedily.
   const owner = new Map<string, number>()
-  function match(index: number, seen: Set<string>): boolean {
-   for (const id of pools[index]!) {
-    if (seen.has(id)) continue
-    seen.add(id)
+  const seenMatch = new Set<string>()
+  function match(index: number): boolean {
+   const pool = pools[index]!
+   for (let i = 0; i < pool.length; i++) {
+    const id = pool[i]!
+    if (seenMatch.has(id)) continue
+    seenMatch.add(id)
     const previous = owner.get(id)
-    if (previous === undefined || match(previous, seen)) { owner.set(id, index); return true }
+    if (previous === undefined || match(previous)) { owner.set(id, index); return true }
    }
    return false
   }
-  positions.forEach((_, i) => match(i, new Set()))
-  const matched = new Map([...owner].map(([id, index]) => [index, id]))
-  for (const id of matched.values()) reserved.add(id)
-  positions.forEach((p, i) => {
-   const id = matched.get(i)
+  for (let i = 0; i < positions.length; i++) {
+   seenMatch.clear()
+   match(i)
+  }
+  const matched = new Array<string | undefined>(positions.length)
+  for (const [id, index] of owner) {
+   matched[index] = id
+   reserved.add(id)
+  }
+  for (let i = 0; i < positions.length; i++) {
+   const id = matched[i]
    if (id) {
+    const p = positions[i]!
     const room = facilities[p.roomId], slot = room.slots[p.slotIndex]!
-    slot.replacements = [...slot.replacements.filter(ref => !isOrdinaryReplacementCandidate(ref, room.type)), id]
+    if (slot.replacements.length === 0) {
+     slot.replacements = [id]
+    } else {
+     const nextReps: string[] = []
+     for (let r = 0; r < slot.replacements.length; r++) {
+      const ref = slot.replacements[r]!
+      if (!isOrdinaryReplacementCandidate(ref, room.type)) nextReps.push(ref)
+     }
+     nextReps.push(id)
+     slot.replacements = nextReps
+    }
    }
-  })
+  }
   // Re-evaluate the complete relief teams after matching: a candidate can suppress its new peers.
   // A single non-trading position was just assigned its exact top-ranked candidate with no peer changes.
   if (!(positions.length === 1 && facilities[positions[0]!.roomId].type !== 'trading')) {
-   improveBackups(draft, inventory, positions, [...excluded], options)
+   improveBackups(draft, inventory, positions, excluded.size > 0 ? [...excluded] : [], options)
   }
  }
  const groupSizes = new Map<string, number>()
- for (const p of ordinaryPositions) {
-  const group = facilities[p.roomId].slots[p.slotIndex]!.groupId ?? `${p.roomId}:${p.slotIndex}`
-  groupSizes.set(group, (groupSizes.get(group) ?? 0) + 1)
+ let maxGroupSize = 0
+ const missingReplacementIds: string[] = []
+ for (let i = 0; i < ordinaryPositions.length; i++) {
+  const p = ordinaryPositions[i]!
+  const room = facilities[p.roomId]
+  const slot = room.slots[p.slotIndex]!
+  const group = slot.groupId ?? `${p.roomId}:${p.slotIndex}`
+  const nextCount = (groupSizes.get(group) ?? 0) + 1
+  groupSizes.set(group, nextCount)
+  if (nextCount > maxGroupSize) maxGroupSize = nextCount
+  let hasOrdinary = false
+  const reps = slot.replacements
+  for (let r = 0; r < reps.length; r++) {
+   if (isOrdinaryReplacementCandidate(reps[r]!, room.type)) { hasOrdinary = true; break }
+  }
+  if (!hasOrdinary) missingReplacementIds.push(p.operatorId)
  }
  return {
   freeBeds: countFreeDormBeds(facilities),
-  minimumFreeBedsForNewGroup: Math.max(0, ...groupSizes.values()),
-  missingReplacementIds: ordinaryPositions.flatMap(p => {
-   const room = facilities[p.roomId]
-   return room.slots[p.slotIndex]!.replacements.some(id => isOrdinaryReplacementCandidate(id, room.type)) ? [] : [p.operatorId]
-  }),
+  minimumFreeBedsForNewGroup: maxGroupSize,
+  missingReplacementIds,
  }
 }
 
 /** Coordinate improvement over actual relief teams, preserving special candidates and locked positions. */
 export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory,positions:{roomId:MowerRoomId;slotIndex:number}[],excludedOperatorIds:readonly string[]=[],options:{requireWarmupExhaustion?:boolean}={}):void {
  if (positions.length === 0) return
- const excluded = new Set<string>()
- for (let i = 0; i < excludedOperatorIds.length; i++) excluded.add(resolveId(excludedOperatorIds[i]!))
  const facilities = draft.mainPlan.facilities
- // Quick check: skip reservedCounts scan if no position can be improved
+ // Quick check: skip Set & reservedCounts scan if no position can be improved
  let hasEligiblePos = false
  for (let pi = 0; pi < positions.length; pi++) {
   const p = positions[pi]!
@@ -450,6 +545,8 @@ export function improveBackups(draft:RosterWorkspace,inventory:OperatorInventory
   if (room.slots[p.slotIndex]!.occupant.kind === 'operator') { hasEligiblePos = true; break }
  }
  if (!hasEligiblePos) return
+ const excluded = new Set<string>()
+ for (let i = 0; i < excludedOperatorIds.length; i++) excluded.add(resolveId(excludedOperatorIds[i]!))
  const reservedCounts = buildReservedCounts(draft)
  const basePoolByRoomType = new Map<MowerFacilityType, string[]>()
  const requireWarmup = Boolean(options.requireWarmupExhaustion)

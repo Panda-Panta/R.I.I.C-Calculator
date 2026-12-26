@@ -11,44 +11,107 @@ export interface MowerGroupPredecessorOptions {
  suppressFacilityArrangement?:(plan:MowerTaskPlan)=>void
 }
 type Footprint={groups:Set<string>;slots:Set<string>;names:Set<string>}
-const explicit=(name:string)=>!['Current','Free',''].includes(name)
+const hasKeys=(obj:Record<string,unknown>|undefined):boolean=>{
+ if(!obj)return false
+ for(const _ in obj)return true
+ return false
+}
+function clonePlan(plan:MowerTaskPlan):MowerTaskPlan {
+ const out:MowerTaskPlan={}
+ for(const room in plan)out[room]=plan[room]!.slice()
+ return out
+}
 function footprint(data:MowerSchedulingData,input:MowerTaskPlan,shifts:Record<string,boolean>,options:MowerGroupPredecessorOptions):Footprint {
- const plan=structuredClone(input),original=mowerArrangementGroupTransitions(data,plan)
- options.suppressFacilityArrangement?.(plan)
- const remaining=mowerArrangementGroupTransitions(data,plan)
- const groups=new Set(Object.keys(shifts).filter(group=>!(group in original)||group in remaining)),slots=new Set<string>(),names=new Set<string>()
- if(!Object.keys(plan).length)return {groups:new Set(),slots,names}
- for(const [room,row] of Object.entries(plan))row.forEach((name,index)=>{
-  if(name!=='Current')slots.add(alphaPosition(room,index))
-  if(explicit(name))names.add(name)
- })
- for(const op of Object.values(data.operators))if(op.multiGroup&&!options.protectedNames?.has(op.name)&&op.groupBindings.some(binding=>groups.has(binding.group))){names.add(op.name);slots.add(alphaPosition(op.room,op.index))}
- for(const slot of slots){const separator=slot.lastIndexOf('\0'),op=data.currentOperator(slot.slice(0,separator),Number(slot.slice(separator+1)));if(op)names.add(op.name)}
+ const suppress=options.suppressFacilityArrangement
+ let plan:MowerTaskPlan
+ const groups=new Set<string>()
+ if(suppress){
+  plan=clonePlan(input)
+  const hasShifts=hasKeys(shifts)
+  const original=hasShifts?mowerArrangementGroupTransitions(data,plan):undefined
+  suppress(plan)
+  if(!hasKeys(plan))return {groups,slots:new Set<string>(),names:new Set<string>()}
+  if(hasShifts){
+   const remaining=mowerArrangementGroupTransitions(data,plan)
+   for(const group in shifts){if(!(group in original!)||group in remaining)groups.add(group)}
+  }
+ }else{
+  plan=input
+  if(!hasKeys(plan))return {groups,slots:new Set<string>(),names:new Set<string>()}
+  for(const group in shifts)groups.add(group)
+ }
+ const slots=new Set<string>(),names=new Set<string>()
+ for(const room in plan){
+  const row=plan[room]!
+  for(let index=0;index<row.length;index++){
+   const name=row[index]!
+   if(name!=='Current'){
+    slots.add(alphaPosition(room,index))
+    const cur=data.currentOperator(room,index)
+    if(cur)names.add(cur.name)
+    if(name!=='Free'&&name!=='')names.add(name)
+   }
+  }
+ }
+ if(groups.size&&data.hasMultiGroup()){
+  const ops=data.operatorList(),protectedNames=options.protectedNames
+  for(let i=0;i<ops.length;i++){
+   const op=ops[i]!
+   if(!op.multiGroup||(protectedNames&&protectedNames.has(op.name)))continue
+   const bindings=op.groupBindings
+   let matched=false
+   for(let j=0;j<bindings.length;j++){if(groups.has(bindings[j]!.group)){matched=true;break}}
+   if(!matched)continue
+   names.add(op.name)
+   const pos=alphaPosition(op.room,op.index)
+   if(!slots.has(pos)){
+    slots.add(pos)
+    const cur=data.currentOperator(op.room,op.index)
+    if(cur)names.add(cur.name)
+   }
+  }
+ }
  return {groups,slots,names}
 }
-const intersects=(left:Set<string>,right:Set<string>)=>[...left].some(value=>right.has(value))
+function intersects(left:Set<string>,right:Set<string>):boolean {
+ if(!left.size||!right.size)return false
+ const [smaller,larger]=left.size<=right.size?[left,right]:[right,left]
+ for(const value of smaller)if(larger.has(value))return true
+ return false
+}
 
 /** Returns real task identities; their completion/removal, rather than clock time, releases admission. */
 export function mowerGroupShiftPredecessors(data:MowerSchedulingData,task:MowerTask,plan:MowerTaskPlan,transitions:Record<string,boolean>,pending:readonly MowerTask[],options:MowerGroupPredecessorOptions={}):MowerTask[] {
+ let hasCandidate=false
+ for(let i=0;i<pending.length;i++){
+  const previous=pending[i]!
+  if(previous!==task&&hasKeys(previous.groupShiftExpected)){hasCandidate=true;break}
+ }
+ if(!hasCandidate)return []
  const desired=footprint(data,plan,transitions,options),predecessors:MowerTask[]=[]
- for(const previous of pending){
-  const expected=previous.groupShiftExpected??{}
-  if(previous===task||!Object.keys(expected).length)continue
-  const arrangement=structuredClone(previous.plan)
-  for(const [slot,name] of Object.entries(expected)){
+ const ops=data.operators,dataPlan=data.plan
+ for(let i=0;i<pending.length;i++){
+  const previous=pending[i]!
+  const expected=previous.groupShiftExpected
+  if(previous===task||!hasKeys(expected))continue
+  const arrangement=clonePlan(previous.plan)
+  for(const slot in expected){
+   const name=expected![slot]!
    const separator=slot.lastIndexOf('\0'),room=slot.slice(0,separator),index=Number(slot.slice(separator+1))
    if(!Number.isInteger(index)||index<0)continue
-   const row=arrangement[room]??=Array(Math.max(data.plan[room]?.length??0,index+1)).fill('Current')
+   const row=arrangement[room]??=Array(Math.max(dataPlan[room]?.length??0,index+1)).fill('Current')
    while(row.length<=index)row.push('Current')
    row[index]=name
   }
   const owned=footprint(data,arrangement,previous.groupShiftTransitions,options)
-  const releasedGroups=Object.entries(transitions).flatMap(([group,resting])=>!resting&&mowerRetainedRecoveryMayReturn(data,previous,group)?[group]:[])
-  for(const group of releasedGroups){
+  for(const group in transitions){
+   if(transitions[group]||!mowerRetainedRecoveryMayReturn(data,previous,group))continue
    owned.groups.delete(group)
-   for(const name of data.shiftGroupMembers(group)){
+   const members=data.shiftGroupMembersReadonly(group)
+   for(let j=0;j<members.length;j++){
+    const name=members[j]!
     owned.names.delete(name)
-    const op=data.operators[name];if(!op)continue
+    const op=ops[name];if(!op)continue
     owned.slots.delete(alphaPosition(op.room,op.index));owned.slots.delete(alphaPosition(op.currentRoom,op.currentIndex))
    }
   }

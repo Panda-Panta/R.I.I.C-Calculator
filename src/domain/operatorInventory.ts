@@ -26,31 +26,103 @@ export function selectUnlockedSkills(operator: OperatorRecord, elitePhase: numbe
   if (!Number.isInteger(elitePhase) || !Number.isInteger(level) || cap === undefined || level < 1 || level > cap) {
     throw new Error(`${operator.name}：无效精英阶段或等级`)
   }
-  if (!operator.skillSlots) throw new Error(`${operator.name}：缺少完整技能槽数据`)
-  return operator.skillSlots.flatMap(slot => {
-    const unlocked = slot.filter(s => s.unlockPhase < elitePhase || (s.unlockPhase === elitePhase && s.unlockLevel <= level))
-      .sort((a,b) => a.unlockPhase-b.unlockPhase || a.unlockLevel-b.unlockLevel)
-    const selected = unlocked[unlocked.length-1]
-    return selected ? [{...selected}] : []
-  })
+  const slots = operator.skillSlots
+  if (!slots) throw new Error(`${operator.name}：缺少完整技能槽数据`)
+  const result: OperatorSkill[] = []
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]!
+    let selected: OperatorSkill | undefined
+    for (let j = 0; j < slot.length; j++) {
+      const s = slot[j]!
+      if (s.unlockPhase < elitePhase || (s.unlockPhase === elitePhase && s.unlockLevel <= level)) {
+        if (
+          selected === undefined ||
+          s.unlockPhase > selected.unlockPhase ||
+          (s.unlockPhase === selected.unlockPhase && s.unlockLevel >= selected.unlockLevel)
+        ) {
+          selected = s
+        }
+      }
+    }
+    if (selected !== undefined) result.push({ ...selected })
+  }
+  return result
+}
+
+function skillsEqual(a: readonly OperatorSkill[], b: readonly OperatorSkill[]): boolean {
+  const len = a.length
+  if (len !== b.length) return false
+  for (let i = 0; i < len; i++) {
+    const sa = a[i]!
+    const sb = b[i]!
+    if (
+      sa.buffId !== sb.buffId ||
+      sa.name !== sb.name ||
+      sa.roomType !== sb.roomType ||
+      sa.skillIcon !== sb.skillIcon ||
+      sa.description !== sb.description ||
+      sa.unlockPhase !== sb.unlockPhase ||
+      sa.unlockLevel !== sb.unlockLevel
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 /** A missing row means unowned. No stage defaults or promotion assumptions are applied. */
 export function compileOperatorInventory(entries: readonly OwnedOperatorInput[]): OperatorInventory {
   const operators: OwnedOperator[] = [], diagnostics: InventoryDiagnostic[] = [], seen = new Set<string>()
   if (!Array.isArray(entries)) return {valid:false,operators,diagnostics:[{code:'INVALID_INVENTORY',line:0,message:'干员库必须为数组'}]}
-  entries.forEach((entry, index) => {
-    const line = index+1
-    const operator = byReference.get(typeof entry?.operator === 'string' ? entry.operator.trim() : '')
-    if (!operator) { diagnostics.push({code:'UNKNOWN_OPERATOR',line,message:`第 ${line} 行：未知干员`}); return }
-    if (seen.has(operator.charId)) { diagnostics.push({code:'DUPLICATE_OPERATOR',line,message:`第 ${line} 行：${operator.name} 重复录入`}); return }
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]
+    const line = index + 1
+    const rawOp = entry?.operator
+    const operator = typeof rawOp === 'string'
+      ? (byReference.get(rawOp) ?? byReference.get(rawOp.trim()))
+      : undefined
+    if (!operator) { diagnostics.push({code:'UNKNOWN_OPERATOR',line,message:`第 ${line} 行：未知干员`}); continue }
+    if (seen.has(operator.charId)) { diagnostics.push({code:'DUPLICATE_OPERATOR',line,message:`第 ${line} 行：${operator.name} 重复录入`}); continue }
     seen.add(operator.charId)
-    try {
-      const skills = selectUnlockedSkills(operator,entry.elitePhase,entry.level)
-      operators.push({charId:operator.charId,name:operator.name,elitePhase:entry.elitePhase,level:entry.level,skills,
-        matchesMaximumSkills:JSON.stringify(skills) === JSON.stringify(operator.skills)})
-    } catch(error) { diagnostics.push({code:'INVALID_STAGE',line,message:`第 ${line} 行：${error instanceof Error ? error.message : String(error)}`}) }
-  })
+    const elitePhase = entry!.elitePhase
+    const level = entry!.level
+    const cap = levelCaps[operator.rarity]?.[elitePhase]
+    if (!Number.isInteger(elitePhase) || !Number.isInteger(level) || cap === undefined || level < 1 || level > cap) {
+      diagnostics.push({code:'INVALID_STAGE',line,message:`第 ${line} 行：${operator.name}：无效精英阶段或等级`})
+      continue
+    }
+    const slots = operator.skillSlots
+    if (!slots) {
+      diagnostics.push({code:'INVALID_STAGE',line,message:`第 ${line} 行：${operator.name}：缺少完整技能槽数据`})
+      continue
+    }
+    const skills: OperatorSkill[] = []
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i]!
+      let selected: OperatorSkill | undefined
+      for (let j = 0; j < slot.length; j++) {
+        const s = slot[j]!
+        if (s.unlockPhase < elitePhase || (s.unlockPhase === elitePhase && s.unlockLevel <= level)) {
+          if (
+            selected === undefined ||
+            s.unlockPhase > selected.unlockPhase ||
+            (s.unlockPhase === selected.unlockPhase && s.unlockLevel >= selected.unlockLevel)
+          ) {
+            selected = s
+          }
+        }
+      }
+      if (selected !== undefined) skills.push({ ...selected })
+    }
+    operators.push({
+      charId: operator.charId,
+      name: operator.name,
+      elitePhase,
+      level,
+      skills,
+      matchesMaximumSkills: skillsEqual(skills, operator.skills),
+    })
+  }
   return {valid:diagnostics.length===0,operators,diagnostics}
 }
 

@@ -1,5 +1,6 @@
 import { operatorFor } from '../domain/operatorContext'
 import { matchesRiicFaction as isFaction, isRiicAlter as isAlter } from '../domain/riicIdentity'
+import { hasRiicTag } from '../domain/riicTags'
 import { OPERATOR_MAP, type OperatorRecord, type OperatorSkill } from '../domain/operators'
 import type { AppConfig, OperatorMoraleResult, OutputRoom, RoomType } from '../domain/types'
 import { evaluateOperators } from './operatorRules'
@@ -805,6 +806,7 @@ function computeRatesFast(
   config: AppConfig,
   externalActiveIds?: Set<string>,
   externalMorale?: Map<string, number>,
+  externalFireworks?: number,
 ): Record<string, number> {
   const records = config.operatorRecords
   const operatorMorale = config.operatorMorale
@@ -1129,7 +1131,7 @@ function computeRatesFast(
     return val
   }
 
-  let cachedFireworks: number | null = null
+  let cachedFireworks: number | null = externalFireworks !== undefined ? externalFireworks : null
   const getFireworks = (): number => {
     if (cachedFireworks !== null) return cachedFireworks
     cachedFireworks = deriveWorldlyFireworks(config, getActiveIds(), getMorale())
@@ -1492,44 +1494,508 @@ const BOUNDARY_OPERATORS: readonly (readonly [string, readonly number[]])[] = [
   ['char_2015_dusk', SUI_BOUNDARIES],
 ]
 
-function nextBoundaryDuration(
-  morale: Map<string, number>,
+/** Skills whose evaluation reads config.rooms or globalContext.presentOperators directly. */
+const CROSS_ROOM_EVAL_BUFFS = new Set([
+  'manu_prod_spd&bd[000]',
+  'manu_formula_spd&cost_bd[100]',
+  'manu_token_prod_spd[010]',
+  'manu_token_prod_spd[000]',
+  'manu_formula_spd_P[000]',
+  'manu_formula_spd&cost_bd[000]',
+  'trade_ord_par&per[001]',
+  'trade_ord_spd_ext[001]',
+  'trade_ord_spd_ext[000]',
+  'trade_ord_spd_ext[020]',
+  'trade_ord_spd_ext[021]',
+  'trade_ord_spd&limit_tag[000]',
+  'power_rec_spd_P2[999]',
+  'power_rec_rhine[000]',
+  'power_rec_spd_ext&faction[000]',
+  'power_rec_spd_ext&tag[000]',
+])
+
+interface ActiveBoundaryOp {
+  idx: number
+  id: string
+  boundaries: readonly number[]
+}
+
+function nextBoundaryDurationArr(
+  moraleArr: Float64Array,
+  boundaryOps: readonly ActiveBoundaryOp[],
   rates: Record<string, number>,
-) {
+): number {
   let duration = Number.POSITIVE_INFINITY
-  for (let i = 0; i < BOUNDARY_OPERATORS.length; i++) {
-    const [id, boundaries] = BOUNDARY_OPERATORS[i]!
-    const rate = rates[id]
+  for (let i = 0; i < boundaryOps.length; i++) {
+    const op = boundaryOps[i]!
+    const rate = rates[op.id]
     if (rate === undefined) continue
-    const value = morale.get(id) ?? 0
+    const value = moraleArr[op.idx]!
+    const boundaries = op.boundaries
     for (let j = 0; j < boundaries.length; j++) {
       const boundary = boundaries[j]!
-      if (rate > 0 && value > boundary + 1e-7) duration = Math.min(duration, (value - boundary) / rate)
-      if (rate < 0 && value < boundary - 1e-7) duration = Math.min(duration, (boundary - value) / -rate)
+      if (rate > 0 && value > boundary + 1e-7) {
+        const d = (value - boundary) / rate
+        if (d < duration) duration = d
+      }
+      if (rate < 0 && value < boundary - 1e-7) {
+        const d = (boundary - value) / -rate
+        if (d < duration) duration = d
+      }
     }
   }
   return duration
 }
 
-function nudgeBoundaryCrossings(
-  morale: Map<string, number>,
+function nudgeBoundaryCrossingsArr(
+  moraleArr: Float64Array,
+  boundaryOps: readonly ActiveBoundaryOp[],
   rates: Record<string, number>,
-) {
+): boolean {
   let changed = false
-  for (let i = 0; i < BOUNDARY_OPERATORS.length; i++) {
-    const [id, boundaries] = BOUNDARY_OPERATORS[i]!
-    const rate = rates[id]
-    if (rate === undefined) continue
-    const value = morale.get(id) ?? 0
+  for (let i = 0; i < boundaryOps.length; i++) {
+    const op = boundaryOps[i]!
+    const rate = rates[op.id]
+    if (rate === undefined || rate === 0) continue
+    const value = moraleArr[op.idx]!
+    const boundaries = op.boundaries
     for (let j = 0; j < boundaries.length; j++) {
       const boundary = boundaries[j]!
-      if (Math.abs(value - boundary) <= 1e-8 && rate !== 0) {
-        morale.set(id, boundary + (rate > 0 ? -1e-7 : 1e-7))
+      if (Math.abs(value - boundary) <= 1e-8) {
+        moraleArr[op.idx] = boundary + (rate > 0 ? -1e-7 : 1e-7)
         changed = true
       }
     }
   }
   return changed
+}
+
+const WORK_PLATFORM_ID_SET = new Set([
+  'char_285_medic2',
+  'char_286_cast3',
+  'char_376_therex',
+  'char_4000_jnight',
+  'char_4093_frston',
+  'char_4136_phonor',
+  'char_4188_confes',
+  'char_4227_gallus',
+])
+
+const GLOBAL_SCALAR_OP_IDS = new Set([
+  'char_391_rosmon',
+  'char_4046_ebnhlz',
+  'char_4055_bgsnow',
+  'char_478_kirara',
+  'char_455_nothin',
+  'char_1027_greyy2',
+  'char_285_medic2',
+])
+
+interface OccSlotCache {
+  activeIndices: Int32Array
+  inactiveIndices: Int32Array
+  controlOccKey: string
+  roomOccInts: Uint16Array
+  lastZeroMask: number
+  lastActiveEntry: ActiveStateEntry | null
+  activeByZeroMask: Map<number, ActiveStateEntry> | null
+  activeByZeroExtra: Map<string, ActiveStateEntry> | null
+}
+
+interface ActiveStateEntry {
+  set: Set<string>
+  moraleIndices: Int32Array
+  detailsRecorded: boolean
+  controlStateKey: string | null
+  roomZeroParts: Uint8Array | null
+  ratesArr: (RateCacheEntry | undefined)[] | null
+  ratesMap: Map<number, RateCacheEntry> | null
+  baseEffArr: (BaseGlobalEffCache | undefined)[] | null
+  baseEffMap: Map<number, BaseGlobalEffCache> | null
+  effArr: (EfficiencyCacheEntry | undefined)[] | null
+  effMap: Map<number, EfficiencyCacheEntry> | null
+}
+
+interface RateCacheEntry {
+  rates: Record<string, number>
+  moraleRates: Float64Array
+}
+
+interface EfficiencyCacheEntry {
+  roomEffs: Float64Array
+  powerSum: number
+}
+
+interface GlobalContextCacheEntry {
+  globalContext: ReturnType<typeof buildRiicGlobalContext>
+  ctrlSigId: number
+  manuSigId: number
+  tradeSigId: number
+}
+
+interface BaseGlobalEffCache {
+  gcEntry: GlobalContextCacheEntry
+  baseRoomEffs: Float64Array
+  basePowerSum: number
+}
+
+interface SimEvalContext {
+  roomCount: number
+  roomHasCrossRoomDep: Uint8Array
+  anyRoomHasCrossRoomDep: boolean
+  globalRelevantRooms: Int32Array
+  fireworksRelevantRooms: Int32Array
+  roomHasTotter: Uint8Array
+  perRoomEffCaches: Map<number, number>[]
+  globalContextCache: Map<string, GlobalContextCacheEntry>
+  fireworksCache: Map<string, number>
+  sigIds: Map<string, number>
+  idToIndex: Map<string, number>
+  moraleArr: Float64Array
+  alwaysPresentIds: Set<string>
+  morale: Map<string, number>
+  dynamicMoraleIndices: Int32Array
+  dynamicMoraleIds: string[]
+}
+
+function internSigId(sigIds: Map<string, number>, sig: string): number {
+  let id = sigIds.get(sig)
+  if (id === undefined) {
+    id = sigIds.size
+    sigIds.set(sig, id)
+  }
+  return id
+}
+
+function buildRateEntry(
+  rates: Record<string, number>,
+  moraleIndices: Int32Array,
+  pIds: readonly string[],
+): RateCacheEntry {
+  const len = moraleIndices.length
+  const moraleRates = new Float64Array(len)
+  for (let i = 0; i < len; i++) {
+    moraleRates[i] = rates[pIds[moraleIndices[i]!]!] ?? 1
+  }
+  return { rates, moraleRates }
+}
+
+function computeListZeroMask(
+  ids: readonly string[],
+  idToIndex: Map<string, number>,
+  moraleArr: Float64Array,
+  alwaysPresentIds: Set<string>,
+): number {
+  let mask = 0
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i]!
+    const idx = idToIndex.get(id)
+    if (idx !== undefined && moraleArr[idx]! <= 0 && !alwaysPresentIds.has(id)) {
+      mask |= (1 << i)
+    }
+  }
+  return mask
+}
+
+function buildOccSlotCache(
+  roster: ReturnType<typeof createShiftRoster>,
+  idToIndex: Map<string, number>,
+  roomCount: number,
+): OccSlotCache {
+  const activeList = roster.activeOperatorList()
+  const activeIndices = new Int32Array(activeList.length)
+  for (let i = 0; i < activeList.length; i++) activeIndices[i] = idToIndex.get(activeList[i]!)!
+  const inactiveList = roster.inactiveOperatorList()
+  const inactiveIndices = new Int32Array(inactiveList.length)
+  for (let i = 0; i < inactiveList.length; i++) inactiveIndices[i] = idToIndex.get(inactiveList[i]!)!
+  const slotStates = roster.slotStates
+  const controlSlotCount = roster.controlSlotCount
+  let ctrlCode = 0
+  let controlOccKey: string
+  if (controlSlotCount <= 10) {
+    for (let i = 0; i < controlSlotCount; i++) ctrlCode = ctrlCode * 3 + slotStates[i]!
+    controlOccKey = String(ctrlCode)
+  } else {
+    let s = ''
+    for (let i = 0; i < controlSlotCount; i++) s += slotStates[i]!
+    controlOccKey = s
+  }
+  const roomSlotBounds = roster.roomSlotBounds
+  const roomOccInts = new Uint16Array(roomCount)
+  for (let r = 0; r < roomCount; r++) {
+    const b = roomSlotBounds[r]!
+    let code = 0
+    for (let j = b[0]; j < b[1]; j++) {
+      code = code * 3 + slotStates[j]!
+    }
+    roomOccInts[r] = code
+  }
+  return {
+    activeIndices,
+    inactiveIndices,
+    controlOccKey,
+    roomOccInts,
+    lastZeroMask: -1,
+    lastActiveEntry: null,
+    activeByZeroMask: null,
+    activeByZeroExtra: null,
+  }
+}
+
+function createActiveStateEntry(
+  roster: ReturnType<typeof createShiftRoster>,
+  aIdx: Int32Array,
+  moraleArr: Float64Array,
+  alwaysPresentIds: Set<string>,
+  idToIndex: Map<string, number>,
+  useSmallRateArr: boolean,
+  hasTotter: boolean,
+): ActiveStateEntry {
+  const set = new Set<string>(alwaysPresentIds)
+  const activeList = roster.activeOperatorList()
+  for (let i = 0; i < aIdx.length; i++) {
+    if (moraleArr[aIdx[i]!]! > 0) set.add(activeList[i]!)
+  }
+  const moraleIndicesList: number[] = []
+  for (const id of set) {
+    const idx = idToIndex.get(id)
+    if (idx !== undefined) moraleIndicesList.push(idx)
+  }
+  return {
+    set,
+    moraleIndices: new Int32Array(moraleIndicesList),
+    detailsRecorded: false,
+    controlStateKey: null,
+    roomZeroParts: null,
+    ratesArr: useSmallRateArr ? [undefined, undefined, undefined, undefined] : null,
+    ratesMap: useSmallRateArr ? null : new Map<number, RateCacheEntry>(),
+    baseEffArr: useSmallRateArr ? [undefined, undefined, undefined, undefined] : null,
+    baseEffMap: useSmallRateArr ? null : new Map<number, BaseGlobalEffCache>(),
+    effArr: useSmallRateArr && !hasTotter ? [undefined, undefined, undefined, undefined] : null,
+    effMap: useSmallRateArr && !hasTotter ? null : new Map<number, EfficiencyCacheEntry>(),
+  }
+}
+
+function syncDynamicMorale(ctx: SimEvalContext): void {
+  const indices = ctx.dynamicMoraleIndices
+  const ids = ctx.dynamicMoraleIds
+  const moraleArr = ctx.moraleArr
+  const morale = ctx.morale
+  for (let i = 0; i < indices.length; i++) {
+    morale.set(ids[i]!, moraleArr[indices[i]!]!)
+  }
+}
+
+function ensureActiveRoomMasks(
+  ctx: SimEvalContext,
+  runtimeConfig: AppConfig,
+  occ: OccSlotCache,
+  activeEntry: ActiveStateEntry,
+  zeroMask: number,
+  zeroExtra: string,
+): void {
+  if (activeEntry.controlStateKey !== null) return
+  const roomCount = ctx.roomCount
+  if (zeroMask === 0 && zeroExtra === '') {
+    activeEntry.controlStateKey = occ.controlOccKey
+    activeEntry.roomZeroParts = new Uint8Array(roomCount)
+  } else {
+    const cZero = computeListZeroMask(runtimeConfig.controlOperatorIds, ctx.idToIndex, ctx.moraleArr, ctx.alwaysPresentIds)
+    activeEntry.controlStateKey = cZero === 0 ? occ.controlOccKey : `${occ.controlOccKey}|${cZero}`
+    const rz = new Uint8Array(roomCount)
+    const rooms = runtimeConfig.rooms
+    for (let i = 0; i < roomCount; i++) {
+      rz[i] = computeListZeroMask(rooms[i]!.operatorIds, ctx.idToIndex, ctx.moraleArr, ctx.alwaysPresentIds)
+    }
+    activeEntry.roomZeroParts = rz
+  }
+}
+
+function buildRelevantRoomsKey(
+  controlStateKey: string,
+  rBits: number,
+  relevantRooms: Int32Array,
+  roomOccInts: Uint16Array,
+  roomZeroParts: Uint8Array,
+): string {
+  let key = `${controlStateKey}:${rBits}`
+  for (let i = 0; i < relevantRooms.length; i++) {
+    const ri = relevantRooms[i]!
+    key += `,${((roomZeroParts[ri]! & 7) << 5) | roomOccInts[ri]!}`
+  }
+  return key
+}
+
+function resolveCachedFireworks(
+  ctx: SimEvalContext,
+  runtimeConfig: AppConfig,
+  occ: OccSlotCache,
+  activeEntry: ActiveStateEntry,
+  zeroMask: number,
+  zeroExtra: string,
+  rBits: number,
+): number {
+  ensureActiveRoomMasks(ctx, runtimeConfig, occ, activeEntry, zeroMask, zeroExtra)
+  const key = buildRelevantRoomsKey(
+    activeEntry.controlStateKey!,
+    rBits,
+    ctx.fireworksRelevantRooms,
+    occ.roomOccInts,
+    activeEntry.roomZeroParts!,
+  )
+  let fw = ctx.fireworksCache.get(key)
+  if (fw === undefined) {
+    fw = deriveWorldlyFireworks(runtimeConfig, activeEntry.set, ctx.morale)
+    ctx.fireworksCache.set(key, fw)
+  }
+  return fw
+}
+
+function resolveEffCacheMiss(
+  ctx: SimEvalContext,
+  roster: ReturnType<typeof createShiftRoster>,
+  occ: OccSlotCache,
+  activeEntry: ActiveStateEntry,
+  zeroMask: number,
+  zeroExtra: string,
+  rBits: number,
+  totterBand: number,
+  useSmallRateArr: boolean,
+  hasTotter: boolean,
+  dynamicSynced: boolean,
+): EfficiencyCacheEntry {
+  const runtimeConfig = roster.currentConfig()
+  const rooms = runtimeConfig.rooms
+  const roomCount = ctx.roomCount
+
+  ensureActiveRoomMasks(ctx, runtimeConfig, occ, activeEntry, zeroMask, zeroExtra)
+  const controlStateKey = activeEntry.controlStateKey!
+  const roomZeroParts = activeEntry.roomZeroParts!
+
+  let baseEntry = useSmallRateArr
+    ? activeEntry.baseEffArr![rBits]
+    : activeEntry.baseEffMap!.get(rBits)
+
+  if (baseEntry === undefined) {
+    let gcEntry: GlobalContextCacheEntry | undefined
+    let gcKey = ''
+    if (!ctx.anyRoomHasCrossRoomDep) {
+      gcKey = buildRelevantRoomsKey(controlStateKey, rBits, ctx.globalRelevantRooms, occ.roomOccInts, roomZeroParts)
+      gcEntry = ctx.globalContextCache.get(gcKey)
+    }
+    if (gcEntry === undefined) {
+      if (!dynamicSynced && ctx.dynamicMoraleIndices.length > 0) {
+        syncDynamicMorale(ctx)
+        dynamicSynced = true
+      }
+      const globalContext = buildRiicGlobalContext(runtimeConfig, activeEntry.set, ctx.morale)
+      const ctrlSigId = internSigId(ctx.sigIds, `C|${controlStateKey}`)
+      const manuSigId = internSigId(
+        ctx.sigIds,
+        `M|${controlStateKey}|${globalContext.centralManufactureBonus},${globalContext.thoughtChain.effective},${globalContext.effectivePowerStations.count},${globalContext.worldlyFireworks},${globalContext.woodCatnip},${globalContext.ursuSpecialDrink}`,
+      )
+      const tradeSigId = internSigId(
+        ctx.sigIds,
+        `T|${controlStateKey}|${globalContext.silentResonance.effective},${globalContext.goldProductionLines.effective},${globalContext.durinGoldProductionLines},${globalContext.worldlyFireworks},${globalContext.suiFacilities},${globalContext.eliteFacilities},${globalContext.woodCatnip}`,
+      )
+      gcEntry = { globalContext, ctrlSigId, manuSigId, tradeSigId }
+      if (!ctx.anyRoomHasCrossRoomDep) ctx.globalContextCache.set(gcKey, gcEntry)
+    }
+
+    const globalContext = gcEntry.globalContext
+    const ctrlSigId = gcEntry.ctrlSigId
+    const manuSigId = gcEntry.manuSigId
+    const tradeSigId = gcEntry.tradeSigId
+    const baseRoomEffs = new Float64Array(roomCount)
+    let basePowerSum = 0
+    for (let i = 0; i < roomCount; i++) {
+      if (ctx.roomHasTotter[i] === 1) continue
+      const room = rooms[i]!
+      let eff: number
+      if (ctx.roomHasCrossRoomDep[i] === 0) {
+        const sigId = room.type === 'manufacture'
+          ? manuSigId
+          : room.type === 'trading'
+            ? tradeSigId
+            : ctrlSigId
+        const perRoomKey = (sigId * 256) + ((roomZeroParts[i]! & 7) << 5) + occ.roomOccInts[i]!
+        const roomCache = ctx.perRoomEffCaches[i]!
+        const cachedEff = roomCache.get(perRoomKey)
+        if (cachedEff !== undefined) {
+          eff = cachedEff
+        } else {
+          eff = evaluateOperators(room, runtimeConfig, activeEntry.set, ctx.morale, globalContext, undefined, NO_DETAILS_OPT).efficiencyPercent
+          roomCache.set(perRoomKey, eff)
+        }
+      } else {
+        if (!dynamicSynced && ctx.dynamicMoraleIndices.length > 0) {
+          syncDynamicMorale(ctx)
+          dynamicSynced = true
+        }
+        eff = evaluateOperators(room, runtimeConfig, activeEntry.set, ctx.morale, globalContext, undefined, NO_DETAILS_OPT).efficiencyPercent
+      }
+      baseRoomEffs[i] = eff
+      if (room.type === 'power') {
+        basePowerSum = basePowerSum + eff - 100
+      }
+    }
+    baseEntry = {
+      gcEntry,
+      baseRoomEffs,
+      basePowerSum,
+    }
+    if (useSmallRateArr) activeEntry.baseEffArr![rBits] = baseEntry
+    else activeEntry.baseEffMap!.set(rBits, baseEntry)
+  }
+
+  if (!hasTotter) {
+    return { roomEffs: baseEntry.baseRoomEffs, powerSum: baseEntry.basePowerSum }
+  }
+
+  const gcEntry = baseEntry.gcEntry
+  const roomEffs = new Float64Array(baseEntry.baseRoomEffs)
+  let totterInPower = false
+  for (let i = 0; i < roomCount; i++) {
+    if (ctx.roomHasTotter[i] === 0) continue
+    const room = rooms[i]!
+    let eff: number
+    if (ctx.roomHasCrossRoomDep[i] === 0) {
+      const sigId = room.type === 'manufacture'
+        ? gcEntry.manuSigId
+        : room.type === 'trading'
+          ? gcEntry.tradeSigId
+          : gcEntry.ctrlSigId
+      const perRoomKey = ((sigId * 16 + totterBand) * 256) + ((roomZeroParts[i]! & 7) << 5) + occ.roomOccInts[i]!
+      const roomCache = ctx.perRoomEffCaches[i]!
+      const cachedEff = roomCache.get(perRoomKey)
+      if (cachedEff !== undefined) {
+        eff = cachedEff
+      } else {
+        if (!dynamicSynced) {
+          syncDynamicMorale(ctx)
+          dynamicSynced = true
+        }
+        eff = evaluateOperators(room, runtimeConfig, activeEntry.set, ctx.morale, gcEntry.globalContext, undefined, NO_DETAILS_OPT).efficiencyPercent
+        roomCache.set(perRoomKey, eff)
+      }
+    } else {
+      if (!dynamicSynced) {
+        syncDynamicMorale(ctx)
+        dynamicSynced = true
+      }
+      eff = evaluateOperators(room, runtimeConfig, activeEntry.set, ctx.morale, gcEntry.globalContext, undefined, NO_DETAILS_OPT).efficiencyPercent
+    }
+    roomEffs[i] = eff
+    if (room.type === 'power') totterInPower = true
+  }
+  let powerSum = baseEntry.basePowerSum
+  if (totterInPower) {
+    powerSum = 0
+    for (let i = 0; i < roomCount; i++) {
+      if (rooms[i]!.type === 'power') powerSum = powerSum + roomEffs[i]! - 100
+    }
+  }
+  return { roomEffs, powerSum }
 }
 
 export function simulateMorale(
@@ -1541,141 +2007,488 @@ export function simulateMorale(
   const totalHours = warmupHours + sampleHours
   const roster = createShiftRoster(config)
   const zeroMoraleSet = config.zeroMoraleOperatorIds.length > 0 ? new Set(config.zeroMoraleOperatorIds) : null
-  const morale = new Map(roster.participants.map((participant) => {
-    const configured = config.operatorMorale[participant.operatorId]
-    const initial = zeroMoraleSet !== null && zeroMoraleSet.has(participant.operatorId)
+  const morale = new Map<string, number>()
+  const participants = roster.participants
+  for (let i = 0; i < participants.length; i++) {
+    const id = participants[i]!.operatorId
+    const configured = config.operatorMorale[id]
+    const initial = zeroMoraleSet !== null && zeroMoraleSet.has(id)
       ? 0
       : Math.max(0, Math.min(24,
           typeof configured === 'number' && Number.isFinite(configured) ? configured : 24,
         ))
-    return [participant.operatorId, initial] as const
-  }))
+    morale.set(id, initial)
+  }
   const initialMorale = new Map(morale)
+
+  const pIds = [...morale.keys()]
+  const pCount = pIds.length
+  const idToIndex = new Map<string, number>()
+  const moraleArr = new Float64Array(pCount)
+  const workaholicSet = (config.workaholicOperatorIds?.length ?? 0) > 0
+    ? new Set(config.workaholicOperatorIds)
+    : null
+  const leavesAtZeroArr = new Uint8Array(pCount)
+  for (let i = 0; i < pCount; i++) {
+    const id = pIds[i]!
+    idToIndex.set(id, i)
+    moraleArr[i] = morale.get(id)!
+    leavesAtZeroArr[i] = id !== 'char_285_medic2' && (workaholicSet === null || !workaholicSet.has(id)) ? 1 : 0
+  }
+
   const groupSchedule = createOperatorGroupSchedule(config.operatorGroups, roster.primaryOperatorIds)
-  const exhaustedAt = new Map<string, number>()
-  const leftAt = new Map<string, number>()
-  const leaveReason = new Map<string, OperatorMoraleResult['leaveReason']>()
-  const startedAt = new Map<string, number>(roster.participants
-    .filter((participant) => participant.role === 'primary')
-    .map((participant) => [participant.operatorId, 0] as const))
+  const hasGroups = groupSchedule.groups.length > 0
+  // Flat per-participant tracking arrays (-1 = null; leaveReason: 0=none, 1=morale-exhausted, 2=group-sync)
+  const exhaustedAtArr = new Float64Array(pCount).fill(-1)
+  const leftAtArr = new Float64Array(pCount).fill(-1)
+  const leaveReasonArr = new Uint8Array(pCount)
+  const startedAtArr = new Float64Array(pCount).fill(-1)
+  for (let i = 0; i < participants.length; i++) {
+    const p = participants[i]!
+    if (p.role === 'primary') {
+      const idx = idToIndex.get(p.operatorId)
+      if (idx !== undefined) startedAtArr[idx] = 0
+    }
+  }
   const firstRates = new Map<string, number>()
   const firstDetails = new Map<string, string[]>()
-  const roomShiftDetails: Record<string, string[]> = Object.fromEntries(
-    config.rooms.map((room) => [room.id, []]),
-  )
-  const efficiencyTotals: Record<string, number> = Object.fromEntries(config.rooms.map((room) => [room.id, 0]))
+  const configRooms = config.rooms
+  const roomCount = configRooms.length
+  const roomShiftDetails: Record<string, string[]> = {}
+  for (let i = 0; i < roomCount; i++) roomShiftDetails[configRooms[i]!.id] = []
+  const efficiencyTotalsArr = new Float64Array(roomCount)
   let powerBonusTotal = 0
   let elapsed = 0
   const recoveryPerHour = dormitoryRecoveryPerHour(config)
-  const alwaysPresentIds = new Set([
-    ...config.facilityOperatorIds.dormitories.flat(),
-    ...config.facilityOperatorIds.reception,
-    ...config.facilityOperatorIds.workshop,
-    ...config.facilityOperatorIds.office,
-    ...config.facilityOperatorIds.training,
-    ...recyclingOccupants(config),
-    ...config.efficiencyResources.extraWorkplaceOperatorIds,
-  ].filter((id) => zeroMoraleSet === null || !zeroMoraleSet.has(id)))
 
-  const activeIds = () => {
-    const result = new Set<string>(alwaysPresentIds)
-    for (const id of roster.activeOperatorIds()) {
-      if ((morale.get(id) ?? 0) > 0) result.add(id)
+  const alwaysPresentIds = new Set<string>()
+  const addAlwaysPresent = (ids: readonly string[] | undefined) => {
+    if (ids === undefined) return
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!
+      if (zeroMoraleSet === null || !zeroMoraleSet.has(id)) alwaysPresentIds.add(id)
     }
-    return result
   }
-  const getMorale = () => morale
-  const recordSnapshot = (snapshot: RateSnapshot, ids: Set<string>) => {
-    for (const id of ids) {
-      if (firstRates.has(id)) continue
-      firstRates.set(id, snapshot.rates[id] ?? 0)
-      firstDetails.set(id, [...(snapshot.details[id] ?? [])])
+  const facOps = config.facilityOperatorIds
+  for (let i = 0; i < facOps.dormitories.length; i++) addAlwaysPresent(facOps.dormitories[i])
+  addAlwaysPresent(facOps.reception)
+  addAlwaysPresent(facOps.workshop)
+  addAlwaysPresent(facOps.office)
+  addAlwaysPresent(facOps.training)
+  const recycleIds = recyclingOccupants(config)
+  addAlwaysPresent(recycleIds)
+  addAlwaysPresent(config.efficiencyResources.extraWorkplaceOperatorIds)
+
+  // Pre-detect morale-threshold operators & overlap dependencies present in `morale`.
+  const activeBoundaryOps: ActiveBoundaryOp[] = []
+  for (let i = 0; i < BOUNDARY_OPERATORS.length; i++) {
+    const [id, boundaries] = BOUNDARY_OPERATORS[i]!
+    const idx = idToIndex.get(id)
+    if (idx !== undefined) activeBoundaryOps.push({ idx, id, boundaries })
+  }
+  const hasBoundaryOps = activeBoundaryOps.length > 0
+  const totterIdx = idToIndex.get('char_4062_totter') ?? -1
+  const hasTotter = totterIdx !== -1
+  const lingIdx = idToIndex.get('char_2023_ling') ?? -1
+  const hasLing = lingIdx !== -1
+  const duskIdx = idToIndex.get('char_2015_dusk') ?? -1
+  const hasDusk = duskIdx !== -1
+  const hasGladiia = idToIndex.has('char_474_glady')
+  const hasFireworksRateConsumer = idToIndex.has('char_4083_chimes') || idToIndex.has('char_2024_chyue')
+
+  // Edge case: abyssal operators in dormitories that are ALSO in roster participants (dynamic morale)
+  const gladiiaDormAbyssalIndices: number[] = []
+  if (hasGladiia) {
+    const seen = new Set<number>()
+    for (let i = 0; i < facOps.dormitories.length; i++) {
+      const dorm = facOps.dormitories[i]!
+      for (let j = 0; j < dorm.length; j++) {
+        const id = dorm[j]!
+        const idx = idToIndex.get(id)
+        if (idx === undefined || seen.has(idx)) continue
+        const op = operatorFor(config, id)
+        if (op !== undefined && isFaction(op, 'abyssal')) {
+          seen.add(idx)
+          gladiiaDormAbyssalIndices.push(idx)
+        }
+      }
     }
+  }
+  // Edge case: recycle occupants that are ALSO in roster participants
+  const recycleOverlapIndices: number[] = []
+  for (let i = 0; i < recycleIds.length; i++) {
+    const idx = idToIndex.get(recycleIds[i]!)
+    if (idx !== undefined && !recycleOverlapIndices.includes(idx)) recycleOverlapIndices.push(idx)
+  }
+  const hasExtraRateDeps = gladiiaDormAbyssalIndices.length > 0 || recycleOverlapIndices.length > 0
+  const hasRateMoraleDeps = hasLing || hasDusk || hasExtraRateDeps
+  const useSmallRateArr = !hasExtraRateDeps
+
+  // Only these indices are ever read from `morale` Map by computeRatesFast / buildRiicGlobalContext / evaluateOperators.
+  const dynamicMoraleIndexSet = new Set<number>()
+  if (hasTotter) dynamicMoraleIndexSet.add(totterIdx)
+  if (hasLing) dynamicMoraleIndexSet.add(lingIdx)
+  if (hasDusk) dynamicMoraleIndexSet.add(duskIdx)
+  for (let i = 0; i < gladiiaDormAbyssalIndices.length; i++) dynamicMoraleIndexSet.add(gladiiaDormAbyssalIndices[i]!)
+  for (let i = 0; i < recycleOverlapIndices.length; i++) dynamicMoraleIndexSet.add(recycleOverlapIndices[i]!)
+  const dynamicMoraleIndices = new Int32Array(dynamicMoraleIndexSet)
+  const dynamicMoraleIds = Array.from(dynamicMoraleIndices, (idx) => pIds[idx]!)
+  const dynamicMoraleCount = dynamicMoraleIndices.length
+
+  // Pre-detect per-room cross-room efficiency dependencies, global-context relevance, fireworks relevance, and Totter candidacy
+  const roomHasCrossRoomDep = new Uint8Array(roomCount)
+  const roomHasTotter = new Uint8Array(roomCount)
+  const roomIsGlobalRelevant = new Uint8Array(roomCount)
+  const roomIsFireworksRelevant = new Uint8Array(roomCount)
+  const roomSlotBounds = roster.roomSlotBounds
+  for (let r = 0; r < roomCount; r++) {
+    const b = roomSlotBounds[r]!
+    if (b[1] - b[0] > 3) roomHasCrossRoomDep[r] = 1
+  }
+  const controlCandidateSet = new Set<string>()
+  for (let i = 0; i < participants.length; i++) {
+    if (participants[i]!.roomType === 'control') controlCandidateSet.add(participants[i]!.operatorId)
+  }
+  const roomIndexById = new Map<string, number>()
+  for (let i = 0; i < roomCount; i++) roomIndexById.set(configRooms[i]!.id, i)
+  for (let i = 0; i < participants.length; i++) {
+    const p = participants[i]!
+    const ri = roomIndexById.get(p.roomId)
+    if (ri === undefined) continue
+    const id = p.operatorId
+    if (id === 'char_4062_totter') roomHasTotter[ri] = 1
+    if (alwaysPresentIds.has(id) || controlCandidateSet.has(id)) {
+      roomIsGlobalRelevant[ri] = 1
+      roomIsFireworksRelevant[ri] = 1
+    }
+    const op = operatorFor(config, id)
+    if (op === undefined) continue
+    if (
+      GLOBAL_SCALAR_OP_IDS.has(id) ||
+      WORK_PLATFORM_ID_SET.has(id) ||
+      isFaction(op, 'sui') ||
+      isFaction(op, 'elite') ||
+      hasRiicTag(op, 'durin') ||
+      hasRiicTag(op, 'workPlatform')
+    ) {
+      roomIsGlobalRelevant[ri] = 1
+    }
+    if (isFaction(op, 'sui') || id === 'char_455_nothin') {
+      roomIsFireworksRelevant[ri] = 1
+    }
+    if (roomHasCrossRoomDep[ri] === 1) continue
+    if (p.roomType === 'manufacture') {
+      if (op.name === '野鬃' || (hasGladiia && isFaction(op, 'abyssal'))) {
+        roomHasCrossRoomDep[ri] = 1
+        continue
+      }
+    }
+    const skills = op.skills
+    for (let j = 0; j < skills.length; j++) {
+      if (CROSS_ROOM_EVAL_BUFFS.has(skills[j]!.buffId)) {
+        roomHasCrossRoomDep[ri] = 1
+        break
+      }
+    }
+  }
+  let anyRoomHasCrossRoomDep = false
+  const globalRelevantList: number[] = []
+  const fireworksRelevantList: number[] = []
+  for (let r = 0; r < roomCount; r++) {
+    if (roomHasCrossRoomDep[r] === 1) anyRoomHasCrossRoomDep = true
+    if (roomIsGlobalRelevant[r] === 1) globalRelevantList.push(r)
+    if (roomIsFireworksRelevant[r] === 1) fireworksRelevantList.push(r)
+  }
+
+  const getMorale = () => morale
+  const canEnterFull = (id: string): boolean => {
+    const idx = idToIndex.get(id)
+    return idx !== undefined && moraleArr[idx]! >= 24 - 1e-8
   }
   const applyDepartures = (triggerIds: Set<string>, time: number) => {
-    const departures = new Set(
-      [...groupSchedule.expandDepartures(triggerIds)]
-        .filter((id) => leavesAtZeroMorale(id, config)),
-    )
-    for (const transition of roster.depart(
-      departures,
-      (id) => (morale.get(id) ?? 0) >= 24 - 1e-8,
-    )) {
-      if (triggerIds.has(transition.operatorId)) exhaustedAt.set(transition.operatorId, time)
-      leftAt.set(transition.operatorId, time)
-      leaveReason.set(
-        transition.operatorId,
-        triggerIds.has(transition.operatorId) ? 'morale-exhausted' : 'group-sync',
-      )
-      if (transition.replacementOperatorId) {
-        const replacementName = OPERATOR_MAP.get(transition.replacementOperatorId)?.name ?? transition.replacementOperatorId
-        const operatorName = OPERATOR_MAP.get(transition.operatorId)?.name ?? transition.operatorId
-        if (
-          time >= warmupHours &&
-          (roomShiftDetails[transition.roomId]?.length ?? 0) < 12
-        ) {
-          roomShiftDetails[transition.roomId]?.push(
-            `${operatorName} → ${replacementName}：统计期第 ${(time - warmupHours).toFixed(1)} 小时交接`,
-          )
+    let departures: Set<string>
+    if (hasGroups) {
+      departures = new Set<string>()
+      for (const id of groupSchedule.expandDepartures(triggerIds)) {
+        const idx = idToIndex.get(id)
+        if (idx !== undefined ? leavesAtZeroArr[idx] === 1 : leavesAtZeroMorale(id, config)) {
+          departures.add(id)
         }
-        if ((morale.get(transition.replacementOperatorId) ?? 0) > 0) {
-          startedAt.set(transition.replacementOperatorId, time)
+      }
+    } else {
+      departures = triggerIds
+    }
+    const transitions = roster.depart(departures, canEnterFull)
+    for (let i = 0; i < transitions.length; i++) {
+      const transition = transitions[i]!
+      const opIdx = idToIndex.get(transition.operatorId)
+      const isTrigger = triggerIds.has(transition.operatorId)
+      if (opIdx !== undefined) {
+        if (isTrigger) exhaustedAtArr[opIdx] = time
+        leftAtArr[opIdx] = time
+        leaveReasonArr[opIdx] = isTrigger ? 1 : 2
+      }
+      if (transition.replacementOperatorId) {
+        if (time >= warmupHours) {
+          const detailsList = roomShiftDetails[transition.roomId]
+          if (detailsList !== undefined && detailsList.length < 12) {
+            const replacementName = OPERATOR_MAP.get(transition.replacementOperatorId)?.name ?? transition.replacementOperatorId
+            const operatorName = OPERATOR_MAP.get(transition.operatorId)?.name ?? transition.operatorId
+            detailsList.push(
+              `${operatorName} → ${replacementName}：统计期第 ${(time - warmupHours).toFixed(1)} 小时交接`,
+            )
+          }
+        }
+        const repIdx = idToIndex.get(transition.replacementOperatorId)
+        if (repIdx !== undefined && moraleArr[repIdx]! > 0) {
+          startedAtArr[repIdx] = time
         }
       }
     }
   }
 
+  // Per-occupancyKey slot index cache & evaluation context
+  const useIntOccKey = roster.occupancyIntKey() >= 0
+  const occCacheByIntKey = useIntOccKey ? new Map<number, OccSlotCache>() : null
+  const occCacheByStrKey = useIntOccKey ? null : new Map<string, OccSlotCache>()
+  const evalCtx: SimEvalContext = {
+    roomCount,
+    roomHasCrossRoomDep,
+    anyRoomHasCrossRoomDep,
+    globalRelevantRooms: new Int32Array(globalRelevantList),
+    fireworksRelevantRooms: new Int32Array(fireworksRelevantList),
+    roomHasTotter,
+    perRoomEffCaches: Array.from({ length: roomCount }, () => new Map<number, number>()),
+    globalContextCache: new Map<string, GlobalContextCacheEntry>(),
+    fireworksCache: new Map<string, number>(),
+    sigIds: new Map<string, number>(),
+    idToIndex,
+    moraleArr,
+    alwaysPresentIds,
+    morale,
+    dynamicMoraleIndices,
+    dynamicMoraleIds,
+  }
+  const useSmallEffArr = useSmallRateArr && !hasTotter
+  let lastOccVersion = -1
+  let lastOcc: OccSlotCache | null = null
+
+  // Initial zero-morale departures at t = 0
   while (true) {
-    const zeroIds = new Set<string>()
-    for (const id of roster.activeOperatorIds()) {
-      if (leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-9) zeroIds.add(id)
+    const activeList = roster.activeOperatorList()
+    let zeroIds: Set<string> | null = null
+    for (let i = 0; i < activeList.length; i++) {
+      const id = activeList[i]!
+      const idx = idToIndex.get(id)!
+      if (leavesAtZeroArr[idx] === 1 && moraleArr[idx]! <= 1e-9) {
+        if (zeroIds === null) zeroIds = new Set<string>()
+        zeroIds.add(id)
+      }
     }
-    if (!zeroIds.size) break
+    if (zeroIds === null) break
     applyDepartures(zeroIds, 0)
   }
 
   while (elapsed < totalHours - 1e-9) {
-    roster.fillVacancies((id) => (morale.get(id) ?? 0) >= 24 - 1e-8)
-    const runtimeConfig = roster.currentConfig()
-    const currentActiveIds = activeIds()
-    let needsDetails = false
-    for (const id of currentActiveIds) {
-      if (!firstRates.has(id)) {
-        needsDetails = true
-        break
+    if (roster.hasVacancies()) roster.fillVacancies(canEnterFull)
+
+    const v = roster.version()
+    let occ: OccSlotCache
+    if (v === lastOccVersion && lastOcc !== null) {
+      occ = lastOcc
+    } else {
+      let cached: OccSlotCache | undefined
+      if (useIntOccKey) {
+        const ik = roster.occupancyIntKey()
+        cached = occCacheByIntKey!.get(ik)
+        if (cached === undefined) {
+          cached = buildOccSlotCache(roster, idToIndex, roomCount)
+          occCacheByIntKey!.set(ik, cached)
+        }
+      } else {
+        const sk = roster.occupancyKey()
+        cached = occCacheByStrKey!.get(sk)
+        if (cached === undefined) {
+          cached = buildOccSlotCache(roster, idToIndex, roomCount)
+          occCacheByStrKey!.set(sk, cached)
+        }
+      }
+      lastOccVersion = v
+      lastOcc = cached
+      occ = cached
+    }
+
+    const aIdx = occ.activeIndices
+    const aLen = aIdx.length
+
+    // Fast active zero-morale signature
+    let zeroMask = 0
+    let zeroExtra = ''
+    for (let i = 0; i < aLen; i++) {
+      if (moraleArr[aIdx[i]!]! <= 0) {
+        if (i < 31) zeroMask |= (1 << i)
+        else zeroExtra += ',' + i
       }
     }
-    let rates: Record<string, number>
-    if (needsDetails) {
-      const all = assignments(runtimeConfig)
-      const snapshot = computeRates(runtimeConfig, all, currentActiveIds, getMorale, true)
-      recordSnapshot(snapshot, currentActiveIds)
-      rates = snapshot.rates
+
+    let activeEntry: ActiveStateEntry | undefined
+    if (zeroExtra === '' && zeroMask === occ.lastZeroMask && occ.lastActiveEntry !== null) {
+      activeEntry = occ.lastActiveEntry
+    } else if (zeroExtra === '') {
+      activeEntry = occ.activeByZeroMask?.get(zeroMask)
+      if (activeEntry === undefined) {
+        activeEntry = createActiveStateEntry(roster, aIdx, moraleArr, alwaysPresentIds, idToIndex, useSmallRateArr, hasTotter)
+        if (occ.activeByZeroMask === null) occ.activeByZeroMask = new Map<number, ActiveStateEntry>()
+        occ.activeByZeroMask.set(zeroMask, activeEntry)
+      }
+      occ.lastZeroMask = zeroMask
+      occ.lastActiveEntry = activeEntry
     } else {
-      rates = computeRatesFast(runtimeConfig, currentActiveIds, morale)
+      const zKey = `${zeroMask}${zeroExtra}`
+      activeEntry = occ.activeByZeroExtra?.get(zKey)
+      if (activeEntry === undefined) {
+        activeEntry = createActiveStateEntry(roster, aIdx, moraleArr, alwaysPresentIds, idToIndex, useSmallRateArr, hasTotter)
+        if (occ.activeByZeroExtra === null) occ.activeByZeroExtra = new Map<string, ActiveStateEntry>()
+        occ.activeByZeroExtra.set(zKey, activeEntry)
+      }
     }
-    if (nudgeBoundaryCrossings(morale, rates)) {
-      rates = computeRatesFast(runtimeConfig, currentActiveIds, morale)
+
+    let rBits = 0
+    if (hasRateMoraleDeps) {
+      if (hasLing && moraleArr[lingIdx]! > 12) rBits |= 1
+      if (hasDusk && moraleArr[duskIdx]! <= 12) rBits |= 2
+      if (hasExtraRateDeps) {
+        let shift = 2
+        for (let i = 0; i < gladiiaDormAbyssalIndices.length; i++) {
+          if (moraleArr[gladiiaDormAbyssalIndices[i]!]! >= 24 - 1e-8) rBits |= (1 << shift)
+          shift++
+        }
+        for (let i = 0; i < recycleOverlapIndices.length; i++) {
+          if (moraleArr[recycleOverlapIndices[i]!]! > 0) rBits |= (1 << shift)
+          shift++
+        }
+      }
     }
-    let duration = Math.min(totalHours - elapsed, nextBoundaryDuration(morale, rates))
-    for (const id of currentActiveIds) {
-      if (!morale.has(id)) continue
-      const rate = rates[id] ?? 1
-      if (rate > 0) duration = Math.min(duration, (morale.get(id) ?? 0) / rate)
+
+    let rateEntry: RateCacheEntry | undefined = useSmallRateArr
+      ? activeEntry.ratesArr![rBits]
+      : activeEntry.ratesMap!.get(rBits)
+    let dynamicSyncedThisStep = false
+
+    if (!activeEntry.detailsRecorded) {
+      let needsDetails = false
+      for (const id of activeEntry.set) {
+        if (!firstRates.has(id)) {
+          needsDetails = true
+          break
+        }
+      }
+      if (needsDetails) {
+        for (let i = 0; i < pCount; i++) morale.set(pIds[i]!, moraleArr[i]!)
+        dynamicSyncedThisStep = true
+        const runtimeConfig = roster.currentConfig()
+        const all = assignments(runtimeConfig)
+        const snapshot = computeRates(runtimeConfig, all, activeEntry.set, getMorale, true)
+        for (const id of activeEntry.set) {
+          if (firstRates.has(id)) continue
+          firstRates.set(id, snapshot.rates[id] ?? 0)
+          firstDetails.set(id, [...(snapshot.details[id] ?? [])])
+        }
+        rateEntry = buildRateEntry(snapshot.rates, activeEntry.moraleIndices, pIds)
+        if (useSmallRateArr) activeEntry.ratesArr![rBits] = rateEntry
+        else activeEntry.ratesMap!.set(rBits, rateEntry)
+      }
+      activeEntry.detailsRecorded = true
+    }
+
+    if (rateEntry === undefined) {
+      if (!dynamicSyncedThisStep && dynamicMoraleCount > 0) {
+        syncDynamicMorale(evalCtx)
+        dynamicSyncedThisStep = true
+      }
+      const runtimeConfig = roster.currentConfig()
+      const fw = hasFireworksRateConsumer
+        ? resolveCachedFireworks(evalCtx, runtimeConfig, occ, activeEntry, zeroMask, zeroExtra, rBits)
+        : undefined
+      const computed = computeRatesFast(runtimeConfig, activeEntry.set, morale, fw)
+      rateEntry = buildRateEntry(computed, activeEntry.moraleIndices, pIds)
+      if (useSmallRateArr) activeEntry.ratesArr![rBits] = rateEntry
+      else activeEntry.ratesMap!.set(rBits, rateEntry)
+    }
+
+    if (hasBoundaryOps && nudgeBoundaryCrossingsArr(moraleArr, activeBoundaryOps, rateEntry.rates)) {
+      rBits = 0
+      if (hasRateMoraleDeps) {
+        if (hasLing && moraleArr[lingIdx]! > 12) rBits |= 1
+        if (hasDusk && moraleArr[duskIdx]! <= 12) rBits |= 2
+        if (hasExtraRateDeps) {
+          let shift = 2
+          for (let i = 0; i < gladiiaDormAbyssalIndices.length; i++) {
+            if (moraleArr[gladiiaDormAbyssalIndices[i]!]! >= 24 - 1e-8) rBits |= (1 << shift)
+            shift++
+          }
+          for (let i = 0; i < recycleOverlapIndices.length; i++) {
+            if (moraleArr[recycleOverlapIndices[i]!]! > 0) rBits |= (1 << shift)
+            shift++
+          }
+        }
+      }
+      dynamicSyncedThisStep = false
+      const cachedAfterNudge = useSmallRateArr
+        ? activeEntry.ratesArr![rBits]
+        : activeEntry.ratesMap!.get(rBits)
+      if (cachedAfterNudge !== undefined) {
+        rateEntry = cachedAfterNudge
+      } else {
+        syncDynamicMorale(evalCtx)
+        dynamicSyncedThisStep = true
+        const runtimeConfig = roster.currentConfig()
+        const fw = hasFireworksRateConsumer
+          ? resolveCachedFireworks(evalCtx, runtimeConfig, occ, activeEntry, zeroMask, zeroExtra, rBits)
+          : undefined
+        const computed = computeRatesFast(runtimeConfig, activeEntry.set, morale, fw)
+        rateEntry = buildRateEntry(computed, activeEntry.moraleIndices, pIds)
+        if (useSmallRateArr) activeEntry.ratesArr![rBits] = rateEntry
+        else activeEntry.ratesMap!.set(rBits, rateEntry)
+      }
+    }
+
+    let duration = totalHours - elapsed
+    if (hasBoundaryOps) {
+      const bd = nextBoundaryDurationArr(moraleArr, activeBoundaryOps, rateEntry.rates)
+      if (bd < duration) duration = bd
+    }
+    const mIndices = activeEntry.moraleIndices
+    const mLen = mIndices.length
+    const mRates = rateEntry.moraleRates
+    for (let i = 0; i < mLen; i++) {
+      const rate = mRates[i]!
+      if (rate > 0) {
+        const d = moraleArr[mIndices[i]!]! / rate
+        if (d < duration) duration = d
+      }
     }
     if (roster.hasVacancies() && recoveryPerHour > 0) {
-      for (const id of roster.inactiveOperatorIds()) {
-        const remaining = 24 - (morale.get(id) ?? 0)
-        if (remaining > 1e-8) duration = Math.min(duration, remaining / recoveryPerHour)
+      const inact = occ.inactiveIndices
+      for (let i = 0; i < inact.length; i++) {
+        const remaining = 24 - moraleArr[inact[i]!]!
+        if (remaining > 1e-8) {
+          const d = remaining / recoveryPerHour
+          if (d < duration) duration = d
+        }
       }
     }
     if (!Number.isFinite(duration)) duration = totalHours - elapsed
     if (duration <= 1e-9) {
-      const zeroIds = new Set<string>()
-      for (const id of roster.activeOperatorIds()) {
-        if (leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-9) zeroIds.add(id)
+      let zeroIds: Set<string> | null = null
+      for (let i = 0; i < aLen; i++) {
+        const idx = aIdx[i]!
+        if (leavesAtZeroArr[idx] === 1 && moraleArr[idx]! <= 1e-9) {
+          if (zeroIds === null) zeroIds = new Set<string>()
+          zeroIds.add(pIds[idx]!)
+        }
       }
-      if (zeroIds.size) applyDepartures(zeroIds, elapsed)
+      if (zeroIds !== null) applyDepartures(zeroIds, elapsed)
       else break
       continue
     }
@@ -1685,44 +2498,81 @@ export function simulateMorale(
       Math.min(elapsed + duration, totalHours) - Math.max(elapsed, warmupHours),
     )
     if (measuredDuration > 0) {
-      const globalContext = buildRiicGlobalContext(runtimeConfig, currentActiveIds, morale)
-      let powerSum = 0
-      const rooms = runtimeConfig.rooms
-      for (let i = 0; i < rooms.length; i++) {
-        const room = rooms[i]!
-        const eff = evaluateOperators(room, runtimeConfig, currentActiveIds, morale, globalContext, undefined, NO_DETAILS_OPT).efficiencyPercent
-        efficiencyTotals[room.id] = (efficiencyTotals[room.id] ?? 0) + eff * measuredDuration
-        if (room.type === 'power') {
-          powerSum = powerSum + eff - 100
-        }
+      let totterBand = 0
+      let effIdx = rBits
+      if (hasTotter) {
+        const m = moraleArr[totterIdx]!
+        const gap = m >= 24 ? 0 : 24 - m
+        totterBand = (Math.floor(gap / 4) << 1) | (gap > 12 ? 1 : 0)
+        effIdx = (rBits << 4) | totterBand
       }
-      powerBonusTotal += powerSum * measuredDuration
+      let effEntry = useSmallEffArr
+        ? activeEntry.effArr![effIdx]
+        : activeEntry.effMap!.get(effIdx)
+
+      if (effEntry === undefined) {
+        effEntry = resolveEffCacheMiss(
+          evalCtx,
+          roster,
+          occ,
+          activeEntry,
+          zeroMask,
+          zeroExtra,
+          rBits,
+          totterBand,
+          useSmallRateArr,
+          hasTotter,
+          dynamicSyncedThisStep,
+        )
+        if (useSmallEffArr) activeEntry.effArr![effIdx] = effEntry
+        else activeEntry.effMap!.set(effIdx, effEntry)
+      }
+      const roomEffs = effEntry.roomEffs
+      for (let i = 0; i < roomCount; i++) {
+        efficiencyTotalsArr[i]! += roomEffs[i]! * measuredDuration
+      }
+      powerBonusTotal += effEntry.powerSum * measuredDuration
     }
 
-    for (const id of currentActiveIds) {
-      if (!morale.has(id)) continue
-      const rate = rates[id] ?? 1
-      morale.set(id, Math.max(0, Math.min(24, (morale.get(id) ?? 0) - rate * duration)))
+    for (let i = 0; i < mLen; i++) {
+      const idx = mIndices[i]!
+      const next = moraleArr[idx]! - mRates[i]! * duration
+      moraleArr[idx] = next <= 0 ? 0 : next >= 24 ? 24 : next
     }
-    for (const id of roster.inactiveOperatorIds()) {
-      morale.set(id, Math.min(24, (morale.get(id) ?? 0) + recoveryPerHour * duration))
+    const inact = occ.inactiveIndices
+    const inactLen = inact.length
+    if (inactLen > 0) {
+      const rec = recoveryPerHour * duration
+      for (let i = 0; i < inactLen; i++) {
+        const idx = inact[i]!
+        const next = moraleArr[idx]! + rec
+        moraleArr[idx] = next >= 24 ? 24 : next
+      }
     }
     elapsed += duration
-    const zeroIds = new Set<string>()
-    for (const id of roster.activeOperatorIds()) {
-      if (leavesAtZeroMorale(id, config) && (morale.get(id) ?? 0) <= 1e-8) zeroIds.add(id)
+    let zeroIds: Set<string> | null = null
+    for (let i = 0; i < aLen; i++) {
+      const idx = aIdx[i]!
+      if (leavesAtZeroArr[idx] === 1 && moraleArr[idx]! <= 1e-8) {
+        if (zeroIds === null) zeroIds = new Set<string>()
+        zeroIds.add(pIds[idx]!)
+      }
     }
-    if (zeroIds.size) applyDepartures(zeroIds, elapsed)
+    if (zeroIds !== null) applyDepartures(zeroIds, elapsed)
+  }
+
+  const averageEfficiencyPercent: Record<string, number> = {}
+  for (let i = 0; i < roomCount; i++) {
+    averageEfficiencyPercent[configRooms[i]!.id] = efficiencyTotalsArr[i]! / sampleHours
   }
 
   return {
-    averageEfficiencyPercent: Object.fromEntries(
-      Object.entries(efficiencyTotals).map(([roomId, total]) => [roomId, total / sampleHours]),
-    ),
+    averageEfficiencyPercent,
     averagePowerBonusPercent: powerBonusTotal / sampleHours,
     roomShiftDetails,
-    operators: roster.participants.map((participant) => {
+    operators: participants.map((participant) => {
       const id = participant.operatorId
+      const idx = idToIndex.get(id)
       const group = participant.role === 'primary' ? groupSchedule.groupByOperator.get(id) : undefined
       const details = [...(firstDetails.get(id) ?? [])]
       if (participant.role === 'backup' && participant.replacesOperatorId) {
@@ -1730,19 +2580,23 @@ export function simulateMorale(
         details.unshift(`替补关系：接替 ${primaryName} 离开后的 ${participant.roomId} 工位`)
       }
       if (group) details.unshift(`组合「${group.name}」：预测起点同步进驻，任一成员耗尽时全组离开`)
+      const ex = idx !== undefined ? exhaustedAtArr[idx]! : -1
+      const lf = idx !== undefined ? leftAtArr[idx]! : -1
+      const lr = idx !== undefined ? leaveReasonArr[idx]! : 0
+      const st = idx !== undefined ? startedAtArr[idx]! : -1
       return {
         operatorId: id,
         operatorName: OPERATOR_MAP.get(id)?.name ?? id,
         roomId: participant.roomId,
         role: participant.role,
         replacesOperatorId: participant.replacesOperatorId,
-        startedAt: startedAt.get(id) ?? null,
+        startedAt: st >= 0 ? st : null,
         initial: initialMorale.get(id) ?? 24,
-        ending: morale.get(id) ?? 0,
+        ending: idx !== undefined ? moraleArr[idx]! : 0,
         initialConsumptionPerHour: firstRates.get(id) ?? 0,
-        exhaustedAt: exhaustedAt.get(id) ?? null,
-        leftAt: leftAt.get(id) ?? null,
-        leaveReason: leaveReason.get(id) ?? null,
+        exhaustedAt: ex >= 0 ? ex : null,
+        leftAt: lf >= 0 ? lf : null,
+        leaveReason: lr === 1 ? 'morale-exhausted' : lr === 2 ? 'group-sync' : null,
         groupName: group?.name ?? null,
         details,
       }

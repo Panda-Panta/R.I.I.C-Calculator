@@ -489,6 +489,30 @@ it('ignores cancelled callbacks after weights change and a new generation starts
   expect(store.workspace.name).toBe('current')
 })
 
+it.each([undefined, false, 'false', 'true', 1, null, {}])('omits fastScreening from worker options when preference is %j', value => {
+  const incoming = { ...config }
+  if (value !== undefined) Reflect.set(incoming, 'fastScreening', value)
+  api.handleConfirmSmartRosterConfig(incoming)
+  const options = workers[0]!.postMessage.mock.calls[0]![0].options
+  expect(options).not.toHaveProperty('fastScreening')
+  const report = completed(workers[0]!.postMessage.mock.calls[0]![0].base)
+  deliver(workers[0]!.onmessage!, report)
+  expect(session.calculationStatus.value).toBe('当前显示本次排班验证产出（预热 6 小时，采样 24 小时）。点击「计算产出」可按收益设置独立计算并生成时间轴。')
+})
+
+it('forwards explicit fastScreening to worker options and notes exact recalculation in status', () => {
+  const incoming = { ...config, fastScreening: true }
+  const original = structuredClone(incoming)
+  api.handleConfirmSmartRosterConfig(incoming)
+  expect(workers[0]!.postMessage.mock.calls[0]![0].options.fastScreening).toBe(true)
+  expect(incoming).toEqual(original)
+  const report = completed(workers[0]!.postMessage.mock.calls[0]![0].base)
+  deliver(workers[0]!.onmessage!, report)
+  expect(session.calculationStatus.value).toContain('本次排班验证产出')
+  expect(session.calculationStatus.value).toContain('高速粗排筛选')
+  expect(session.calculationStatus.value).toContain('点击「计算产出」')
+})
+
 it('ignores a captured generation callback after unmounting', () => {
   api.handleConfirmSmartRosterConfig(config)
   const callback = workers[0]!.onmessage!, stale = completed(workers[0]!.postMessage.mock.calls[0]![0].base)

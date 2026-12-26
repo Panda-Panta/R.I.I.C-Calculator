@@ -98,6 +98,7 @@ export function createActiveMoraleDerivatives(
   work: Readonly<Record<string, number>>,
   recovery: Readonly<Record<string, number>>,
   moraleKeys?: readonly string[],
+  skipUnsnappedScan = false,
 ): Record<string, number> {
   const positions = s.config.positions
   const bedsList = s.config.beds
@@ -105,31 +106,25 @@ export function createActiveMoraleDerivatives(
   const bedOccupants = s.bedOccupants
   const fiaId = s.config.fiammetta?.operatorId
   const morale = s.morale
-  placedRatesScratch.clear()
-  for (let i = 0; i < bedsList.length; i++) {
-    const bed = bedsList[i]!
-    const id = bedOccupants[bed.id] ?? occupants[bed.id]
-    if (id && !placedRatesScratch.has(id)) {
-      placedRatesScratch.set(id, id === fiaId ? 2 : (recovery[id] ?? 0))
-    }
-  }
-  for (let i = 0; i < positions.length; i++) {
-    const p = positions[i]!
-    const id = occupants[p.id] ?? (p.dormitory ? bedOccupants[p.id] : undefined)
-    if (id && !placedRatesScratch.has(id)) {
-      placedRatesScratch.set(id, p.dormitory ? (id === fiaId ? 2 : (recovery[id] ?? 0)) : -(work[id] ?? 0))
-    }
-  }
-  const derivatives: Record<string, number> = {}
+  const derivatives: Record<string, number> = Object.create(null)
   const activeIds: string[] = []
   const activeRates: number[] = []
   const unsnappedZeroIds: string[] = []
-  for (const [id, rate] of placedRatesScratch) {
+  let hasMissingSeen = false
+  for (let i = 0; i < bedsList.length; i++) {
+    const bed = bedsList[i]!
+    const id = bedOccupants[bed.id] ?? occupants[bed.id]
+    if (!id || derivatives[id] !== undefined || (hasMissingSeen && seenOperatorsScratch.has(id))) continue
     const m = morale[id]
-    if (m === undefined) continue
+    if (m === undefined) {
+      if (!hasMissingSeen) { seenOperatorsScratch.clear(); hasMissingSeen = true }
+      seenOperatorsScratch.add(id)
+      continue
+    }
+    const rate = id === fiaId ? 2 : (recovery[id] ?? 0)
     if (rate !== 0) {
       if (!Number.isFinite(rate)) {
-        placedRatesScratch.clear()
+        if (hasMissingSeen) seenOperatorsScratch.clear()
         throw new Error(`Non-finite morale rate: ${id}`)
       }
       derivatives[id] = rate
@@ -137,30 +132,58 @@ export function createActiveMoraleDerivatives(
       activeRates.push(rate)
     } else {
       derivatives[id] = 0
-      if (!(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
+      if (!skipUnsnappedScan && !(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
         unsnappedZeroIds.push(id)
       }
     }
   }
-  if (moraleKeys !== undefined) {
-    for (let i = 0; i < moraleKeys.length; i++) {
-      const id = moraleKeys[i]!
-      if (placedRatesScratch.has(id)) continue
-      const m = morale[id]!
-      if (!(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
-        unsnappedZeroIds.push(id)
-      }
+  for (let i = 0; i < positions.length; i++) {
+    const p = positions[i]!
+    const id = occupants[p.id] ?? (p.dormitory ? bedOccupants[p.id] : undefined)
+    if (!id || derivatives[id] !== undefined || (hasMissingSeen && seenOperatorsScratch.has(id))) continue
+    const m = morale[id]
+    if (m === undefined) {
+      if (!hasMissingSeen) { seenOperatorsScratch.clear(); hasMissingSeen = true }
+      seenOperatorsScratch.add(id)
+      continue
     }
-  } else {
-    for (const id in morale) {
-      if (placedRatesScratch.has(id)) continue
-      const m = morale[id]!
-      if (!(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
+    const rate = p.dormitory ? (id === fiaId ? 2 : (recovery[id] ?? 0)) : -(work[id] ?? 0)
+    if (rate !== 0) {
+      if (!Number.isFinite(rate)) {
+        if (hasMissingSeen) seenOperatorsScratch.clear()
+        throw new Error(`Non-finite morale rate: ${id}`)
+      }
+      derivatives[id] = rate
+      activeIds.push(id)
+      activeRates.push(rate)
+    } else {
+      derivatives[id] = 0
+      if (!skipUnsnappedScan && !(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
         unsnappedZeroIds.push(id)
       }
     }
   }
-  placedRatesScratch.clear()
+  if (!skipUnsnappedScan) {
+    if (moraleKeys !== undefined) {
+      for (let i = 0; i < moraleKeys.length; i++) {
+        const id = moraleKeys[i]!
+        if (derivatives[id] !== undefined || (hasMissingSeen && seenOperatorsScratch.has(id))) continue
+        const m = morale[id]!
+        if (!(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
+          unsnappedZeroIds.push(id)
+        }
+      }
+    } else {
+      for (const id in morale) {
+        if (derivatives[id] !== undefined || (hasMissingSeen && seenOperatorsScratch.has(id))) continue
+        const m = morale[id]!
+        if (!(m === 0 || m === 24 || (m > MORALE_EPSILON && m < 24 - MORALE_EPSILON))) {
+          unsnappedZeroIds.push(id)
+        }
+      }
+    }
+  }
+  if (hasMissingSeen) seenOperatorsScratch.clear()
   activeMoraleRatesCache.set(derivatives, { ids: activeIds, rates: activeRates, unsnappedZeroIds })
   return derivatives
 }
@@ -527,6 +550,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
       }
       if (staticThresholds !== undefined && staticMonotonic) {
         const stLen = staticThresholds.length
+        let hasFiniteNext = Number.isFinite(next)
         for (let i = 0; i < len; i++) {
           const id = ids[i]!
           const m = morale[id]!
@@ -534,14 +558,14 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
           const u = upperLimits[i]!
           if (rate < 0) {
             let hitBelow = -Infinity
-            let reachLo = Number.isFinite(next) ? m + rate * next - 1e-12 : -Infinity
+            let reachLo = hasFiniteNext ? m + rate * next - 1e-12 : -Infinity
             for (let j = stLen - 1; j >= 0; j--) {
               const th = staticThresholds[j]!
               if (m > th) {
                 if (th < reachLo) break
                 const t = (th - m) / rate
                 if (t > MORALE_EPSILON) {
-                  if (t < next) { next = t; reachLo = m + rate * next - 1e-12 }
+                  if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
                   hitBelow = th
                   break
                 }
@@ -551,7 +575,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
               if (m > u && u > hitBelow && u >= reachLo) {
                 const t = (u - m) / rate
                 if (t > MORALE_EPSILON) {
-                  if (t < next) { next = t; reachLo = m + rate * next - 1e-12 }
+                  if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
                   hitBelow = u
                 }
               }
@@ -566,7 +590,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
                   if (m > st && st > hitBelow && st >= reachLo) {
                     const t = (st - m) / rate
                     if (t > MORALE_EPSILON) {
-                      if (t < next) { next = t; reachLo = m + rate * next - 1e-12 }
+                      if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
                       hitBelow = st
                     }
                   }
@@ -576,7 +600,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
                 if (m > st && st > hitBelow && st >= reachLo) {
                   const t = (st - m) / rate
                   if (t > MORALE_EPSILON) {
-                    if (t < next) { next = t; reachLo = m + rate * next - 1e-12 }
+                    if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
                     hitBelow = st
                   }
                 }
@@ -585,24 +609,24 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
             if (fiaLen > 0 && fiaFlags![i] === 1 && m > fiaThreshold && fiaThreshold > hitBelow && fiaThreshold >= reachLo) {
               const t = (fiaThreshold - m) / rate
               if (t > MORALE_EPSILON) {
-                if (t < next) { next = t; reachLo = m + rate * next - 1e-12 }
+                if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
                 hitBelow = fiaThreshold
               }
             }
             if (m > 0 && 0 > hitBelow && 0 >= reachLo) {
               const t = (0 - m) / rate
-              if (t > MORALE_EPSILON && t < next) next = t
+              if (t > MORALE_EPSILON && t < next) { next = t; hasFiniteNext = true }
             }
           } else {
             let hitAbove = Infinity
-            let reachHi = Number.isFinite(next) ? m + rate * next + 1e-12 : Infinity
+            let reachHi = hasFiniteNext ? m + rate * next + 1e-12 : Infinity
             for (let j = 0; j < stLen; j++) {
               const th = staticThresholds[j]!
               if (m < th) {
                 if (th > reachHi) break
                 const t = (th - m) / rate
                 if (t > MORALE_EPSILON) {
-                  if (t < next) { next = t; reachHi = m + rate * next + 1e-12 }
+                  if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
                   hitAbove = th
                   break
                 }
@@ -618,7 +642,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
                   if (m < st && st < hitAbove && st <= reachHi) {
                     const t = (st - m) / rate
                     if (t > MORALE_EPSILON) {
-                      if (t < next) { next = t; reachHi = m + rate * next + 1e-12 }
+                      if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
                       hitAbove = st
                     }
                   }
@@ -628,7 +652,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
                 if (m < st && st < hitAbove && st <= reachHi) {
                   const t = (st - m) / rate
                   if (t > MORALE_EPSILON) {
-                    if (t < next) { next = t; reachHi = m + rate * next + 1e-12 }
+                    if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
                     hitAbove = st
                   }
                 }
@@ -636,7 +660,7 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
               if (m < u && u < hitAbove && u <= reachHi) {
                 const t = (u - m) / rate
                 if (t > MORALE_EPSILON) {
-                  if (t < next) { next = t; reachHi = m + rate * next + 1e-12 }
+                  if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
                   hitAbove = u
                 }
               }
@@ -644,13 +668,145 @@ export function nextRosterMoraleEventHours(s: RuntimeState, rates: RuntimeRates,
             if (fiaLen > 0 && fiaFlags![i] === 1 && m < fiaThreshold && fiaThreshold < hitAbove && fiaThreshold <= reachHi) {
               const t = (fiaThreshold - m) / rate
               if (t > MORALE_EPSILON) {
-                if (t < next) { next = t; reachHi = m + rate * next + 1e-12 }
+                if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
                 hitAbove = fiaThreshold
               }
             }
             if (m < 24 && 24 < hitAbove && 24 <= reachHi) {
               const t = (24 - m) / rate
-              if (t > MORALE_EPSILON && t < next) next = t
+              if (t > MORALE_EPSILON && t < next) { next = t; hasFiniteNext = true }
+            }
+          }
+        }
+        return next
+      }
+      if (staticThresholds === undefined) {
+        let hasFiniteNext = Number.isFinite(next)
+        for (let i = 0; i < len; i++) {
+          const id = ids[i]!
+          const m = morale[id]!
+          const rate = rts[i]!
+          const u = upperLimits[i]!
+          const extra = getThresholds !== undefined ? getThresholds(id, s) : undefined
+          if (rate < 0) {
+            let hitBelow = -Infinity
+            let reachLo = hasFiniteNext ? m + rate * next - 1e-12 : -Infinity
+            if (extra !== undefined && extra.length > 0) {
+              for (let j = 0; j < extra.length; j++) {
+                const th = extra[j]!
+                if (m > th && th > hitBelow && th >= reachLo) {
+                  const t = (th - m) / rate
+                  if (t > MORALE_EPSILON) {
+                    if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
+                    hitBelow = th
+                  }
+                }
+              }
+            }
+            if (u === u) {
+              if (m > u && u > hitBelow && u >= reachLo) {
+                const t = (u - m) / rate
+                if (t > MORALE_EPSILON) {
+                  if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
+                  hitBelow = u
+                }
+              }
+              if (dynamicExhaustFlags[i] === 1) {
+                const base = shiftThresholds[i]!
+                if (base + 2 > hitBelow && base + 2 >= reachLo) {
+                  const p = primaries[i]!
+                  const wr = !p.dormitory && occupants[p.id] === id
+                    ? -rate
+                    : rates.workRate(p.primary, p.roomId, s)
+                  const st = base + Math.min(2, .25 + wr * .5)
+                  if (m > st && st > hitBelow && st >= reachLo) {
+                    const t = (st - m) / rate
+                    if (t > MORALE_EPSILON) {
+                      if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
+                      hitBelow = st
+                    }
+                  }
+                }
+              } else {
+                const st = shiftThresholds[i]!
+                if (m > st && st > hitBelow && st >= reachLo) {
+                  const t = (st - m) / rate
+                  if (t > MORALE_EPSILON) {
+                    if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
+                    hitBelow = st
+                  }
+                }
+              }
+            }
+            if (fiaLen > 0 && fiaFlags![i] === 1 && m > fiaThreshold && fiaThreshold > hitBelow && fiaThreshold >= reachLo) {
+              const t = (fiaThreshold - m) / rate
+              if (t > MORALE_EPSILON) {
+                if (t < next) { next = t; hasFiniteNext = true; reachLo = m + rate * next - 1e-12 }
+                hitBelow = fiaThreshold
+              }
+            }
+            if (m > 0 && 0 > hitBelow && 0 >= reachLo) {
+              const t = (0 - m) / rate
+              if (t > MORALE_EPSILON && t < next) { next = t; hasFiniteNext = true }
+            }
+          } else {
+            let hitAbove = Infinity
+            let reachHi = hasFiniteNext ? m + rate * next + 1e-12 : Infinity
+            if (extra !== undefined && extra.length > 0) {
+              for (let j = 0; j < extra.length; j++) {
+                const th = extra[j]!
+                if (m < th && th < hitAbove && th <= reachHi) {
+                  const t = (th - m) / rate
+                  if (t > MORALE_EPSILON) {
+                    if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
+                    hitAbove = th
+                  }
+                }
+              }
+            }
+            if (u === u) {
+              if (dynamicExhaustFlags[i] === 1) {
+                const base = shiftThresholds[i]!
+                if (m < base + 2) {
+                  const p = primaries[i]!
+                  const wr = rates.workRate(p.primary, p.roomId, s)
+                  const st = base + Math.min(2, .25 + wr * .5)
+                  if (m < st && st < hitAbove && st <= reachHi) {
+                    const t = (st - m) / rate
+                    if (t > MORALE_EPSILON) {
+                      if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
+                      hitAbove = st
+                    }
+                  }
+                }
+              } else {
+                const st = shiftThresholds[i]!
+                if (m < st && st < hitAbove && st <= reachHi) {
+                  const t = (st - m) / rate
+                  if (t > MORALE_EPSILON) {
+                    if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
+                    hitAbove = st
+                  }
+                }
+              }
+              if (m < u && u < hitAbove && u <= reachHi) {
+                const t = (u - m) / rate
+                if (t > MORALE_EPSILON) {
+                  if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
+                  hitAbove = u
+                }
+              }
+            }
+            if (fiaLen > 0 && fiaFlags![i] === 1 && m < fiaThreshold && fiaThreshold < hitAbove && fiaThreshold <= reachHi) {
+              const t = (fiaThreshold - m) / rate
+              if (t > MORALE_EPSILON) {
+                if (t < next) { next = t; hasFiniteNext = true; reachHi = m + rate * next + 1e-12 }
+                hitAbove = fiaThreshold
+              }
+            }
+            if (m < 24 && 24 < hitAbove && 24 <= reachHi) {
+              const t = (24 - m) / rate
+              if (t > MORALE_EPSILON && t < next) { next = t; hasFiniteNext = true }
             }
           }
         }

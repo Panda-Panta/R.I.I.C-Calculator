@@ -10,9 +10,18 @@ import { createPresencePlacementPlanner, type PresencePlacementStats } from './p
 
 function subsets<T>(items: readonly T[], maximum = items.length): T[][] {
   const result: T[][] = [[]]
-  for (const item of items) {
-    const next = result.filter(row => row.length < maximum).map(row => [...row, item])
-    result.push(...next)
+  if (maximum <= 0 || items.length === 0) return result
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const curLen = result.length
+    for (let j = 0; j < curLen; j++) {
+      const row = result[j]!
+      if (row.length < maximum) {
+        const copy = row.slice()
+        copy.push(item)
+        result.push(copy)
+      }
+    }
   }
   return result
 }
@@ -20,14 +29,40 @@ function subsets<T>(items: readonly T[], maximum = items.length): T[][] {
 interface AssignmentGroup { key: string; members: AtomicMember[]; distinct?: boolean }
 export function combinationAssignmentGroups(atom: AtomicUnit, core: AtomicMember[], optional: AtomicMember[]): AssignmentGroup[] {
   const groups = new Map<string, AssignmentGroup>()
-  for (const [index, member] of [...core, ...optional].entries()) {
-    const hunters = atom.id === 'abyssal_hunters' && member.roomType === 'manufacture' && index < core.length
+  const isAbyssal = atom.id === 'abyssal_hunters'
+  let manuHunterIdx = 0
+  const coreLen = core.length
+  const totalLen = coreLen + optional.length
+  for (let index = 0; index < totalLen; index++) {
+    const member = index < coreLen ? core[index]! : optional[index - coreLen]!
+    const hunters = isAbyssal && member.roomType === 'manufacture' && index < coreLen
     const separate = member.roomType === 'power'
-    const key = hunters ? `hunter:${Math.floor(core.filter(m => m.roomType === 'manufacture').findIndex(m => m.name === member.name) / 2)}` :
-      separate ? `${member.roomType}:${member.name}` : member.roomType
-    const group = groups.get(key) ?? { key, members: [], distinct: hunters || separate }
+    let key: string
+    if (hunters) {
+      let firstIdx = manuHunterIdx
+      for (let k = 0; k < index; k++) {
+        const prev = core[k]!
+        if (prev.roomType === 'manufacture' && prev.name === member.name) {
+          // Match core.filter(m => m.roomType === 'manufacture').findIndex(m => m.name === member.name)
+          let c = 0
+          for (let q = 0; q < k; q++) if (core[q]!.roomType === 'manufacture') c++
+          firstIdx = c
+          break
+        }
+      }
+      key = `hunter:${firstIdx >> 1}`
+      manuHunterIdx++
+    } else if (separate) {
+      key = `${member.roomType}:${member.name}`
+    } else {
+      key = member.roomType
+    }
+    let group = groups.get(key)
+    if (group === undefined) {
+      group = { key, members: [], distinct: hunters || separate }
+      groups.set(key, group)
+    }
     group.members.push(member)
-    groups.set(key, group)
   }
   return [...groups.values()]
 }
@@ -43,6 +78,57 @@ interface PrecomputedRoom {
   alreadyByOp: Map<string, number>
   freeSlots: number[]
   posKeys: string[]
+  keyPrefixes: string[]
+}
+
+interface PreparedMember {
+  member: AtomicMember
+  id: string
+  roomMask: number
+  blockedByBackup: boolean
+}
+
+const supportKeyPartsCache = new WeakMap<readonly CombinationPlacement[], string[]>()
+
+function getSupportKeyParts(support: readonly CombinationPlacement[]): string[] {
+  let cached = supportKeyPartsCache.get(support)
+  if (cached !== undefined) return cached
+  const len = support.length
+  cached = new Array<string>(len)
+  for (let i = 0; i < len; i++) {
+    const p = support[i]!
+    cached[i] = `${p.roomId}.${p.slotIndex}=${p.operatorId}`
+  }
+  supportKeyPartsCache.set(support, cached)
+  return cached
+}
+
+function sortStringsInPlace(arr: string[], len: number): void {
+  if (len <= 1) return
+  if (len === 2) {
+    if (arr[0]! > arr[1]!) { const t = arr[0]!; arr[0] = arr[1]!; arr[1] = t }
+    return
+  }
+  for (let i = 1; i < len; i++) {
+    const v = arr[i]!
+    let j = i - 1
+    while (j >= 0 && arr[j]! > v) {
+      arr[j + 1] = arr[j]!
+      j--
+    }
+    arr[j + 1] = v
+  }
+}
+
+function joinSortedKeyParts(arr: string[], len: number): string {
+  if (len === 0) return ''
+  if (len === 1) return arr[0]!
+  if (len === 2) return `${arr[0]!}|${arr[1]!}`
+  if (len === 3) return `${arr[0]!}|${arr[1]!}|${arr[2]!}`
+  if (len === 4) return `${arr[0]!}|${arr[1]!}|${arr[2]!}|${arr[3]!}`
+  let out = arr[0]!
+  for (let i = 1; i < len; i++) out += '|' + arr[i]!
+  return out
 }
 
 /** Enumerate logical optional subsets and legal footprints before globally reserving anyone. */
@@ -50,20 +136,45 @@ export function enumerateCombinationVariants(base: RosterWorkspace, inventory: O
   records?: ReturnType<typeof inventoryOperatorRecords>): CombinationVariant[] {
   if (!inventory.valid) return []
   const rooms = Object.values(base.mainPlan.facilities)
+  const roomCount = rooms.length
   const presencePlans = createPresencePlacementPlanner(base, inventory, lockedPositions, presenceStats, records)
-  const powerCount = rooms.filter(r => r.type === 'power' && r.level > 0).length
-  const owned = new Set(inventory.operators.map(o => o.name))
+
+  let powerCount = 0
+  const manuProducts: Array<'gold' | 'exp'> = []
+  let hasGoldManu = false
+  let hasExpManu = false
+  const maxCapByType = new Map<string, number>()
+  const firstBuiltRoomByType = new Map<string, MowerFacility>()
+
+  const ops = inventory.operators
+  const owned = new Set<string>()
+  for (let i = 0; i < ops.length; i++) owned.add(ops[i]!.name)
+
   const stationed = new Set<string>()
   const reservedBackups = new Set<string>()
-  const precomputedRooms: PrecomputedRoom[] = new Array(rooms.length)
-  for (let r = 0; r < rooms.length; r++) {
+  const precomputedRooms: PrecomputedRoom[] = new Array(roomCount)
+  for (let r = 0; r < roomCount; r++) {
     const room = rooms[r]!
     const cap = facilityCapacity(room.type, room.level)
+    if (room.level > 0) {
+      if (room.type === 'power') powerCount++
+      if (room.type === 'manufacture') {
+        if (room.product === 'gold' && !hasGoldManu) { hasGoldManu = true; manuProducts.push('gold') }
+        else if (room.product === 'exp' && !hasExpManu) { hasExpManu = true; manuProducts.push('exp') }
+      }
+      const prevCap = maxCapByType.get(room.type) ?? 0
+      if (cap > prevCap) maxCapByType.set(room.type, cap)
+      if (!firstBuiltRoomByType.has(room.type)) firstBuiltRoomByType.set(room.type, room)
+    }
     const alreadyByOp = new Map<string, number>()
     const freeSlots: number[] = []
     const keyLen = Math.max(cap, room.slots.length)
     const posKeys = new Array<string>(keyLen)
-    for (let i = 0; i < keyLen; i++) posKeys[i] = `${room.roomId}:${i}`
+    const keyPrefixes = new Array<string>(keyLen)
+    for (let i = 0; i < keyLen; i++) {
+      posKeys[i] = `${room.roomId}:${i}`
+      keyPrefixes[i] = `${room.roomId}.${i}=`
+    }
     for (let i = 0; i < room.slots.length; i++) {
       const slot = room.slots[i]!
       if (slot.occupant.kind === 'operator') {
@@ -80,205 +191,369 @@ export function enumerateCombinationVariants(base: RosterWorkspace, inventory: O
         freeSlots.push(i)
       }
     }
-    precomputedRooms[r] = { room, roomIdx: r, alreadyByOp, freeSlots, posKeys }
+    precomputedRooms[r] = { room, roomIdx: r, alreadyByOp, freeSlots, posKeys, keyPrefixes }
+  }
+
+  const prepareMember = (member: AtomicMember): PreparedMember => {
+    const id = resolveId(member.name)
+    let roomMask = 0
+    for (let r = 0; r < roomCount; r++) {
+      if (matches(member, precomputedRooms[r]!.room)) roomMask |= 1 << r
+    }
+    return { member, id, roomMask, blockedByBackup: reservedBackups.has(id) }
   }
 
   const values: CombinationVariant[] = []
   const seen = new Set<string>()
-  const occupiedMasks = new Int32Array(rooms.length)
+  const occupiedMasks = new Int32Array(roomCount)
   const usedRoomIndices = new Int32Array(16)
+  const searchIndices = new Int32Array(64)
+  const placedRoomIds: MowerFacility['roomId'][] = []
+  const placedSlotIdxs: number[] = []
+  const placedOpIds: string[] = []
+  const placedKeyParts: string[] = []
+  const placedObjs: CombinationPlacement[] = []
+  const sortPartsScratch: string[] = []
+  const fillerCacheByType = new Map<string, AtomicMember[]>()
 
-  for (const atom of ATOMIC_UNITS) {
+  const noProductList: Array<'gold' | 'exp' | undefined> = [undefined]
+  const occupiedPositions = new Set<string>()
+
+  for (let ai = 0; ai < ATOMIC_UNITS.length; ai++) {
+    const atom = ATOMIC_UNITS[ai]!
+    const isAbyssal = atom.id === 'abyssal_hunters'
     const products: Array<'gold' | 'exp' | undefined> = atom.preferredFacilityType === 'manufacture'
-      ? [...new Set(rooms.filter(r => r.type === 'manufacture' && r.level > 0 && (r.product === 'gold' || r.product === 'exp')).map(r => r.product as 'gold' | 'exp'))]
-      : [undefined]
-    for (const product of products) {
+      ? manuProducts
+      : noProductList
+    const targetCapacity = maxCapByType.get(atom.preferredFacilityType) ?? 0
+    const atomIdPrefix = `${atom.id}:`
+
+    for (let pi = 0; pi < products.length; pi++) {
+      const product = products[pi]
       if (atom.preferredProduct && atom.preferredProduct !== 'any' && atom.preferredProduct !== product) continue
-      for (const available of availableCoreVariants(atom, inventory, powerCount, product)) {
-        const core = available.coreMembers.map(m => atom.id !== 'abyssal_hunters' && m.roomType === 'manufacture' && !m.product && product ? { ...m, product } : m)
-        const coreIds = core.map(m => resolveId(m.name))
+      const coreVariants = availableCoreVariants(atom, inventory, powerCount, product)
+      for (let cv = 0; cv < coreVariants.length; cv++) {
+        const available = coreVariants[cv]!
+        const coreLen = available.coreMembers.length
+        const core: AtomicMember[] = new Array(coreLen)
+        const coreIds: string[] = new Array(coreLen)
+        const coreNameSet = new Set<string>()
+        const preparedCore: PreparedMember[] = new Array(coreLen)
+        let coreBlockedByBackup = false
+        let localCount = 0
+        for (let i = 0; i < coreLen; i++) {
+          const rawM = available.coreMembers[i]!
+          const m = !isAbyssal && rawM.roomType === 'manufacture' && !rawM.product && product ? { ...rawM, product } : rawM
+          core[i] = m
+          coreNameSet.add(m.name)
+          const pm = prepareMember(m)
+          preparedCore[i] = pm
+          coreIds[i] = pm.id
+          if (pm.blockedByBackup) coreBlockedByBackup = true
+          if (m.roomType === atom.preferredFacilityType) localCount++
+        }
+        if (coreBlockedByBackup) continue
+
         const optional = availableOptionalMembers(atom, inventory, core, product)
-        for (const name of available.thirdMemberWhitelist ?? []) {
-          if (owned.has(name) && !core.some(m => m.name === name) && !optional.some(m => m.name === name)) optional.push({ name, roomType: 'manufacture', ...(product ? { product } : {}) })
+        const optionalNameSet = new Set<string>()
+        for (let i = 0; i < optional.length; i++) optionalNameSet.add(optional[i]!.name)
+        if (available.thirdMemberWhitelist) {
+          for (let i = 0; i < available.thirdMemberWhitelist.length; i++) {
+            const name = available.thirdMemberWhitelist[i]!
+            if (owned.has(name) && !coreNameSet.has(name) && !optionalNameSet.has(name)) {
+              optional.push({ name, roomType: 'manufacture', ...(product ? { product } : {}) })
+              optionalNameSet.add(name)
+            }
+          }
         }
         if (atom.allowProductionFillers) {
-          const target = rooms.find(r => r.type === atom.preferredFacilityType && r.level > 0)
-          if (target) for (const operator of inventory.operators) {
-            if (operator.name === '空' || isShiftRunOperator(operator.charId) || core.some(m => m.name === operator.name) || optional.some(m => m.name === operator.name)) continue
-            if (isProductionSingletonCandidate(base, target.roomId, operator.skills)) optional.push({ name: operator.name, roomType: atom.preferredFacilityType })
+          const target = firstBuiltRoomByType.get(atom.preferredFacilityType)
+          if (target) {
+            let fillers = fillerCacheByType.get(atom.preferredFacilityType)
+            if (fillers === undefined) {
+              fillers = []
+              for (let i = 0; i < ops.length; i++) {
+                const operator = ops[i]!
+                if (operator.name === '空' || isShiftRunOperator(operator.charId)) continue
+                if (isProductionSingletonCandidate(base, target.roomId, operator.skills)) {
+                  fillers.push({ name: operator.name, roomType: atom.preferredFacilityType })
+                }
+              }
+              fillerCacheByType.set(atom.preferredFacilityType, fillers)
+            }
+            for (let i = 0; i < fillers.length; i++) {
+              const f = fillers[i]!
+              if (!coreNameSet.has(f.name) && !optionalNameSet.has(f.name)) {
+                optional.push(f)
+                optionalNameSet.add(f.name)
+              }
+            }
           }
         }
-        const local = optional.filter(m => m.roomType === atom.preferredFacilityType)
-        const support = optional.filter(m => m.roomType !== atom.preferredFacilityType)
-        const targetCapacity = Math.max(0, ...rooms.filter(r => r.type === atom.preferredFacilityType && r.level > 0).map(r => facilityCapacity(r.type, r.level)))
-        const localCount = core.filter(m => m.roomType === atom.preferredFacilityType).length
-        const localMaximum = atom.id === 'abyssal_hunters' ? 0 : Math.max(0, targetCapacity - localCount)
+
+        const preparedLocal: PreparedMember[] = []
+        const preparedSupport: PreparedMember[] = []
+        for (let i = 0; i < optional.length; i++) {
+          const m = optional[i]!
+          const pm = prepareMember(m)
+          if (m.roomType === atom.preferredFacilityType) preparedLocal.push(pm)
+          else preparedSupport.push(pm)
+        }
+
+        const localMaximum = isAbyssal ? 0 : Math.max(0, targetCapacity - localCount)
         const confPolicy = available.confPolicy ?? {}
-        for (const localMembers of subsets(local, localMaximum)) for (const supporters of subsets(support)) {
-          const enhanced = [...localMembers, ...supporters]
-          const enhancedIds = enhanced.map(m => resolveId(m.name))
-          const assignments = combinationAssignmentGroups(atom, core, enhanced)
-          // Precompute member IDs and matching candidate rooms once across all presence sets.
-          let blockedByBackup = false
-          let hasEmptyGroup = false
-          const preparedGroups: { distinct: boolean; memberIds: string[]; candidateRooms: PrecomputedRoom[] }[] = new Array(assignments.length)
-          for (let g = 0; g < assignments.length; g++) {
-            const group = assignments[g]!
-            const memberIds = new Array<string>(group.members.length)
-            for (let m = 0; m < group.members.length; m++) {
-              const mid = resolveId(group.members[m]!.name)
-              if (reservedBackups.has(mid)) { blockedByBackup = true; break }
-              memberIds[m] = mid
-            }
-            if (blockedByBackup) break
-            const candidateRooms: PrecomputedRoom[] = []
-            for (let r = 0; r < precomputedRooms.length; r++) {
-              const pr = precomputedRooms[r]!
-              let allMatch = true
-              for (let m = 0; m < group.members.length; m++) {
-                if (!matches(group.members[m]!, pr.room)) { allMatch = false; break }
-              }
-              if (allMatch) candidateRooms.push(pr)
-            }
-            if (candidateRooms.length === 0) { hasEmptyGroup = true; break }
-            preparedGroups[g] = { distinct: Boolean(group.distinct), memberIds, candidateRooms }
-          }
-          if (blockedByBackup || hasEmptyGroup) continue
+        const localSubsets = subsets(preparedLocal, localMaximum)
+        const supportSubsets = subsets(preparedSupport)
+        const hasPresenceBoosts = Boolean(atom.presenceBoosts && atom.presenceBoosts.length > 0)
 
-          let presenceSets: string[][] = [[]]
-          if (atom.presenceBoosts && atom.presenceBoosts.length > 0) {
-            for (const boost of atom.presenceBoosts) {
-              if (boost.whenMember && !core.some(m => m.name === boost.whenMember) && !enhanced.some(m => m.name === boost.whenMember)) continue
-              const already = new Set<string>(stationed)
-              for (let i = 0; i < coreIds.length; i++) already.add(coreIds[i]!)
-              for (let i = 0; i < enhancedIds.length; i++) already.add(enhancedIds[i]!)
-              let presentCount = 0
-              const pool: string[] = []
-              for (let i = 0; i < boost.pool.length; i++) {
-                const name = boost.pool[i]!
-                const resolved = resolveId(name)
-                if (already.has(resolved)) {
-                  presentCount++
-                } else if (owned.has(name) && !reservedBackups.has(resolved)) {
-                  pool.push(name)
-                }
-              }
-              presenceSets = subsets(pool, Math.max(0, boost.maximumUsefulCount - presentCount))
+        for (let li = 0; li < localSubsets.length; li++) {
+          const localMembers = localSubsets[li]!
+          for (let si = 0; si < supportSubsets.length; si++) {
+            const supporters = supportSubsets[si]!
+            const enhLen = localMembers.length + supporters.length
+            let blockedByBackup = false
+            for (let i = 0; i < localMembers.length; i++) {
+              if (localMembers[i]!.blockedByBackup) { blockedByBackup = true; break }
             }
-          }
-
-          for (let ps = 0; ps < presenceSets.length; ps++) {
-            const presence = presenceSets[ps]!
-            const presenceIds = presence.length > 0 ? presence.map(resolveId) : []
-            const hasPresence = presenceIds.length > 0
-            const placed: CombinationPlacement[] = []
-            const placedKeyParts: string[] = []
-            const occupiedPositions = hasPresence ? new Set<string>() : undefined
-            const optionalOperatorIds = hasPresence ? [...enhancedIds, ...presenceIds] : enhancedIds
-
-            const emitVariant = (support?: readonly CombinationPlacement[]) => {
-              const pLen = placedKeyParts.length
-              const sLen = support ? support.length : 0
-              const totalLen = pLen + sLen
-              const parts = new Array<string>(totalLen)
-              for (let i = 0; i < pLen; i++) parts[i] = placedKeyParts[i]!
-              if (support) {
-                for (let i = 0; i < sLen; i++) {
-                  const p = support[i]!
-                  parts[pLen + i] = `${p.roomId}.${p.slotIndex}=${p.operatorId}`
-                }
-              }
-              parts.sort()
-              const id = `${atom.id}:${parts.join('|')}`
-              if (!seen.has(id)) {
-                seen.add(id)
-                const placements = support && sLen > 0 ? [...placed, ...support] : [...placed]
-                values.push({
-                  id,
-                  definitionId: atom.id,
-                  name: atom.name,
-                  coreOperatorIds: [...coreIds],
-                  optionalOperatorIds: [...optionalOperatorIds],
-                  placements,
-                  policy: confPolicy,
-                })
-              }
+            if (blockedByBackup) continue
+            for (let i = 0; i < supporters.length; i++) {
+              if (supporters[i]!.blockedByBackup) { blockedByBackup = true; break }
             }
+            if (blockedByBackup) continue
 
-            const placePresence = () => {
-              if (!hasPresence) {
-                emitVariant()
-                return
-              }
-              // Real physical placements, bounded to the baseline and recovery alternatives.
-              for (const support of presencePlans(presenceIds, occupiedPositions!, placed)) {
-                emitVariant(support)
-              }
-            }
+            const enhancedIds: string[] = new Array(enhLen)
+            for (let i = 0; i < localMembers.length; i++) enhancedIds[i] = localMembers[i]!.id
+            for (let i = 0; i < supporters.length; i++) enhancedIds[localMembers.length + i] = supporters[i]!.id
 
-            const search = (groupIndex: number) => {
-              if (groupIndex === preparedGroups.length) { placePresence(); return }
-              const group = preparedGroups[groupIndex]!
-              const candidateRooms = group.candidateRooms
-              const memberIds = group.memberIds
-              const memberLen = memberIds.length
-              for (let cr = 0; cr < candidateRooms.length; cr++) {
-                const pr = candidateRooms[cr]!
-                const rIdx = pr.roomIdx
-                if (group.distinct) {
-                  let conflict = false
-                  for (let prev = 0; prev < groupIndex; prev++) {
-                    if (usedRoomIndices[prev] === rIdx) { conflict = true; break }
+            // Build prepared assignment groups directly using precomputed member room masks.
+            const groupMap = new Map<string, { distinct: boolean; memberIds: string[]; roomMask: number }>()
+            let manuHunterIdx = 0
+            const totalMembers = coreLen + enhLen
+            for (let index = 0; index < totalMembers; index++) {
+              const pm = index < coreLen
+                ? preparedCore[index]!
+                : (index - coreLen < localMembers.length
+                    ? localMembers[index - coreLen]!
+                    : supporters[index - coreLen - localMembers.length]!)
+              const member = pm.member
+              const hunters = isAbyssal && member.roomType === 'manufacture' && index < coreLen
+              const separate = member.roomType === 'power'
+              let gKey: string
+              if (hunters) {
+                let firstIdx = manuHunterIdx
+                for (let k = 0; k < index; k++) {
+                  const prev = core[k]!
+                  if (prev.roomType === 'manufacture' && prev.name === member.name) {
+                    let c = 0
+                    for (let q = 0; q < k; q++) if (core[q]!.roomType === 'manufacture') c++
+                    firstIdx = c
+                    break
                   }
-                  if (conflict) continue
                 }
-                let mask = occupiedMasks[rIdx]!
-                let valid = true
-                const indices = new Array<number>(memberLen)
-                for (let m = 0; m < memberLen; m++) {
-                  const mid = memberIds[m]!
-                  const already = pr.alreadyByOp.get(mid)
-                  if (already !== undefined) {
-                    if ((mask & (1 << already)) !== 0) { valid = false; break }
-                    mask |= (1 << already)
-                    indices[m] = already
-                  } else {
-                    if (stationed.has(mid)) { valid = false; break }
-                    let chosen = -1
-                    const free = pr.freeSlots
-                    for (let fi = 0; fi < free.length; fi++) {
-                      const cand = free[fi]!
-                      if ((mask & (1 << cand)) === 0) { chosen = cand; break }
+                gKey = `hunter:${firstIdx >> 1}`
+                manuHunterIdx++
+              } else if (separate) {
+                gKey = `${member.roomType}:${member.name}`
+              } else {
+                gKey = member.roomType
+              }
+              let group = groupMap.get(gKey)
+              if (group === undefined) {
+                group = { distinct: hunters || separate, memberIds: [pm.id], roomMask: pm.roomMask }
+                groupMap.set(gKey, group)
+              } else {
+                group.memberIds.push(pm.id)
+                group.roomMask &= pm.roomMask
+              }
+            }
+
+            let hasEmptyGroup = false
+            const preparedGroups: { distinct: boolean; memberIds: string[]; candidateRooms: PrecomputedRoom[] }[] = []
+            for (const g of groupMap.values()) {
+              let mask = g.roomMask
+              if (mask === 0) { hasEmptyGroup = true; break }
+              const candidateRooms: PrecomputedRoom[] = []
+              for (let r = 0; r < roomCount; r++) {
+                if ((mask & (1 << r)) !== 0) candidateRooms.push(precomputedRooms[r]!)
+              }
+              preparedGroups.push({ distinct: g.distinct, memberIds: g.memberIds, candidateRooms })
+            }
+            if (hasEmptyGroup) continue
+
+            let presenceSets: string[][] = [[]]
+            if (hasPresenceBoosts) {
+              const boosts = atom.presenceBoosts!
+              for (let bi = 0; bi < boosts.length; bi++) {
+                const boost = boosts[bi]!
+                if (boost.whenMember) {
+                  let hasWhen = coreNameSet.has(boost.whenMember)
+                  if (!hasWhen) {
+                    for (let i = 0; i < localMembers.length; i++) if (localMembers[i]!.member.name === boost.whenMember) { hasWhen = true; break }
+                  }
+                  if (!hasWhen) {
+                    for (let i = 0; i < supporters.length; i++) if (supporters[i]!.member.name === boost.whenMember) { hasWhen = true; break }
+                  }
+                  if (!hasWhen) continue
+                }
+                const already = new Set<string>(stationed)
+                for (let i = 0; i < coreIds.length; i++) already.add(coreIds[i]!)
+                for (let i = 0; i < enhancedIds.length; i++) already.add(enhancedIds[i]!)
+                let presentCount = 0
+                const pool: string[] = []
+                for (let i = 0; i < boost.pool.length; i++) {
+                  const name = boost.pool[i]!
+                  const resolved = resolveId(name)
+                  if (already.has(resolved)) {
+                    presentCount++
+                  } else if (owned.has(name) && !reservedBackups.has(resolved)) {
+                    pool.push(name)
+                  }
+                }
+                presenceSets = subsets(pool, Math.max(0, boost.maximumUsefulCount - presentCount))
+              }
+            }
+
+            for (let ps = 0; ps < presenceSets.length; ps++) {
+              const presence = presenceSets[ps]!
+              const hasPresence = presence.length > 0
+              const presenceIds = hasPresence ? presence.map(resolveId) : []
+              const optionalOperatorIds = hasPresence ? [...enhancedIds, ...presenceIds] : enhancedIds
+              placedRoomIds.length = 0
+              placedSlotIdxs.length = 0
+              placedOpIds.length = 0
+              placedKeyParts.length = 0
+              placedObjs.length = 0
+              if (hasPresence) occupiedPositions.clear()
+
+              const emitVariant = (support?: readonly CombinationPlacement[]) => {
+                const pLen = placedKeyParts.length
+                const sLen = support !== undefined ? support.length : 0
+                const totalLen = pLen + sLen
+                for (let i = 0; i < pLen; i++) sortPartsScratch[i] = placedKeyParts[i]!
+                if (sLen > 0) {
+                  const sParts = getSupportKeyParts(support!)
+                  for (let i = 0; i < sLen; i++) sortPartsScratch[pLen + i] = sParts[i]!
+                }
+                sortStringsInPlace(sortPartsScratch, totalLen)
+                const id = atomIdPrefix + joinSortedKeyParts(sortPartsScratch, totalLen)
+                if (!seen.has(id)) {
+                  seen.add(id)
+                  let placements: CombinationPlacement[]
+                  if (hasPresence) {
+                    if (sLen > 0) {
+                      placements = new Array<CombinationPlacement>(totalLen)
+                      for (let i = 0; i < pLen; i++) placements[i] = placedObjs[i]!
+                      for (let i = 0; i < sLen; i++) placements[pLen + i] = support![i]!
+                    } else {
+                      placements = placedObjs.slice()
                     }
-                    if (chosen < 0) { valid = false; break }
-                    mask |= (1 << chosen)
-                    indices[m] = chosen
+                  } else {
+                    placements = new Array<CombinationPlacement>(pLen)
+                    for (let i = 0; i < pLen; i++) {
+                      placements[i] = {
+                        roomId: placedRoomIds[i]!,
+                        slotIndex: placedSlotIdxs[i]!,
+                        operatorId: placedOpIds[i]!,
+                        role: 'main',
+                      }
+                    }
                   }
+                  values.push({
+                    id,
+                    definitionId: atom.id,
+                    name: atom.name,
+                    coreOperatorIds: coreIds,
+                    optionalOperatorIds,
+                    placements,
+                    policy: confPolicy,
+                  })
                 }
-                if (!valid) continue
-
-                const prevMask = occupiedMasks[rIdx]!
-                occupiedMasks[rIdx] = mask
-                usedRoomIndices[groupIndex] = rIdx
-                const start = placed.length
-                const roomId = pr.room.roomId
-                for (let m = 0; m < memberLen; m++) {
-                  const slotIndex = indices[m]!
-                  const opId = memberIds[m]!
-                  if (hasPresence) occupiedPositions!.add(pr.posKeys[slotIndex]!)
-                  placed.push({ roomId, slotIndex, operatorId: opId, role: 'main' })
-                  placedKeyParts.push(`${roomId}.${slotIndex}=${opId}`)
-                }
-                search(groupIndex + 1)
-                if (hasPresence) {
-                  for (let m = 0; m < memberLen; m++) occupiedPositions!.delete(pr.posKeys[indices[m]!]!)
-                }
-                placed.length = start
-                placedKeyParts.length = start
-                occupiedMasks[rIdx] = prevMask
               }
+
+              const gCount = preparedGroups.length
+              const search = (groupIndex: number) => {
+                if (groupIndex === gCount) {
+                  if (!hasPresence) {
+                    emitVariant()
+                    return
+                  }
+                  const plans = presencePlans(presenceIds, occupiedPositions, placedObjs)
+                  for (let k = 0; k < plans.length; k++) emitVariant(plans[k]!)
+                  return
+                }
+                const group = preparedGroups[groupIndex]!
+                const candidateRooms = group.candidateRooms
+                const memberIds = group.memberIds
+                const memberLen = memberIds.length
+                const idxOffset = groupIndex << 3
+                for (let cr = 0; cr < candidateRooms.length; cr++) {
+                  const pr = candidateRooms[cr]!
+                  const rIdx = pr.roomIdx
+                  if (group.distinct) {
+                    let conflict = false
+                    for (let prev = 0; prev < groupIndex; prev++) {
+                      if (usedRoomIndices[prev] === rIdx) { conflict = true; break }
+                    }
+                    if (conflict) continue
+                  }
+                  let mask = occupiedMasks[rIdx]!
+                  let valid = true
+                  for (let m = 0; m < memberLen; m++) {
+                    const mid = memberIds[m]!
+                    const already = pr.alreadyByOp.get(mid)
+                    if (already !== undefined) {
+                      if ((mask & (1 << already)) !== 0) { valid = false; break }
+                      mask |= (1 << already)
+                      searchIndices[idxOffset + m] = already
+                    } else {
+                      if (stationed.has(mid)) { valid = false; break }
+                      let chosen = -1
+                      const free = pr.freeSlots
+                      for (let fi = 0; fi < free.length; fi++) {
+                        const cand = free[fi]!
+                        if ((mask & (1 << cand)) === 0) { chosen = cand; break }
+                      }
+                      if (chosen < 0) { valid = false; break }
+                      mask |= (1 << chosen)
+                      searchIndices[idxOffset + m] = chosen
+                    }
+                  }
+                  if (!valid) continue
+
+                  const prevMask = occupiedMasks[rIdx]!
+                  occupiedMasks[rIdx] = mask
+                  usedRoomIndices[groupIndex] = rIdx
+                  const start = placedKeyParts.length
+                  const roomId = pr.room.roomId
+                  const keyPrefixes = pr.keyPrefixes
+                  for (let m = 0; m < memberLen; m++) {
+                    const slotIndex = searchIndices[idxOffset + m]!
+                    const opId = memberIds[m]!
+                    placedKeyParts.push(keyPrefixes[slotIndex]! + opId)
+                    if (hasPresence) {
+                      occupiedPositions.add(pr.posKeys[slotIndex]!)
+                      placedObjs.push({ roomId, slotIndex, operatorId: opId, role: 'main' })
+                    } else {
+                      placedRoomIds.push(roomId)
+                      placedSlotIdxs.push(slotIndex)
+                      placedOpIds.push(opId)
+                    }
+                  }
+                  search(groupIndex + 1)
+                  if (hasPresence) {
+                    for (let m = 0; m < memberLen; m++) occupiedPositions.delete(pr.posKeys[searchIndices[idxOffset + m]!]!)
+                    placedObjs.length = start
+                  } else {
+                    placedRoomIds.length = start
+                    placedSlotIdxs.length = start
+                    placedOpIds.length = start
+                  }
+                  placedKeyParts.length = start
+                  occupiedMasks[rIdx] = prevMask
+                }
+              }
+              search(0)
             }
-            search(0)
           }
         }
       }
