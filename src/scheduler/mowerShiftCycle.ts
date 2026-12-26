@@ -10,7 +10,6 @@ import {normalizeMowerSharedArrangement,mowerArrangementGroupTransitions,commitM
 import type {MowerSchedulingData} from './mowerSchedulingData'
 import type {MowerBackupGroupTask} from '../domain/mowerBackupGroupTasks'
 import {MowerShiftPreviewError} from './mowerNativeErrors'
-import {simplifyMowerAlphaDormFill} from './mowerAlphaTaskProtection'
 import {mowerAlphaFillPlan,mowerDormTaskReservations} from './mowerAlphaCandidates'
 export {mowerAlphaFillPlan} from './mowerAlphaCandidates'
 import {projectMowerArrangements} from './mowerObservations'
@@ -22,7 +21,25 @@ import {MowerTask,MowerTaskQueue,MOWER_TASK_TYPES as T,toMowerMicros,type MowerT
 const ONE_MIN_MICROS=toMowerMicros(1/60)
 const EMPTY_TASKS:MowerTask[]=[]
 const EMPTY_PLAN:MowerTaskPlan={}
+const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
+const EMPTY_EXHAUST_SIGS:ReadonlyMap<MowerTask,string>=new Map()
+const EMPTY_PROOFS:ReadonlyMap<MowerTask,MowerTaskPlan>=new Map()
+const isDormRoom=(room:string)=>room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
 const hasOwnKeys=(obj:Record<string,unknown>|undefined):boolean=>{if(!obj)return false;for(const _ in obj)return true;return false}
+function stripAllCurrentInPlace(plan:MowerTaskPlan):void {
+ for(const room in plan){
+  const names=plan[room]!
+  let hasActive=false
+  for(let i=0;i<names.length;i++){if(names[i]!=='Current'){hasActive=true;break}}
+  if(!hasActive)delete plan[room]
+ }
+}
+function buildCycleSeenKey(conditions:readonly boolean[],explicitSlots:ReadonlySet<string>,unresolved:ReadonlySet<string>,simulation:MowerSchedulingData):string {
+ let key=conditions.join(',')+'\x02'+(explicitSlots.size?[...explicitSlots].sort().join('\x01'):'')+'\x02'+(unresolved.size?[...unresolved].sort().join('\x01'):'')
+ const simOps=simulation.operatorList()
+ for(let i=0;i<simOps.length;i++){const op=simOps[i]!;key+='\x02'+op.name+'\x01'+op.currentRoom+'\x01'+op.currentIndex}
+ return key
+}
 function hasAutoFreeBed(data:MowerSchedulingData):boolean {
  const dorms=data.dorms
  for(let i=0;i<dorms.length;i++)if(dorms[i]!.autoFree)return true
@@ -44,14 +61,26 @@ function projectPlanInPlace(projected:MowerSchedulingData,plan:MowerTaskPlan):vo
     if(hasOwnKeys(op.dormMoodPeers))op.dormMoodPeers={}
    }
    if(cr&&op.restMoodReleaseLimit!==undefined)op.restMoodReleaseLimit=undefined
-   if(op.temporaryDormFill&&(!cr||!cr.startsWith('dorm')))op.temporaryDormFill=false
+   if(op.temporaryDormFill&&(!cr||!isDormRoom(cr)))op.temporaryDormFill=false
   }
  }
  const groupTransitions=mowerArrangementGroupTransitions(projected,plan)
- const timerPos=new Map<string,[string,number]>()
- const timerTime=new Map<string,number|undefined>()
- for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.name){timerPos.set(b.name,b.position);timerTime.set(b.name,b.timeMicros)}}
- for(let i=0;i<groupDorms.length;i++){const b=groupDorms[i]!;if(b.name){timerPos.set(b.name,b.position);timerTime.set(b.name,b.timeMicros)}}
+ let timerPos:Map<string,[string,number]>|undefined
+ let timerTime:Map<string,number|undefined>|undefined
+ for(let i=0;i<dorms.length;i++){
+  const b=dorms[i]!
+  if(b.name&&(b.timeMicros!==undefined||timerTime?.has(b.name))){
+   if(!timerPos){timerPos=new Map();timerTime=new Map()}
+   timerPos.set(b.name,b.position);timerTime!.set(b.name,b.timeMicros)
+  }
+ }
+ for(let i=0;i<groupDorms.length;i++){
+  const b=groupDorms[i]!
+  if(b.name&&(b.timeMicros!==undefined||timerTime?.has(b.name))){
+   if(!timerPos){timerPos=new Map();timerTime=new Map()}
+   timerPos.set(b.name,b.position);timerTime!.set(b.name,b.timeMicros)
+  }
+ }
  for(let i=0;i<ops.length;i++){
   const op=ops[i]!,idx=op.currentIndex
   if(idx<0)continue
@@ -79,22 +108,27 @@ function projectPlanInPlace(projected:MowerSchedulingData,plan:MowerTaskPlan):vo
   commitMowerGroupShifts(projected,groupTransitions)
   for(let i=0;i<ops.length;i++){const op=ops[i]!;if(!op.isResting())op.temporaryDormFill=false}
  }
+ const posIdx=projected._getValidPosIndex(),byRoom=posIdx.byRoom,epoch=posIdx.epoch
  for(let i=0;i<dorms.length;i++){
-  const bed=dorms[i]!,pos=bed.position
-  const op=projected.currentOperator(pos[0],pos[1])
-  if(op&&projected.recoveryDorm(bed,op.name)){
+  const bed=dorms[i]!,pos=bed.position,bucket=byRoom[pos[0]]
+  const op=bucket!==undefined&&bucket.epoch===epoch?bucket.first[pos[1]]:undefined
+  if(op&&projected._recoveryRegularOrGroupDorm(bed,op.name)){
    bed.name=op.name
-   const prevPos=timerPos.get(op.name)
-   bed.timeMicros=!alpha||(prevPos&&prevPos[0]===pos[0]&&prevPos[1]===pos[1])?timerTime.get(op.name):undefined
+   if(timerPos){
+    const prevPos=timerPos.get(op.name)
+    bed.timeMicros=!alpha||(prevPos&&prevPos[0]===pos[0]&&prevPos[1]===pos[1])?timerTime!.get(op.name):undefined
+   }else bed.timeMicros=undefined
   }else bed.reset()
  }
  for(let i=0;i<groupDorms.length;i++){
-  const bed=groupDorms[i]!,pos=bed.position
-  const op=projected.currentOperator(pos[0],pos[1])
-  if(op&&projected.recoveryDorm(bed,op.name)){
+  const bed=groupDorms[i]!,pos=bed.position,bucket=byRoom[pos[0]]
+  const op=bucket!==undefined&&bucket.epoch===epoch?bucket.first[pos[1]]:undefined
+  if(op&&projected._recoveryGroupDormBed(bed,op.name)){
    bed.name=op.name
-   const prevPos=timerPos.get(op.name)
-   bed.timeMicros=!alpha||(prevPos&&prevPos[0]===pos[0]&&prevPos[1]===pos[1])?timerTime.get(op.name):undefined
+   if(timerPos){
+    const prevPos=timerPos.get(op.name)
+    bed.timeMicros=!alpha||(prevPos&&prevPos[0]===pos[0]&&prevPos[1]===pos[1])?timerTime!.get(op.name):undefined
+   }else bed.timeMicros=undefined
   }else bed.reset()
  }
  projected.recoveryOrderVersion++
@@ -492,40 +526,59 @@ export function recordMowerDormAdmissions(data:MowerSchedulingData,step:MowerTas
  const plan=step.plan,ops=data.operators,fillPlan=step.dormFillPlan
  const isFillType=step.type===T.FILL_DORM||step.type===T.RELEASE_DORM
  const isShiftOffType=step.type===T.SHIFT_OFF||step.type===T.EXHAUST_OFF
+ const hasFillPlan=!isFillType&&!step.simpleDormFill&&hasOwnKeys(fillPlan)
  for(const room in plan){
-  if(!room.startsWith('dorm'))continue
-  const names=plan[room]!,fillRow=fillPlan[room]
+  if(!isDormRoom(room))continue
+  const names=plan[room]!,fillRow=hasFillPlan?fillPlan[room]:undefined
   for(let index=0;index<names.length;index++){
    const name=names[index]!
    const op=ops[name],old=previous.get(name)
    if(!op||!old||(name!=='Free'&&name!==op.name))continue
-   const ordinary=fillRow?.[index]
-   if(isFillType||step.simpleDormFill||ordinary===name||ordinary==='Free'||dormFillPlanHasName(fillPlan,name)){
-    if((old[0]!==room||old[1]!==index)&&!old[0].startsWith('dorm')&&!op.isHigh()&&data.dynamicDormPosition(room,index))op.temporaryDormFill=true
+   const canSetTrue=!op.temporaryDormFill&&!op.isHigh()&&!isDormRoom(old[0])&&(old[0]!==room||old[1]!==index)
+   const canSetFalse=op.temporaryDormFill&&isShiftOffType
+   if(!canSetTrue&&!canSetFalse)continue
+   let isFill=isFillType||step.simpleDormFill
+   if(!isFill&&hasFillPlan){
+    const ordinary=fillRow?.[index]
+    isFill=ordinary===name||ordinary==='Free'||dormFillPlanHasName(fillPlan,name)
+   }
+   if(isFill){
+    if(canSetTrue&&data.dynamicDormPosition(room,index))op.temporaryDormFill=true
    }else if(isShiftOffType)op.temporaryDormFill=false
   }
  }
 }
 export function recordMowerDormAdmissionSingle(data:MowerSchedulingData,step:MowerTask,targetName:string,oldRoom:string,oldIndex:number):void{
- const plan=step.plan,op=data.operators[targetName]
+ const op=data.operators[targetName]
  if(!op)return
- const fillPlan=step.dormFillPlan
- const isFillType=step.type===T.FILL_DORM||step.type===T.RELEASE_DORM
  const isShiftOffType=step.type===T.SHIFT_OFF||step.type===T.EXHAUST_OFF
+ const canSetTrue=!op.temporaryDormFill&&!op.isHigh()&&!isDormRoom(oldRoom)
+ const canSetFalse=op.temporaryDormFill&&isShiftOffType
+ if(!canSetTrue&&!canSetFalse)return
+ const isFillType=step.type===T.FILL_DORM||step.type===T.RELEASE_DORM
+ const fillPlan=step.dormFillPlan
+ const alwaysFill=isFillType||step.simpleDormFill
+ const hasFillPlan=!alwaysFill&&hasOwnKeys(fillPlan)
+ if(canSetTrue&&!canSetFalse&&!alwaysFill&&!hasFillPlan)return
+ const plan=step.plan
+ let inFillPlan:boolean|undefined
  for(const room in plan){
-  if(!room.startsWith('dorm'))continue
+  if(!isDormRoom(room))continue
   const names=plan[room]!
   for(let index=0;index<names.length;index++){
-   const name=names[index]!
-   if(name!==targetName)continue
-   const ordinary=fillPlan[room]?.[index]
-   if(isFillType||step.simpleDormFill||ordinary===name||ordinary==='Free'||dormFillPlanHasName(fillPlan,name)){
-    if((oldRoom!==room||oldIndex!==index)&&!oldRoom.startsWith('dorm')&&!op.isHigh()&&data.dynamicDormPosition(room,index))op.temporaryDormFill=true
+   if(names[index]!==targetName)continue
+   let isFill=alwaysFill
+   if(!isFill&&hasFillPlan){
+    const ordinary=fillPlan[room]?.[index]
+    isFill=ordinary===targetName||ordinary==='Free'||(inFillPlan??=dormFillPlanHasName(fillPlan,targetName))
+   }
+   if(isFill){
+    if((oldRoom!==room||oldIndex!==index)&&!isDormRoom(oldRoom)&&!op.isHigh()&&data.dynamicDormPosition(room,index))op.temporaryDormFill=true
    }else if(isShiftOffType)op.temporaryDormFill=false
   }
  }
 }
-export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,queue:MowerTaskQueue,model:MowerShiftModel,options:MowerRestingOptions={},dependencyProofs:ReadonlyMap<MowerTask,MowerTaskPlan>=new Map()):void{
+export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,queue:MowerTaskQueue,model:MowerShiftModel,options:MowerRestingOptions={},dependencyProofs:ReadonlyMap<MowerTask,MowerTaskPlan>=EMPTY_PROOFS):void{
  delete task.previewReturnVeto
  if(task.backupShiftActive||task.arrangementStarted)return
  const qTasks=queue.tasks,qLen=qTasks.length,now=data.nowMicros
@@ -534,12 +587,16 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   for(let i=0;i<qLen;i++){const t=qTasks[i]!;if(t!==task)others.push(t)}
   prepareMowerShiftBackup(data,task,model,others);return
  }
- const probe=new MowerTask({time:now/3_600_000_000,type:T.FILL_DORM});simplifyMowerAlphaDormFill(probe,qTasks,now,options.priorityScheduling)
- let blockFullCycle=probe.simpleDormFill||task.productShiftLocked
+ let blockFullCycle=task.productShiftLocked
  if(!blockFullCycle){
+  const pOpts=options.priorityScheduling
+  const end=now+toMowerMicros(Math.max(10,(pOpts?.configuredDelayMinutes??3)*2)/60)
+  const checkRunOrder=pOpts?.adjustForRunOrders!==false
+  const checkMastery=pOpts?.enableMastery!==false
   for(let i=0;i<qLen;i++){
    const t=qTasks[i]!
-   if(t!==task&&(t.type===T.FIAMMETTA&&t.timeMicros<=now||t.backupShiftActive||t.productShiftLocked)){blockFullCycle=true;break}
+   if(((checkRunOrder&&t.type===T.RUN_ORDER)||(checkMastery&&t.type===T.SWAP_SUPPORT))&&t.timeMicros<=end){blockFullCycle=true;break}
+   if(t!==task&&((t.type===T.FIAMMETTA&&t.timeMicros<=now)||t.backupShiftActive||t.productShiftLocked)){blockFullCycle=true;break}
   }
  }
  if(blockFullCycle){
@@ -549,9 +606,12 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    if(t!==task){others.push(t);if(t.type!==T.SHIFT_ON)nonShiftOn.push(t)}
   }
   prepareMowerShiftBackup(data,task,model,others)
-  const reserved=mowerDormTaskReservations(data,nonShiftOn)
-  const reservedBeds=task.backupExplicitSlots.size?new Set([...reserved.slots,...task.backupExplicitSlots]):reserved.slots
-  task.plan=planMowerDormIsolation(data,task.plan,reservedBeds,reserved.names);return
+  if(data.dormIsolation.length){
+   const reserved=mowerDormTaskReservations(data,nonShiftOn)
+   const reservedBeds=task.backupExplicitSlots.size?new Set([...reserved.slots,...task.backupExplicitSlots]):reserved.slots
+   task.plan=planMowerDormIsolation(data,task.plan,reservedBeds,reserved.names)
+  }
+  return
  }
  const candidates:MowerTask[]=[],coalesced:MowerTask[]=[]
  for(let i=0;i<qLen;i++){
@@ -579,8 +639,14 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
  }else{
   for(let i=0;i<qLen;i++){const t=qTasks[i]!;if(t!==task)pending.push(t)}
  }
- const returning=new Set<string>(),unresolved=new Set<string>(),ordinaryUnknown=new Set<string>(),seen=new Set<string>()
- const pendingExhaust=mowerExhaustTaskSignatures(data,pending,model.exhaustRoomContext?.(data))
+ const returning=new Set<string>(),unresolved=new Set<string>(),ordinaryUnknown=new Set<string>()
+ let seen:Set<string>|undefined
+ let hasExhaustCandidate=false
+ for(let i=0;i<pending.length;i++){
+  const t=pending[i]!
+  if(t.type===T.EXHAUST_OFF&&!t.backupGroupRequest&&!t.retainsExecution&&!hasOwnKeys(t.plan)){hasExhaustCandidate=true;break}
+ }
+ const pendingExhaust=hasExhaustCandidate?mowerExhaustTaskSignatures(data,pending,model.exhaustRoomContext?.(data)):EMPTY_EXHAUST_SIGS
  let simulation=projectMowerArrangements(data,[]),step=new MowerTask({type:task.type,plan:intent})
  step.groupShiftTransitions=mowerArrangementGroupTransitions(data,intent)
  const returningGroups=new Set<string>()
@@ -595,7 +661,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   const collectRequired=(source:MowerTask)=>{
    if(source.ordinaryCoordination||(source.type!==T.SHIFT_OFF&&source.type!==T.EXHAUST_OFF))return
    for(const room in source.plan){
-    if(!room.startsWith('dorm'))continue
+    if(!isDormRoom(room))continue
     const row=source.plan[room]!
     for(let i=0;i<row.length;i++){const name=row[i]!,op=dataOps[name];if(op&&!op.isResting())required.add(op.group?'group:'+op.group:'operator:'+name)}
    }
@@ -623,16 +689,18 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
  if(explicitSlots.size)for(const slot of explicitSlots)step.backupExplicitSlots.add(slot)
  clonePlanInto(step.dormFillPlan,task.dormFillPlan)
  const reservedPending:MowerTask[]=[]
- const isDormReplacement=(name:string)=>{const op=simulation.operators[name];return !!op&&op.currentRoom.startsWith('dorm')&&simulation.dormReplacementForSlot(name,op.currentRoom,op.currentIndex)}
+ const isDormReplacement=(name:string)=>{const op=simulation.operators[name];return !!op&&isDormRoom(op.currentRoom)&&simulation.dormReplacementForSlot(name,op.currentRoom,op.currentIndex)}
  const isMasteryBusy=(name:string)=>simulation.busyRestingNames.has(name)
  const restingOpts:MowerRestingOptions={...options,returning,returningGroups,isDormReplacement,isMasteryBusy}
+ const localQueue=new MowerTaskQueue()
+ const hasOptReservedNames=!!options.reservedNames?.size,hasOptReservedSlots=!!options.reservedSlots?.size
  for(let pass=0;pass<64;pass++){
   prepareMowerShiftBackup(simulation,step,model,pending)
   if(pass===0){intent=clonePlan(step.backupShiftIntent??step.plan);task.previewReturnVeto=step.previewReturnVeto}
   const conditions=step.backupShiftConditions??simulation.planConditions
   const prevSim=simulation
   simulation=model.swap(simulation,conditions,step.backupGroup)
-  invalidateMowerExhaustTasks(simulation,pending,pendingExhaust,model.exhaustRoomContext?.(simulation))
+  if(pendingExhaust.size>0&&(simulation!==prevSim||model.count>0))invalidateMowerExhaustTasks(simulation,pending,pendingExhaust,model.exhaustRoomContext?.(simulation))
   if(!initialCorrection)for(const group in step.groupShiftTransitions)if(!step.groupShiftTransitions[group]&&simulation.groupIsResting(group))returningGroups.add(group)
   let previousDormLayout:string|undefined
   if(simulation===prevSim&&hasOwnKeys(step.groupShiftTransitions)&&(hasAutoFreeBed(simulation)||simulation.hasMultiGroup()))previousDormLayout=dormRebalanceSignature(simulation)
@@ -643,25 +711,34 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    const t=pending[i]!
    if(t.type!==T.SHIFT_ON||t.retainsExecution||t.backupShiftActive||t.productShiftLocked||t.dormRecoveryRestore.length||hasOwnKeys(t.groupShiftExpected))reservedPending.push(t)
   }
-  const reserved=mowerDormTaskReservations(simulation,reservedPending)
-  if(options.reservedNames)for(const name of options.reservedNames)reserved.names.add(name)
-  if(options.reservedSlots)for(const slot of options.reservedSlots)reserved.slots.add(slot)
+  let reservedNames:ReadonlySet<string>,reservedSlots:ReadonlySet<string>
+  if(reservedPending.length>0||hasOptReservedNames||hasOptReservedSlots){
+   const reserved=mowerDormTaskReservations(simulation,reservedPending)
+   if(hasOptReservedNames)for(const name of options.reservedNames!)reserved.names.add(name)
+   if(hasOptReservedSlots)for(const slot of options.reservedSlots!)reserved.slots.add(slot)
+   reservedNames=reserved.names;reservedSlots=reserved.slots
+  }else{
+   reservedNames=EMPTY_STRING_SET;reservedSlots=EMPTY_STRING_SET
+  }
   let hasNonDormExplicit=false
   if(explicitSlots.size>0){
    for(const slot of explicitSlots){
-    if(slot.length>0&&!slot.startsWith('dorm')&&slot.charCodeAt(0)!==0){hasNonDormExplicit=true;break}
+    if(slot.length>0&&!isDormRoom(slot)&&slot.charCodeAt(0)!==0){hasNonDormExplicit=true;break}
    }
   }
-  const completed=hasNonDormExplicit?completeMowerBackupDepartureRecovery(simulation,step.plan,explicitSlots,reserved.slots,pending,false,true):clonePlan(step.plan)
+  const completed=hasNonDormExplicit?completeMowerBackupDepartureRecovery(simulation,step.plan,explicitSlots,reservedSlots,pending,false,true):clonePlan(step.plan)
   if(!completed)throw new MowerShiftPreviewError('副表下班干员尚无可用恢复床位，保留原任务')
-  const reservedBeds=explicitSlots.size?new Set([...reserved.slots,...explicitSlots]):reserved.slots
+  const reservedBeds=explicitSlots.size?(reservedSlots.size?new Set([...reservedSlots,...explicitSlots]):explicitSlots):reservedSlots
   const layoutChanged=simulation!==prevSim
    ?dormRebalanceSignature(prevSim)!==dormRebalanceSignature(simulation)
    :previousDormLayout!==undefined&&previousDormLayout!==dormRebalanceSignature(simulation)
-  step.plan=alphaPrioritizeRecovery(simulation,completed,EMPTY_PLAN,reservedBeds,reserved.names,layoutChanged)
-  step.plan=planMowerDormIsolation(simulation,step.plan,reservedBeds,reserved.names)
+  step.plan=alphaPrioritizeRecovery(simulation,completed,EMPTY_PLAN,reservedBeds,reservedNames,layoutChanged)
+  if(simulation.dormIsolation.length)step.plan=planMowerDormIsolation(simulation,step.plan,reservedBeds,reservedNames)
   if(!normalizeMowerSharedArrangement(simulation,step.plan,undefined,explicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
-  suppressMowerRetainedArrangements(simulation,step.plan,pending,dependencyProofs)
+  if(hasOwnKeys(step.plan)){
+   if(pending.length>0)suppressMowerRetainedArrangements(simulation,step.plan,pending,dependencyProofs)
+   else stripAllCurrentInPlace(step.plan)
+  }
   let returnPlan=step.plan
   if(initialCorrection){
    returnPlan=explicitPlan(step.plan,explicitSlots)
@@ -669,7 +746,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   }
   const simOpsMap=simulation.operators
   for(const room in returnPlan){
-   if(room.startsWith('dorm'))continue
+   if(isDormRoom(room))continue
    const row=returnPlan[room]!
    for(let i=0;i<row.length;i++){
     const name=row[i]!
@@ -680,7 +757,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   }
   let positions:Map<string,[string,number]>|undefined
   for(const room in step.plan){
-   if(!room.startsWith('dorm'))continue
+   if(!isDormRoom(room))continue
    const row=step.plan[room]!
    for(let i=0;i<row.length;i++){
     const name=row[i]!,op=simOpsMap[name]
@@ -700,16 +777,18 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
     else if(name!=='Current'){unresolved.delete(key);ordinaryUnknown.delete(key)}
    }
   }
-  let key=conditions.join(',')+'\x02'+(explicitSlots.size?[...explicitSlots].sort().join('\x01'):'')+'\x02'+(unresolved.size?[...unresolved].sort().join('\x01'):'')
-  const simOps=simulation.operatorList()
-  for(let i=0;i<simOps.length;i++){const op=simOps[i]!;key+='\x02'+op.name+'\x01'+op.currentRoom+'\x01'+op.currentIndex}
-  if(seen.has(key))throw new MowerShiftPreviewError('完整换班预演出现循环，保留原任务，暂不执行换人');seen.add(key)
-  const localQueue=new MowerTaskQueue()
+  if(pass>0){
+   const key=buildCycleSeenKey(conditions,explicitSlots,unresolved,simulation)
+   if(seen!.has(key))throw new MowerShiftPreviewError('完整换班预演出现循环，保留原任务，暂不执行换人')
+   seen!.add(key)
+  }
   const pLen=pending.length
   if(pLen){
    const clonedTasks=new Array<MowerTask>(pLen)
    for(let i=0;i<pLen;i++)clonedTasks[i]=cloneMowerShiftTask(pending[i]!)
    localQueue.tasks=clonedTasks
+  }else{
+   localQueue.tasks=[]
   }
   const previousLocalTaskCount=pLen
   const rest=mowerResting(simulation,localQueue,restingOpts)
@@ -728,12 +807,38 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   const reorder=mowerTryReorder(simulation,rest)
   if(reorder)mergeMowerPlanOverlay(rest,reorder,simulation)
   let next=stripMowerCurrent(rest),fill:MowerTaskPlan={}
-  if(!hasOwnKeys(next)){next=mowerCorrectionPlan(simulation,false,explicitSlots,pending,step);for(const room in next){const names=next[room]!;for(let index=0;index<names.length;index++){if(simulation.currentOperator(room,index)?.name===names[index])names[index]='Current'}}next=stripMowerCurrent(next)}
-  if(!hasOwnKeys(next)){fill=mowerAlphaFillPlan(simulation,pending);next=clonePlan(fill)}
-  if(unresolved.size>0)for(const room in next){const names=next[room]!;for(let index=0;index<names.length;index++){if(names[index]==='Free'&&unresolved.has(alphaPosition(room,index)))names[index]='Current'}}
-  next=stripMowerCurrent(next)
-  suppressMowerRetainedArrangements(simulation,next,pending,dependencyProofs)
+  if(!hasOwnKeys(next)){
+   next=mowerCorrectionPlan(simulation,false,explicitSlots,pending,step)
+   if(hasOwnKeys(next)){
+    const cPos=simulation._getValidPosIndex(),cByRoom=cPos.byRoom,cEpoch=cPos.epoch
+    for(const room in next){
+     const names=next[room]!,bucket=cByRoom[room],first=bucket!==undefined&&bucket.epoch===cEpoch?bucket.first:undefined
+     for(let index=0;index<names.length;index++){
+      const curOp=first?.[index]
+      if(curOp!==undefined&&curOp.name===names[index])names[index]='Current'
+     }
+    }
+    next=stripMowerCurrent(next)
+   }
+  }
+  if(!hasOwnKeys(next)){
+   fill=mowerAlphaFillPlan(simulation,pending)
+   if(hasOwnKeys(fill))next=clonePlan(fill)
+  }
   if(hasOwnKeys(next)){
+   if(unresolved.size>0){
+    for(const room in next){
+     const names=next[room]!
+     for(let index=0;index<names.length;index++){
+      if(names[index]==='Free'&&unresolved.has(alphaPosition(room,index)))names[index]='Current'
+     }
+    }
+    next=stripMowerCurrent(next)
+   }
+   if(pending.length>0&&hasOwnKeys(next))suppressMowerRetainedArrangements(simulation,next,pending,dependencyProofs)
+  }
+  if(hasOwnKeys(next)){
+   if(pass===0){seen=new Set<string>();seen.add(buildCycleSeenKey(conditions,explicitSlots,unresolved,simulation))}
    step=new MowerTask({type:T.SHIFT_OFF,plan:next})
    if(restRequests&&restRequests.length){
     step.ordinaryCoordination=true
@@ -745,10 +850,16 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    step.dormFillPlan=fill;continue
   }
   const final:MowerTaskPlan={},simPlan=simulation.plan,hasUnresolved=unresolved.size>0
+  const dPos=data._getValidPosIndex(),dByRoom=dPos.byRoom,dEpoch=dPos.epoch
+  const sPos=simulation._getValidPosIndex(),sByRoom=sPos.byRoom,sEpoch=sPos.epoch
+  const dOps=data.operators,sOps=simulation.operators
   for(const room in simPlan){
    const names=simPlan[room]!,len=names.length
+   const dBucket=dByRoom[room],dFirst=dBucket!==undefined&&dBucket.epoch===dEpoch?dBucket.first:undefined
+   const sBucket=sByRoom[room],sFirst=sBucket!==undefined&&sBucket.epoch===sEpoch?sBucket.first:undefined
    for(let index=0;index<len;index++){
-    const old=data.currentOperator(room,index)?.name??'',name=simulation.currentOperator(room,index)?.name??''
+    const dOp=dFirst?.[index],old=dOp!==undefined&&dOps[dOp.name]===dOp?dOp.name:(dOp!==undefined?data.currentOperator(room,index)?.name??'':'')
+    const sOp=sFirst?.[index],name=sOp!==undefined&&sOps[sOp.name]===sOp?sOp.name:(sOp!==undefined?simulation.currentOperator(room,index)?.name??'':'')
     if(old!==name||(hasUnresolved&&unresolved.has(alphaPosition(room,index)))){
      (final[room]??=new Array<string>(len).fill('Current'))[index]=name||'Free'
     }
@@ -760,16 +871,15 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   task.groupShiftTransitions=transitions
   const coordOut:string[]=[]
   if(ordinaryRequests.size){
-   const dOps=data.operators,sOps=simulation.operators
    for(const name of ordinaryRequests)if(!dOps[name]?.isResting()&&sOps[name]?.isResting())coordOut.push(name)
   }
   task.coordinationRequestNames=coordOut;task.ordinaryCoordination=coordOut.length>0
   task.backupExplicitSlots=explicitSlots
   task.backupShiftIntent=intent;task.backupShiftConditions=conditions.slice();task.backupGroup=simulation.backupGroup;task.plan=final
   inheritMowerBackupRefreshRules(task,coalesced)
-  const dormFill:MowerTaskPlan={},sOps=simulation.operators,hasOrdUnknown=ordinaryUnknown.size>0
+  const dormFill:MowerTaskPlan={},hasOrdUnknown=ordinaryUnknown.size>0
   for(const room in final){
-   if(!room.startsWith('dorm'))continue
+   if(!isDormRoom(room))continue
    const names=final[room]!,len=names.length,row=new Array<string>(len)
    for(let index=0;index<len;index++){
     const name=names[index]!
@@ -783,9 +893,8 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    for(let i=0;i<queue.tasks.length;i++){const t=queue.tasks[i]!;if(!coalesced.includes(t))kept.push(t)}
    queue.tasks=kept
   }
-  const dOps=data.operators
   for(const room in final){
-   if(!room.startsWith('dorm'))continue
+   if(!isDormRoom(room))continue
    const names=final[room]!
    for(let i=0;i<names.length;i++){const name=names[i]!;if(dOps[name])dOps[name]!.dormMoodFallback=sOps[name]!.dormMoodFallback}
   }

@@ -19,6 +19,7 @@ export type { CandidateBatchExecutor } from './candidateSimulation'
 import { CandidateSimulationCache } from './candidateSimulationCache'
 import { candidateExecutionOrder } from './candidateExecutionOrder'
 import { completeShiftScores, normalizeProductionShifts } from './combinationAllocation'
+import { cloneWorkspace } from './combinationModel'
 import type { CalculationReport } from '../domain/types'
 import { simulationReportToCalculationReport } from '../workbench/calculationBridge'
 import { applyGeneratedRecoveryPolicy } from './generatedRecoveryPolicy'
@@ -260,9 +261,12 @@ function* smartRosterSteps(
   const prepareWarmupPolicy = (workspace: RosterWorkspace): boolean =>
     applyGeneratedWarmupPolicy(workspace, inventory).valid
 
-  const hasProductionRoom = Object.values(base.mainPlan.facilities).some(
-    r => r.type === 'manufacture' || r.type === 'trading'
-  )
+  const baseFacilities = base.mainPlan.facilities
+  let hasProductionRoom = false
+  for (const roomKey in baseFacilities) {
+    const r = baseFacilities[roomKey as keyof typeof baseFacilities]
+    if (r.type === 'manufacture' || r.type === 'trading') { hasProductionRoom = true; break }
+  }
   if (!hasProductionRoom) {
     result.diagnostics.push({ code: 'NO_PRODUCTION_ROOM', message: '当前布局至少需要一个制造站或贸易站。' })
     return result
@@ -271,8 +275,11 @@ function* smartRosterSteps(
   // Identify user-locked positions and operators
   const lockedPositions = new Set<string>()
   const lockedOperators = new Set<string>()
-  for (const room of Object.values(base.mainPlan.facilities)) {
-    for (const [index, slot] of room.slots.entries()) {
+  for (const roomKey in baseFacilities) {
+    const room = baseFacilities[roomKey as keyof typeof baseFacilities]
+    const slots = room.slots
+    for (let index = 0; index < slots.length; index++) {
+      const slot = slots[index]!
       if (slot.occupant.kind === 'operator') {
         const id = resolveId(slot.occupant.operatorId)
         lockedPositions.add(`${room.roomId}:${index}`)
@@ -304,10 +311,19 @@ function* smartRosterSteps(
 
   // Deduplicate candidates by layout fingerprint
   const seenFingerprints = new Set<string>()
+  const fingerprintByWorkspace = new Map<RosterWorkspace, string>()
+  const getFingerprint = (ws: RosterWorkspace): string => {
+    let fp = fingerprintByWorkspace.get(ws)
+    if (fp === undefined) {
+      fp = workspaceFingerprint(ws)
+      fingerprintByWorkspace.set(ws, fp)
+    }
+    return fp
+  }
   const uniqueCandidates: SmartRosterCandidate[] = []
   for (let bIdx = 0; bIdx < molecularBranches.length; bIdx++) {
     const source = molecularBranches[bIdx]!
-    const branch = { ...source, workspace: structuredClone(source.workspace) }
+    const branch = { ...source, workspace: cloneWorkspace(source.workspace) }
     if (branch.workspace.compatibility.backupPlans.length) { result.diagnostics.push({ code: 'AUTOMATIC_BACKUP_PLANS_FORBIDDEN', message: '自动生成候选禁止携带副表' }); continue }
     const warmupPolicy = applyGeneratedWarmupPolicy(branch.workspace, inventory)
     if (!warmupPolicy.valid) {
@@ -315,7 +331,7 @@ function* smartRosterSteps(
       continue
     }
     applyGeneratedRecoveryPolicy(branch.workspace)
-    const fp = workspaceFingerprint(branch.workspace)
+    const fp = getFingerprint(branch.workspace)
     if (seenFingerprints.has(fp)) continue
     seenFingerprints.add(fp)
 
@@ -352,7 +368,7 @@ function* smartRosterSteps(
   })
   result.phases.calculation = computed.calculation
   result.diagnostics.push(...computed.diagnostics)
-  if (computed.workspace && !seenFingerprints.has(workspaceFingerprint(computed.workspace))) {
+  if (computed.workspace && !seenFingerprints.has(getFingerprint(computed.workspace))) {
     uniqueCandidates.push({ id: 'computed-assignment', workspace: computed.workspace,
       staticScore: completeShiftScores(computed.workspace, inventory)?.mean ?? null, simScore: null, diagnostics: [] })
   }
@@ -361,7 +377,7 @@ function* smartRosterSteps(
   for (const original of uniqueCandidates) {
     const workspace = proposeMorpheusDormKeeper(original.workspace, inventory, lockedPositions, lockedOperators)
     if (!workspace) continue
-    const fingerprint = workspaceFingerprint(workspace)
+    const fingerprint = getFingerprint(workspace)
     if (seenFingerprints.has(fingerprint)) continue
     seenFingerprints.add(fingerprint)
     uniqueCandidates.push({ id: original.id + '-dream', workspace, staticScore: null, simScore: null, diagnostics: [] })
@@ -381,7 +397,7 @@ function* smartRosterSteps(
         simScore: null, diagnostics: [] })), ...uniqueCandidates]
     const selected: SmartRosterCandidate[] = [], fingerprints = new Set<string>()
     for (const candidate of ordered) {
-      const fingerprint = workspaceFingerprint(candidate.workspace)
+      const fingerprint = getFingerprint(candidate.workspace)
       if (fingerprints.has(fingerprint)) continue
       fingerprints.add(fingerprint); selected.push(candidate)
       if (selected.length >= 4) break
@@ -391,7 +407,7 @@ function* smartRosterSteps(
     const crews = generateContextualCrewCandidates(uniqueCandidates, inventory, { lockedPositions, lockedOperators, maxCandidates: 2 })
     result.diagnostics.push(...crews.diagnostics)
     for (const candidate of crews.candidates) {
-      const fingerprint = workspaceFingerprint(candidate.workspace)
+      const fingerprint = getFingerprint(candidate.workspace)
       if (seenFingerprints.has(fingerprint)) continue
       seenFingerprints.add(fingerprint)
       uniqueCandidates.push({ ...candidate, staticScore: null, simScore: null, diagnostics: [] })
@@ -505,7 +521,7 @@ function* smartRosterSteps(
     return result
   }
 
-  let finalWorkspace = structuredClone(bestSimCandidate.workspace)
+  let finalWorkspace = cloneWorkspace(bestSimCandidate.workspace)
   let finalScore = bestSimCandidate.simScore ?? 0
   result.diagnostics.push(...bestSimCandidate.diagnostics.filter(message => message.includes('次完整主替评估预算'))
     .map(message => ({ code: 'COMBINATION_SEARCH_LIMIT', message })))
@@ -517,7 +533,7 @@ function* smartRosterSteps(
   // First calculate income, then order complete physical shifts by output/hour.
   // A changed workspace must receive its own simulation result before export.
   onProgress?.({ phase: 'searching', phaseProgress: 0.05, label: '阶段 3/3: 首次收益计算后，按每小时产出验证主替排序...' })
-  const ordered = structuredClone(finalWorkspace)
+  const ordered = cloneWorkspace(finalWorkspace)
   const ordering = normalizeProductionShifts(ordered, inventory, { lockedPositions, lockedOperators,
     requireWarmupExhaustion: true, warmupInventory: inventory }, 'hourly-output')
   result.diagnostics.push(...ordering.map(message => ({ code: 'PRODUCTION_SHIFT_CONSTRAINT', message })))
@@ -633,7 +649,7 @@ function* smartRosterSteps(
           gain,
           result: searchResult,
         }
-        const candidate = structuredClone(searchResult.bestWorkspace)
+        const candidate = cloneWorkspace(searchResult.bestWorkspace)
         const job = simulationJob(candidate), cached = cache.get(job)
         const verified = cached ?? simulateCandidate(job)
         if (!cached) cache.remember(cache.key(job), verified)
@@ -676,20 +692,28 @@ function* smartRosterSteps(
     })
     const joint = yield* jointBackupSearchSteps({
       primaryCandidates: [{ id: 'verified-plain', workspace: finalWorkspace }, ...uniqueCandidates],
-      entries, inventory, baseline: { workspace: finalWorkspace, score: finalScore, summary: cache.get(simulationJob(structuredClone(finalWorkspace))) },
+      entries, inventory, baseline: { workspace: finalWorkspace, score: finalScore, summary: cache.get(simulationJob(cloneWorkspace(finalWorkspace))) },
       lockedPositions, lockedOperators, cache, makeJob: simulationJob, maxCandidates: 4,
       maxSimulations: options.optimizationMaxSimulations, timeBudgetMs: options.optimizationTimeBudgetMs,
       onProgress: (completed, total, bestScore) => onProgress?.({ phase: 'searching', phaseProgress: completed / Math.max(1, total),
         currentTrial: completed, totalTrials: total, bestScore, label: `条件副表联合比较：已完成 ${completed}/${total}，按实际工休与产出保留完整方案…` }),
       onIncumbent: incumbent => {
-        const summary = cache.get(simulationJob(structuredClone(incumbent.workspace), incumbent.generatedBackup))
+        if (!onProgress) return
+        const summary = cache.get(simulationJob(cloneWorkspace(incumbent.workspace), incumbent.generatedBackup))
         if (!isQualifiedCandidateSimulation(summary)) return
-        const snapshot: SmartRosterResult = { ...structuredClone(result), status: 'draft',
-          workspace: structuredClone(incumbent.workspace), score: summary.simScore,
-          calculationReport: structuredClone(summary.calculationReport), specialOperators: structuredClone(summary.specialOperators ?? []),
-          diagnostics: [...structuredClone(result.diagnostics), ...structuredClone(incumbent.diagnostics)],
-          phases: { ...structuredClone(result.phases), jointBackup: phase(incumbent) } }
-        onProgress?.({ phase: 'searching', phaseProgress: 0, bestScore: snapshot.score ?? undefined,
+        const snapshot: SmartRosterResult = {
+          status: 'draft',
+          workspace: cloneWorkspace(incumbent.workspace),
+          score: summary.simScore,
+          calculationReport: summary.calculationReport,
+          specialOperators: summary.specialOperators ?? [],
+          diagnostics: [
+            ...result.diagnostics.map(d => ({ ...d })),
+            ...incumbent.diagnostics.map(d => ({ ...d })),
+          ],
+          phases: { ...structuredClone(result.phases), jointBackup: phase(incumbent) },
+        }
+        onProgress({ phase: 'searching', phaseProgress: 0, bestScore: snapshot.score ?? undefined,
           label: '完整排班已就绪，正在预算内逐份比较条件副表。', incumbent: snapshot })
       },
     })
@@ -752,10 +776,18 @@ function* smartRosterSteps(
   result.workspace = finalWorkspace
   result.score = finalScore
 
+  let selectedEvidence = cachedFinal
   if (options.enableMainOptimization === true && options.enableBackupGeneration !== true) {
     const baseline: MainRosterOptimizationBaseline = { status: result.status, workspace: result.workspace, score: result.score,
       diagnostics: result.diagnostics, specialOperators: result.specialOperators, calculationReport: result.calculationReport }
-    let lastConfirmed: MainRosterOptimizationBaseline & { summary?: MainRosterOptimizationSummary } = structuredClone(baseline)
+    let lastConfirmed: MainRosterOptimizationBaseline & { summary?: MainRosterOptimizationSummary } = {
+      status: baseline.status,
+      workspace: baseline.workspace ? cloneWorkspace(baseline.workspace) : null,
+      score: baseline.score,
+      diagnostics: baseline.diagnostics.map(d => ({ ...d })),
+      specialOperators: baseline.specialOperators.map(s => ({ ...s })),
+      calculationReport: baseline.calculationReport ? structuredClone(baseline.calculationReport) : undefined,
+    }
     const adopt = ({ summary, ...candidate }: typeof lastConfirmed) => {
       Object.assign(result, candidate)
       if (summary) result.phases.mainOptimization = summary
@@ -787,11 +819,11 @@ function* smartRosterSteps(
       result.diagnostics.push({ code: 'MAIN_OPTIMIZATION_FAILED', message: `持续优化未完成，保留最近已完成排班及其同次报告：${error instanceof Error ? error.message : String(error)}` })
     }
     finalScore = result.score ?? finalScore
+    selectedEvidence = result.workspace ? cache.get(simulationJob(cloneWorkspace(result.workspace), finalGeneratedBackup)) : undefined
   } else if (options.enableMainOptimization === true) {
     result.diagnostics.push({ code: 'MAIN_OPTIMIZATION_BACKUP_UNSUPPORTED', message: '持续主班优化与条件副表实验分别运行，本次保留副表实验结果。' })
   }
 
-  const selectedEvidence = result.workspace ? cache.get(simulationJob(structuredClone(result.workspace), finalGeneratedBackup)) : undefined
   const selectedIssues = selectedEvidence?.quality?.issues ?? []
   const selectedQualified = isQualifiedCandidateSimulation(selectedEvidence)
   if (!selectedQualified) {

@@ -7,7 +7,7 @@ import {mowerVerifiedRecoveryDependencyReturn,mowerRecoveryDependencyProofs} fro
 import {mowerOrdinaryCoordinationNeeded,mowerPendingExhaust} from './mowerExhaustPolicy'
 import {hasSingleRecoverySkill} from '../engine/singleRecoveryEligibility'
 import {retainMowerFailedTask,resumeMowerFailedTasks} from './mowerTaskFailure'
-import {syncMowerReplacementChecks,runMowerReplacementCheck,invalidateMowerReplacementChecks,type MowerReplacementCheckOptions} from './mowerReplacementCheck'
+import {syncMowerReplacementChecks,runMowerReplacementCheck,invalidateMowerReplacementChecks,mowerReplacementCheckLastSyncHadTargets,type MowerReplacementCheckOptions} from './mowerReplacementCheck'
 import {rememberMowerGroupTargets,prepareMowerGroupExecutionTargets,relocateMowerGroupTargets,enforceMowerGroupTargets,completeMowerGroupConfirmation,cancelMowerReleasedGroupTargets} from './mowerGroupConfirmation'
 import {mowerGroupShiftPredecessors,MowerGroupPredecessorBlocked} from './mowerGroupPredecessors'
 import {mowerArrangementGroupTransitions,normalizeMowerSharedArrangement,commitMowerGroupShifts} from './mowerSharedGroups'
@@ -111,6 +111,7 @@ const slotIndex=(id:string)=>Number(id.slice(id.lastIndexOf('_')+1))
 const isConfiguredTradeRoom=(config:RuntimeConfig,room:string)=>config.runOrderPolicies?.some(policy=>policy.roomId===room)??false
 const hasOwnKeys=(obj:Record<string,unknown>|undefined):boolean=>{if(!obj)return false;for(const _ in obj)return true;return false}
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
+const EMPTY_NUMBER_ARRAY:readonly number[]=[]
 const EMPTY_GROUP_TRANSITIONS:Record<string,boolean>={}
 const TRUE_EXHAUST_ROOMS:ReadonlySet<string>=new Set(['central'])
 const publicOccupiedScratch=new Set<string>()
@@ -120,12 +121,15 @@ const TWO_HALF_HOUR_MICROS=toMowerMicros(2.5)
 
 interface ReplacementSyncCache {
  valid:boolean
+ emptyFastPath:boolean
  data:MowerSchedulingData
+ opsRef:readonly MowerOperatorState[]
  config:RuntimeConfig
  initial:boolean
  products:Readonly<Record<string,string|null>>|undefined
  refreshDrainedLen:number
  nextDueTaskMicros:number
+ nextActiveCheckMicros:number
  hasActiveCheck:boolean
  wgLen:number
  wrLen:number
@@ -178,31 +182,38 @@ interface EmptyCorrectionCache {
 interface FailedResumeCache {
  valid:boolean
  data:MowerSchedulingData
+ opsRef:readonly MowerOperatorState[]
  config:RuntimeConfig
  products:Readonly<Record<string,string|null>>|undefined
  syncEpoch:number
+ planMutEpoch:number
  posMutationEpoch:number
  physMutEpoch:number
+ hasNonEmptySets:boolean
  busySize:number
  exclSize:number
  resProdRepSize:number
  resProdBedSize:number
  backupGroupTasksLen:number
+ planCondLen:number
+ planCondVals:boolean[]
  opCount:number
  groupShiftCount:number
  groupShiftKeys:string[]
  groupShiftVals:boolean[]
- taskCount:number
+ resCount:number
  tasks:MowerTask[]
  taskFailures:unknown[]
  taskPlans:MowerTaskPlan[]
  taskExps:Record<string,string>[]
  taskTrans:Record<string,boolean>[]
  taskFlags:number[]
+ failedCount:number
+ failedFailures:unknown[]
+ obsData?:MowerSchedulingData
+ obsOpsRef?:readonly MowerOperatorState[]
  obsCount:number
  obsOps:MowerOperatorState[]
- obsRooms:string[]
- obsIndices:number[]
  obsTimes:(number|null)[]
 }
 interface CoordForecastCacheEntry {
@@ -225,26 +236,44 @@ interface SourcePerfCache {
  syncEpoch:number
  physicalEpoch:number
  planMutEpoch:number
+ physEpochsState?:RuntimeState
+ physEpochs?:MowerPhysicalMutationEpochs
  lastProjectedData?:MowerSchedulingData
  lastProjectedPhysicalEpoch:number
- lastProjectedPhysMutEpoch:number
+ lastProjectedOccBedCfgEpoch:number
  lastProjectedPosEpoch:number
  lastProjectedExclSize:number
  lastProjectedOcc?:Record<string,string>
  lastProjectedBedOcc?:Record<string,string>
  highOpsData?:MowerSchedulingData
  highOps?:MowerOperatorState[]
+ highOpsNonDorm?:Uint8Array
  lastTaskProjData?:MowerSchedulingData
  lastTaskProjPlanMutEpoch:number
  lastReturnDeadlines?:Record<string,number>
- projTaskCount:number
- projTasks:MowerTask[]
- projTaskTimes:number[]
- projTaskTypes:unknown[]
- projTaskPlans:MowerTaskPlan[]
+ projShiftOnCount:number
+ projShiftOnTasks:MowerTask[]
+ projShiftOnTimes:number[]
+ projShiftOnPlans:MowerTaskPlan[]
  groupShiftsReadyData?:MowerSchedulingData
  onRoomChangedState?:RuntimeState
  onRoomChanged?:(changed:MowerOperatorState,started?:boolean)=>void
+ boundState?:RuntimeState
+ boundRates?:RuntimeRates
+ skipFn?:()=>void
+ dependencyReturnFn?:(data:MowerSchedulingData,retained:MowerTask,candidate:MowerTask,pending:readonly MowerTask[])=>boolean
+ onSolverExceptionFn?:(error:unknown)=>void
+ isDormReplacementFn?:(n:string)=>boolean
+ isMasteryBusyFn?:(n:string)=>boolean
+ onSolverBlockedFn?:(names:string[])=>void
+ coordRatesFn?:(projected:MowerSchedulingData)=>{work:Readonly<Record<string,number>>;recovery:Readonly<Record<string,number>>}|undefined
+ workSlotsPos?:RuntimeConfig['positions']
+ workSlotsLen:number
+ workSlotsSet?:Set<string>
+ bedSlotsRef?:RuntimeConfig['beds']
+ bedSlotsLen:number
+ bedSlotsSet?:Set<string>
+ bedRoomsSet?:Set<string>
  ptValid:boolean
  ptData?:MowerSchedulingData
  ptTasksRef?:MowerTask[]
@@ -261,8 +290,23 @@ interface SourcePerfCache {
 const sourcePerfMap=new WeakMap<MowerSourceRuntime,SourcePerfCache>()
 function getSourcePerf(source:MowerSourceRuntime):SourcePerfCache {
  let perf=sourcePerfMap.get(source)
- if(!perf){perf={syncEpoch:0,physicalEpoch:0,planMutEpoch:0,lastProjectedPhysicalEpoch:-1,lastProjectedPhysMutEpoch:-1,lastProjectedPosEpoch:-1,lastProjectedExclSize:-1,lastTaskProjPlanMutEpoch:-1,projTaskCount:-1,projTasks:[],projTaskTimes:[],projTaskTypes:[],projTaskPlans:[],ptValid:false,ptTasksLen:-1,ptHasNonEmpty:false,ptTasks:[],ptExpRefs:[]};sourcePerfMap.set(source,perf)}
+ if(!perf){perf={syncEpoch:0,physicalEpoch:0,planMutEpoch:0,lastProjectedPhysicalEpoch:-1,lastProjectedOccBedCfgEpoch:-1,lastProjectedPosEpoch:-1,lastProjectedExclSize:-1,lastTaskProjPlanMutEpoch:-1,projShiftOnCount:-1,projShiftOnTasks:[],projShiftOnTimes:[],projShiftOnPlans:[],workSlotsLen:-1,bedSlotsLen:-1,ptValid:false,ptTasksLen:-1,ptHasNonEmpty:false,ptTasks:[],ptExpRefs:[]};sourcePerfMap.set(source,perf)}
  return perf
+}
+function getCachedPhysEpochs(s:RuntimeState,perf:SourcePerfCache):MowerPhysicalMutationEpochs {
+ if(perf.physEpochsState===s&&perf.physEpochs)return perf.physEpochs
+ const e=getMowerPhysicalMutationEpochs(s)
+ perf.physEpochsState=s
+ perf.physEpochs=e
+ return e
+}
+function getCachedPhysMutEpoch(s:RuntimeState,perf:SourcePerfCache):number {
+ const e=getCachedPhysEpochs(s,perf)
+ return e.occ+e.bed+e.morale+e.config
+}
+function getCachedOccBedCfgEpoch(s:RuntimeState,perf:SourcePerfCache):number {
+ const e=getCachedPhysEpochs(s,perf)
+ return e.occ+e.bed+e.config
 }
 function markSyncDirty(source:MowerSourceRuntime):void {
  getSourcePerf(source).syncEpoch++
@@ -272,6 +316,9 @@ function markPhysicalDirty(source:MowerSourceRuntime):void {
  perf.syncEpoch++
  perf.physicalEpoch++
 }
+function isReservingOrFailedTask(t:MowerTask):boolean {
+ return !!(t.executionFailure||t.executionRetained||t.backupShiftActive||t.productShiftLocked||t.dormRecoveryRestore.length||t.urgentRecoveryReservedNames.length||t.urgentRecoveryReservedSlots.length||hasOwnKeys(t.groupShiftExpected))
+}
 function tryResumeFailedTasks(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):boolean {
  const queue=source.queue,tasks=queue.tasks,tLen=tasks.length
  let hasFailed=false
@@ -280,47 +327,63 @@ function tryResumeFailedTasks(s:RuntimeState,source:MowerSourceRuntime,perf:Sour
   if(t.executionFailure&&!t.replacementCheck){hasFailed=true;break}
  }
  if(!hasFailed)return false
- const data=source.data,curPhysMutEpoch=getMowerPhysicalMutationEpoch(s),ops=data.operatorList()
+ const data=source.data,curPhysMutEpoch=getCachedPhysMutEpoch(s,perf),ops=data.operatorList()
  const c=perf.failedResume
  if(
   c!==undefined&&
   c.valid&&
   c.data===data&&
+  c.opsRef===ops&&
   c.config===s.config&&
   c.products===s.mowerFacilityProducts&&
-  c.syncEpoch===perf.syncEpoch&&
   c.posMutationEpoch===data.posMutationEpoch&&
+  c.planMutEpoch===perf.planMutEpoch&&
   c.physMutEpoch===curPhysMutEpoch&&
+  (!c.hasNonEmptySets||c.syncEpoch===perf.syncEpoch)&&
   c.busySize===data.busyRestingNames.size&&
   c.exclSize===data.excludedCandidates.size&&
   c.resProdRepSize===data.reservedProductReplacements.size&&
   c.resProdBedSize===data.reservedProductBeds.size&&
   c.backupGroupTasksLen===data.backupGroupTasks.length&&
-  c.opCount===ops.length&&
-  c.taskCount===tLen
+  c.opCount===ops.length
  ){
   let match=true
-  const gs=data.groupShiftState
-  let gsCount=0
-  for(const k in gs){
-   if(gsCount>=c.groupShiftCount||c.groupShiftKeys[gsCount]!==k||c.groupShiftVals[gsCount]!==gs[k]){match=false;break}
-   gsCount++
-  }
-  if(match&&gsCount!==c.groupShiftCount)match=false
-  if(match){
-   const cTasks=c.tasks,cFails=c.taskFailures,cPlans=c.taskPlans,cExps=c.taskExps,cTrans=c.taskTrans,cFlags=c.taskFlags
-   for(let i=0;i<tLen;i++){
-    const t=tasks[i]!
-    const flags=(t.retainsExecution?1:0)|(t.backupShiftActive?2:0)|(t.productShiftLocked?4:0)
-    if(t!==cTasks[i]||t.executionFailure!==cFails[i]||t.plan!==cPlans[i]||t.groupShiftExpected!==cExps[i]||t.groupShiftTransitions!==cTrans[i]||flags!==cFlags[i]){match=false;break}
+  if(c.backupGroupTasksLen>0){
+   const conds=data.planConditions
+   if(conds.length!==c.planCondLen){match=false}
+   else{
+    const cVals=c.planCondVals
+    for(let i=0;i<conds.length;i++)if(conds[i]!==cVals[i]){match=false;break}
    }
   }
   if(match){
-   const obsOps=c.obsOps,obsRooms=c.obsRooms,obsIndices=c.obsIndices,obsTimes=c.obsTimes,obsLen=c.obsCount
+   const gs=data.groupShiftState
+   let gsCount=0
+   for(const k in gs){
+    if(gsCount>=c.groupShiftCount||c.groupShiftKeys[gsCount]!==k||c.groupShiftVals[gsCount]!==gs[k]){match=false;break}
+    gsCount++
+   }
+   if(match&&gsCount!==c.groupShiftCount)match=false
+  }
+  if(match){
+   const cTasks=c.tasks,cFails=c.taskFailures,cPlans=c.taskPlans,cExps=c.taskExps,cTrans=c.taskTrans,cFlags=c.taskFlags,cResCount=c.resCount
+   let rIdx=0
+   for(let i=0;i<tLen;i++){
+    const t=tasks[i]!
+    if(!isReservingOrFailedTask(t))continue
+    if(rIdx>=cResCount){match=false;break}
+    const flags=(t.executionRetained?1:0)|(t.backupShiftActive?2:0)|(t.productShiftLocked?4:0)|(t.dormRecoveryRestore.length?8:0)|(t.urgentRecoveryReservedNames.length?16:0)|(t.urgentRecoveryReservedSlots.length?32:0)
+    if(t!==cTasks[rIdx]||t.executionFailure!==cFails[rIdx]||t.plan!==cPlans[rIdx]||t.groupShiftExpected!==cExps[rIdx]||t.groupShiftTransitions!==cTrans[rIdx]||flags!==cFlags[rIdx]){match=false;break}
+    rIdx++
+   }
+   if(match&&rIdx!==cResCount)match=false
+  }
+  if(match){
+   const obsOps=c.obsOps,obsTimes=c.obsTimes,obsLen=c.obsCount
    for(let i=0;i<obsLen;i++){
     const op=obsOps[i]!
     const ts=op.moodIsPrediction?null:(op.timeStampMicros??null)
-    if(op.currentRoom!==obsRooms[i]||op.currentIndex!==obsIndices[i]||ts!==obsTimes[i]){match=false;break}
+    if(ts!==obsTimes[i]){match=false;break}
    }
   }
   if(match)return false
@@ -346,34 +409,70 @@ function tryResumeFailedTasks(s:RuntimeState,source:MowerSourceRuntime,perf:Sour
  let entry=perf.failedResume
  if(!entry){
   entry={
-   valid:false,data,config:s.config,products:s.mowerFacilityProducts,
-   syncEpoch:0,posMutationEpoch:0,physMutEpoch:0,busySize:0,exclSize:0,resProdRepSize:0,resProdBedSize:0,backupGroupTasksLen:0,opCount:0,
+   valid:false,data,opsRef:ops,config:s.config,products:s.mowerFacilityProducts,
+   syncEpoch:0,planMutEpoch:0,posMutationEpoch:0,physMutEpoch:0,hasNonEmptySets:false,
+   busySize:0,exclSize:0,resProdRepSize:0,resProdBedSize:0,backupGroupTasksLen:0,planCondLen:0,planCondVals:[],opCount:0,
    groupShiftCount:0,groupShiftKeys:[],groupShiftVals:[],
-   taskCount:0,tasks:[],taskFailures:[],taskPlans:[],taskExps:[],taskTrans:[],taskFlags:[],
-   obsCount:0,obsOps:[],obsRooms:[],obsIndices:[],obsTimes:[],
+   resCount:0,tasks:[],taskFailures:[],taskPlans:[],taskExps:[],taskTrans:[],taskFlags:[],
+   failedCount:0,failedFailures:[],
+   obsCount:0,obsOps:[],obsTimes:[],
   }
   perf.failedResume=entry
  }
- entry.data=data;entry.config=s.config;entry.products=s.mowerFacilityProducts
- entry.syncEpoch=perf.syncEpoch;entry.posMutationEpoch=data.posMutationEpoch;entry.physMutEpoch=curPhysMutEpoch
- entry.busySize=data.busyRestingNames.size;entry.exclSize=data.excludedCandidates.size
- entry.resProdRepSize=data.reservedProductReplacements.size;entry.resProdBedSize=data.reservedProductBeds.size
- entry.backupGroupTasksLen=data.backupGroupTasks.length;entry.opCount=data.operatorList().length
+ const postOps=data.operatorList()
+ const sameObsSource=entry.obsData===data&&entry.obsOpsRef===postOps
+ entry.data=data;entry.opsRef=postOps;entry.config=s.config;entry.products=s.mowerFacilityProducts
+ entry.syncEpoch=perf.syncEpoch;entry.planMutEpoch=perf.planMutEpoch;entry.posMutationEpoch=data.posMutationEpoch;entry.physMutEpoch=curPhysMutEpoch
+ const busySize=data.busyRestingNames.size,exclSize=data.excludedCandidates.size
+ const resProdRepSize=data.reservedProductReplacements.size,resProdBedSize=data.reservedProductBeds.size
+ entry.busySize=busySize;entry.exclSize=exclSize;entry.resProdRepSize=resProdRepSize;entry.resProdBedSize=resProdBedSize
+ entry.hasNonEmptySets=(busySize|exclSize|resProdRepSize|resProdBedSize)!==0
+ entry.backupGroupTasksLen=data.backupGroupTasks.length
+ if(entry.backupGroupTasksLen>0){
+  const conds=data.planConditions
+  entry.planCondLen=conds.length
+  for(let i=0;i<conds.length;i++)entry.planCondVals[i]=conds[i]!
+ }else{
+  entry.planCondLen=0
+ }
+ entry.opCount=postOps.length
  let gsCount=0
  const gs=data.groupShiftState
  for(const k in gs){entry.groupShiftKeys[gsCount]=k;entry.groupShiftVals[gsCount]=gs[k]!;gsCount++}
  entry.groupShiftCount=gsCount
- entry.taskCount=postLen
- failedObsSeenScratch.clear()
- let obsCount=0
- const opMap=data.operators
+ let rIdx=0,fIdx=0,sameFailures=sameObsSource
+ const prevFailedCount=entry.failedCount,prevFailedFailures=entry.failedFailures
  for(let i=0;i<postLen;i++){
   const t=postTasks[i]!
-  entry.tasks[i]=t;entry.taskFailures[i]=t.executionFailure;entry.taskPlans[i]=t.plan
-  entry.taskExps[i]=t.groupShiftExpected;entry.taskTrans[i]=t.groupShiftTransitions
-  entry.taskFlags[i]=(t.retainsExecution?1:0)|(t.backupShiftActive?2:0)|(t.productShiftLocked?4:0)
+  if(!isReservingOrFailedTask(t))continue
+  entry.tasks[rIdx]=t;entry.taskFailures[rIdx]=t.executionFailure;entry.taskPlans[rIdx]=t.plan
+  entry.taskExps[rIdx]=t.groupShiftExpected;entry.taskTrans[rIdx]=t.groupShiftTransitions
+  entry.taskFlags[rIdx]=(t.executionRetained?1:0)|(t.backupShiftActive?2:0)|(t.productShiftLocked?4:0)|(t.dormRecoveryRestore.length?8:0)|(t.urgentRecoveryReservedNames.length?16:0)|(t.urgentRecoveryReservedSlots.length?32:0)
+  rIdx++
   const f=t.executionFailure
   if(f&&!t.replacementCheck){
+   if(sameFailures&&(fIdx>=prevFailedCount||prevFailedFailures[fIdx]!==f))sameFailures=false
+   prevFailedFailures[fIdx]=f
+   fIdx++
+  }
+ }
+ if(fIdx!==prevFailedCount)sameFailures=false
+ entry.resCount=rIdx
+ entry.failedCount=fIdx
+ if(entry.tasks.length>rIdx){entry.tasks.length=rIdx;entry.taskFailures.length=rIdx;entry.taskPlans.length=rIdx;entry.taskExps.length=rIdx;entry.taskTrans.length=rIdx}
+ if(prevFailedFailures.length>fIdx)prevFailedFailures.length=fIdx
+ if(sameFailures){
+  const obsOps=entry.obsOps,obsTimes=entry.obsTimes,obsLen=entry.obsCount
+  for(let i=0;i<obsLen;i++){
+   const op=obsOps[i]!
+   obsTimes[i]=op.moodIsPrediction?null:(op.timeStampMicros??null)
+  }
+ }else{
+  failedObsSeenScratch.clear()
+  let obsCount=0
+  const opMap=data.operators
+  for(let i=0;i<fIdx;i++){
+   const f=prevFailedFailures[i] as {snapshot:{observations:Record<string,unknown>}}
    const obs=f.snapshot.observations
    for(const name in obs){
     if(failedObsSeenScratch.has(name))continue
@@ -381,17 +480,16 @@ function tryResumeFailedTasks(s:RuntimeState,source:MowerSourceRuntime,perf:Sour
     if(!op)continue
     failedObsSeenScratch.add(name)
     entry.obsOps[obsCount]=op
-    entry.obsRooms[obsCount]=op.currentRoom
-    entry.obsIndices[obsCount]=op.currentIndex
     entry.obsTimes[obsCount]=op.moodIsPrediction?null:(op.timeStampMicros??null)
     obsCount++
    }
   }
+  failedObsSeenScratch.clear()
+  if(entry.obsOps.length>obsCount)entry.obsOps.length=obsCount
+  entry.obsCount=obsCount
+  entry.obsData=data
+  entry.obsOpsRef=postOps
  }
- failedObsSeenScratch.clear()
- if(entry.tasks.length>postLen){entry.tasks.length=postLen;entry.taskFailures.length=postLen;entry.taskPlans.length=postLen;entry.taskExps.length=postLen;entry.taskTrans.length=postLen}
- if(entry.obsOps.length>obsCount)entry.obsOps.length=obsCount
- entry.obsCount=obsCount
  entry.valid=true
  return false
 }
@@ -433,6 +531,26 @@ function findFirstTask(queue:MowerTaskQueue,ignoreRunOrders:boolean):MowerTask|u
  return undefined
 }
 const roomSlotNamesCache=new Map<string,string[]>()
+const groupReturnKeyCache=new Map<string,string>()
+const slotReturnKeyCache=new Map<string,string>()
+const INDEX_SEQUENCES:readonly (readonly number[])[]=[[],[0],[0,1],[0,1,2],[0,1,2,3],[0,1,2,3,4]]
+function getRoomIndexSequence(len:number):readonly number[] {
+ if(len<INDEX_SEQUENCES.length)return INDEX_SEQUENCES[len]!
+ const out=new Array<number>(len)
+ for(let i=0;i<len;i++)out[i]=i
+ return out
+}
+function getGroupReturnKey(group:string):string {
+ let k=groupReturnKeyCache.get(group)
+ if(k===undefined){k='group:'+group;groupReturnKeyCache.set(group,k)}
+ return k
+}
+function getSlotReturnKey(room:string,index:number):string {
+ const slot=index>=0?getRoomSlots(room,index+1)[index]!:room+'_'+index
+ let k=slotReturnKeyCache.get(slot)
+ if(k===undefined){k='slot:'+slot;slotReturnKeyCache.set(slot,k)}
+ return k
+}
 function getRoomSlots(room:string,minLen:number):string[] {
  let slots=roomSlotNamesCache.get(room)
  if(!slots){
@@ -452,57 +570,84 @@ const confirmConcreteNamesScratch:string[]=[]
 function isReplacementSyncCacheValid(cache:ReplacementSyncCache,s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):boolean {
  if(!cache.valid)return false
  const data=source.data
- if(cache.data!==data||cache.config!==s.config||cache.initial!==source.initial||cache.products!==s.mowerFacilityProducts||cache.syncEpoch!==perf.syncEpoch)return false
- if(cache.posMutationEpoch!==data.posMutationEpoch||cache.idleDormRefreshEpoch!==data.idleDormRefreshEpoch||cache.physMutEpoch!==getMowerPhysicalMutationEpoch(s))return false
+ if(cache.data!==data||cache.config!==s.config||cache.initial!==source.initial||cache.posMutationEpoch!==data.posMutationEpoch)return false
+ const ops=data.operatorList()
+ if(cache.opsRef!==ops||ops.length!==cache.opCount)return false
+ const tasks=source.queue.tasks,tLen=tasks.length
+ if(cache.emptyFastPath){
+  for(let i=0;i<tLen;i++)if(tasks[i]!.replacementCheck)return false
+  return true
+ }
+ if(cache.products!==s.mowerFacilityProducts||cache.syncEpoch!==perf.syncEpoch)return false
+ if(cache.idleDormRefreshEpoch!==data.idleDormRefreshEpoch||cache.physMutEpoch!==getCachedPhysMutEpoch(s,perf))return false
  if(data.nowMicros>=cache.nextDueTaskMicros)return false
  if(data.pendingGroupTransitions!==EMPTY_GROUP_TRANSITIONS&&hasOwnKeys(data.pendingGroupTransitions))return false
  if((s.config.mowerSourceRules?.refreshDrained.length??0)!==cache.refreshDrainedLen)return false
  if((source.waitingGroupShifts?.length??0)!==cache.wgLen||(source.waitingRecovery?.length??0)!==cache.wrLen)return false
  if(data.busyRestingNames.size!==cache.busySize||data.reservedProductReplacements.size!==cache.resProdRepSize||data.reservedProductBeds.size!==cache.resProdBedSize||data.excludedCandidates.size!==cache.exclSize)return false
- if(data.operatorList().length!==cache.opCount)return false
- const tasks=source.queue.tasks,tLen=tasks.length
  if(tLen!==cache.taskCount)return false
  for(let i=0;i<tLen;i++){
   const t=tasks[i]!
   if(t!==cache.tasks[i]||t.timeMicros!==cache.taskTimes[i]||t.plan!==cache.taskPlans[i])return false
-  const flags=(t.executionFailure?1:0)|(t.backupShiftActive?2:0)|(t.retainsExecution?4:0)|(t.replacementCheck?8:0)
+  const flags=(t.executionFailure?1:0)|(t.backupShiftActive?2:0)|(t.executionRetained?4:0)|(t.replacementCheck?8:0)
   if(flags!==cache.taskFlags[i])return false
   if((t.replacementCheck?.revision??-1)!==cache.taskRevs[i])return false
  }
  return true
 }
-function captureReplacementSyncCache(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):void {
+function captureReplacementSyncCache(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache,emergencyFrozen:boolean):void {
  const data=source.data
- if(data.pendingGroupTransitions!==EMPTY_GROUP_TRANSITIONS&&hasOwnKeys(data.pendingGroupTransitions)){if(perf.repSync)perf.repSync.valid=false;return}
+ const ops=data.operatorList()
  const tasks=source.queue.tasks,tLen=tasks.length,nowMicros=data.nowMicros
+ let hasAnyCheck=false,hasActiveCheck=false,nextActiveCheckMicros=Infinity
+ for(let i=0;i<tLen;i++){
+  const t=tasks[i]!
+  if(t.replacementCheck){
+   hasAnyCheck=true
+   if(!t.executionFailure){
+    hasActiveCheck=true
+    if(t.timeMicros<nextActiveCheckMicros)nextActiveCheckMicros=t.timeMicros
+   }
+  }
+ }
+ const emptyFastPath=!hasAnyCheck&&!emergencyFrozen&&!mowerReplacementCheckLastSyncHadTargets(data)&&!data.hasMultiGroup()
+ if(!emptyFastPath&&data.pendingGroupTransitions!==EMPTY_GROUP_TRANSITIONS&&hasOwnKeys(data.pendingGroupTransitions)){
+  if(perf.repSync)perf.repSync.valid=false
+  return
+ }
  let c=perf.repSync
  if(!c){
   c={
-   valid:false,data,config:s.config,initial:source.initial,products:s.mowerFacilityProducts,
-   refreshDrainedLen:0,nextDueTaskMicros:Infinity,hasActiveCheck:false,wgLen:0,wrLen:0,
+   valid:false,emptyFastPath:false,data,opsRef:ops,config:s.config,initial:source.initial,products:s.mowerFacilityProducts,
+   refreshDrainedLen:0,nextDueTaskMicros:Infinity,nextActiveCheckMicros:Infinity,hasActiveCheck:false,wgLen:0,wrLen:0,
    busySize:0,resProdRepSize:0,resProdBedSize:0,exclSize:0,syncEpoch:0,posMutationEpoch:0,idleDormRefreshEpoch:0,physMutEpoch:0,opCount:0,
    taskCount:0,tasks:[],taskTimes:[],taskFlags:[],taskRevs:[],taskPlans:[],
   }
   perf.repSync=c
  }
- let nextDueTaskMicros=Infinity,hasActiveCheck=false
+ c.emptyFastPath=emptyFastPath
+ c.valid=true
+ c.data=data;c.opsRef=ops;c.config=s.config;c.initial=source.initial
+ c.posMutationEpoch=data.posMutationEpoch
+ c.opCount=ops.length
+ c.hasActiveCheck=hasActiveCheck
+ c.nextActiveCheckMicros=nextActiveCheckMicros
+ if(emptyFastPath)return
+ let nextDueTaskMicros=Infinity
  const cTasks=c.tasks,taskTimes=c.taskTimes,taskFlags=c.taskFlags,taskRevs=c.taskRevs,taskPlans=c.taskPlans
  for(let i=0;i<tLen;i++){
   const t=tasks[i]!
   cTasks[i]=t
   taskTimes[i]=t.timeMicros
   taskPlans[i]=t.plan
-  taskFlags[i]=(t.executionFailure?1:0)|(t.backupShiftActive?2:0)|(t.retainsExecution?4:0)|(t.replacementCheck?8:0)
+  taskFlags[i]=(t.executionFailure?1:0)|(t.backupShiftActive?2:0)|(t.executionRetained?4:0)|(t.replacementCheck?8:0)
   taskRevs[i]=t.replacementCheck?.revision??-1
-  if(t.replacementCheck){if(!t.executionFailure)hasActiveCheck=true}
-  else if(t.timeMicros>nowMicros&&t.timeMicros<nextDueTaskMicros&&hasOwnKeys(t.plan))nextDueTaskMicros=t.timeMicros
+  if(!t.replacementCheck&&t.timeMicros>nowMicros&&t.timeMicros<nextDueTaskMicros&&hasOwnKeys(t.plan))nextDueTaskMicros=t.timeMicros
  }
  if(cTasks.length>tLen){cTasks.length=tLen;taskPlans.length=tLen}
- c.valid=true
- c.data=data;c.config=s.config;c.initial=source.initial;c.products=s.mowerFacilityProducts
+ c.products=s.mowerFacilityProducts
  c.refreshDrainedLen=s.config.mowerSourceRules?.refreshDrained.length??0
  c.nextDueTaskMicros=nextDueTaskMicros
- c.hasActiveCheck=hasActiveCheck
  c.wgLen=source.waitingGroupShifts?.length??0
  c.wrLen=source.waitingRecovery?.length??0
  c.busySize=data.busyRestingNames.size
@@ -510,10 +655,8 @@ function captureReplacementSyncCache(s:RuntimeState,source:MowerSourceRuntime,pe
  c.resProdBedSize=data.reservedProductBeds.size
  c.exclSize=data.excludedCandidates.size
  c.syncEpoch=perf.syncEpoch
- c.posMutationEpoch=data.posMutationEpoch
  c.idleDormRefreshEpoch=data.idleDormRefreshEpoch
- c.physMutEpoch=getMowerPhysicalMutationEpoch(s)
- c.opCount=data.operatorList().length
+ c.physMutEpoch=getCachedPhysMutEpoch(s,perf)
  c.taskCount=tLen
 }
 function clonePlan(plan:MowerTaskPlan):MowerTaskPlan {
@@ -551,22 +694,35 @@ function urgentPendingSupporters(tasks:readonly MowerTask[]):ReadonlySet<string>
  return EMPTY_STRING_SET
 }
 const workSlotSetCache=new WeakMap<RuntimeConfig['positions'],{len:number;set:Set<string>}>()
-function getWorkSlotSet(positions:RuntimeConfig['positions']):Set<string>{
- const len=positions.length,cached=workSlotSetCache.get(positions)
- if(cached&&cached.len===len)return cached.set
+function getWorkSlotSet(positions:RuntimeConfig['positions'],perf?:SourcePerfCache):Set<string>{
+ const len=positions.length
+ if(perf&&perf.workSlotsPos===positions&&perf.workSlotsLen===len&&perf.workSlotsSet)return perf.workSlotsSet
+ const cached=workSlotSetCache.get(positions)
+ if(cached&&cached.len===len){
+  if(perf){perf.workSlotsPos=positions;perf.workSlotsLen=len;perf.workSlotsSet=cached.set}
+  return cached.set
+ }
  const set=new Set<string>()
  for(let i=0;i<len;i++){const p=positions[i]!;if(!p.dormitory)set.add(p.id)}
  workSlotSetCache.set(positions,{len,set})
+ if(perf){perf.workSlotsPos=positions;perf.workSlotsLen=len;perf.workSlotsSet=set}
  return set
 }
-const bedSlotSetCache=new WeakMap<RuntimeConfig['beds'],{len:number;set:Set<string>}>()
-function getBedSlotSet(beds:RuntimeConfig['beds']):Set<string>{
- const len=beds.length,cached=bedSlotSetCache.get(beds)
- if(cached&&cached.len===len)return cached.set
- const set=new Set<string>()
- for(let i=0;i<len;i++)set.add(beds[i]!.id)
- bedSlotSetCache.set(beds,{len,set})
- return set
+const bedSlotSetCache=new WeakMap<RuntimeConfig['beds'],{len:number;set:Set<string>;rooms:Set<string>}>()
+function getBedSlotInfo(beds:RuntimeConfig['beds'],perf?:SourcePerfCache):{set:Set<string>;rooms:Set<string>}{
+ const len=beds.length
+ if(perf&&perf.bedSlotsRef===beds&&perf.bedSlotsLen===len&&perf.bedSlotsSet&&perf.bedRoomsSet)return {set:perf.bedSlotsSet,rooms:perf.bedRoomsSet}
+ const cached=bedSlotSetCache.get(beds)
+ if(cached&&cached.len===len){
+  if(perf){perf.bedSlotsRef=beds;perf.bedSlotsLen=len;perf.bedSlotsSet=cached.set;perf.bedRoomsSet=cached.rooms}
+  return cached
+ }
+ const set=new Set<string>(),rooms=new Set<string>()
+ for(let i=0;i<len;i++){const b=beds[i]!;set.add(b.id);rooms.add(b.roomId)}
+ const entry={len,set,rooms}
+ bedSlotSetCache.set(beds,entry)
+ if(perf){perf.bedSlotsRef=beds;perf.bedSlotsLen=len;perf.bedSlotsSet=set;perf.bedRoomsSet=rooms}
+ return entry
 }
 const validIdleCache=new WeakMap<string[],{len:number;valid:string[];set:Set<string>}>()
 function getValidAvailableIdleEntry(arr:string[]|undefined):{valid:string[];set:Set<string>}|undefined{
@@ -578,9 +734,6 @@ function getValidAvailableIdleEntry(arr:string[]|undefined):{valid:string[];set:
  const entry={len,valid,set}
  validIdleCache.set(arr,entry)
  return entry
-}
-function getValidAvailableIdle(arr:string[]|undefined):string[]{
- return getValidAvailableIdleEntry(arr)?.valid??[]
 }
 interface CompiledOpSpec {
  name:string
@@ -872,8 +1025,8 @@ export function makeMowerSchedulingData(s:RuntimeState,previous?:{data:MowerSche
  bumpMowerAllPhysicalEpochs(s)
  return data
 }
-function syncPendingGroupTransitions(source:MowerSourceRuntime,force=false):void {
- const perf=getSourcePerf(source)
+function syncPendingGroupTransitions(source:MowerSourceRuntime,force=false,existingPerf?:SourcePerfCache):void {
+ const perf=existingPerf??getSourcePerf(source)
  const tasks=source.queue.tasks,tLen=tasks.length
  if(!force&&!source.activeTask&&!source.execution&&perf.ptValid&&!perf.ptHasNonEmpty&&perf.ptData===source.data&&perf.ptTasksRef===tasks&&perf.ptTasksLen===tLen){
   const ptTasks=perf.ptTasks,ptExpRefs=perf.ptExpRefs
@@ -1072,24 +1225,32 @@ function replacementCheckOptions(s:RuntimeState,rates:RuntimeRates,currentTask?:
   effectiveDepletionRate:name=>{const op=data.operators[name];return op?.currentRoom&&!op.isResting()?rates.workRate(name,op.currentRoom,s):undefined},
  }
 }
-function syncReplacementChecks(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSourceRuntime):void {
+function syncReplacementChecks(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):void {
  const source=existingSource??getMowerSourceRuntime(s)
  if(!source.data.alpha||source.execution||source.phaseExecution)return
- let skipWakeScan=false
- if(!source.initial){
-  const perf=getSourcePerf(source)
-  if(!perf.repSync||!isReplacementSyncCacheValid(perf.repSync,s,source,perf)){
-   syncMowerReplacementChecks(source.data,source.queue,replacementCheckOptions(s,rates,undefined,source,true))
-   captureReplacementSyncCache(s,source,perf)
-  }
-  if(!source.runReturn||(perf.repSync?.valid&&!perf.repSync.hasActiveCheck))skipWakeScan=true
- }
- if(skipWakeScan||!source.runReturn)return
  let next=Infinity
- const tasks=source.queue.tasks
- for(let i=0;i<tasks.length;i++){
-  const task=tasks[i]!
-  if(task.replacementCheck&&!task.executionFailure&&task.timeMicros<next)next=task.timeMicros
+ let haveCachedNext=false
+ if(!source.initial){
+  const perf=existingPerf??getSourcePerf(source)
+  if(!perf.repSync||!isReplacementSyncCacheValid(perf.repSync,s,source,perf)){
+   const opts=replacementCheckOptions(s,rates,undefined,source,true)
+   syncMowerReplacementChecks(source.data,source.queue,opts)
+   captureReplacementSyncCache(s,source,perf,!!opts.emergencyFrozen)
+  }
+  if(!source.runReturn)return
+  if(perf.repSync?.valid){
+   if(!perf.repSync.hasActiveCheck)return
+   next=perf.repSync.nextActiveCheckMicros
+   haveCachedNext=true
+  }
+ }
+ if(!source.runReturn)return
+ if(!haveCachedNext){
+  const tasks=source.queue.tasks
+  for(let i=0;i<tasks.length;i++){
+   const task=tasks[i]!
+   if(task.replacementCheck&&!task.executionFailure&&task.timeMicros<next)next=task.timeMicros
+  }
  }
  if(next===Infinity)return
  // A room operation can leave a check overdue without changing its original deadline.
@@ -1145,25 +1306,34 @@ function currentRoomChanged(s:RuntimeState,op:MowerOperatorState,startedWorking=
  }
  if(solved.size)queue.tasks.push(new MowerTask({time:s.time}))
 }
-function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTask,readTimes:number[]=[],departingPlan?:readonly string[],confirmedPlan?:readonly string[],observedWorkDepartures:ReadonlySet<string>=EMPTY_STRING_SET,existingSource?:MowerSourceRuntime):ReadonlySet<string> {
+function getPerfOnRoomChanged(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):(changed:MowerOperatorState,started?:boolean)=>void {
+ let fn=perf.onRoomChanged
+ if(!fn||perf.onRoomChangedState!==s){
+  fn=(changed:MowerOperatorState,started?:boolean)=>currentRoomChanged(s,changed,started,source)
+  perf.onRoomChangedState=s
+  perf.onRoomChanged=fn
+ }
+ return fn
+}
+function removeStringFromArray(arr:string[],value:string):string[] {
+ const out:string[]=[]
+ for(let i=0;i<arr.length;i++){const x=arr[i]!;if(x!==value)out.push(x)}
+ return out
+}
+function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTask,readTimes:readonly number[]=EMPTY_NUMBER_ARRAY,departingPlan?:readonly string[],confirmedPlan?:readonly string[],observedWorkDepartures:ReadonlySet<string>=EMPTY_STRING_SET,existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):ReadonlySet<string> {
  let measuredWorkDepartures:Set<string>|undefined
  const source=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),{data,queue}=source,names=physicalRoom(s,room,data.plan[room]?.length??5)
- const perf=getSourcePerf(source)
+ const perf=existingPerf??getSourcePerf(source)
  perf.syncEpoch++
- readTimes=mowerRoomReadIndexes(data,room,task,readTimes)
  const isDormRoom=room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
+ let activeReadTimes:number[]=(!isDormRoom&&readTimes.length===0)?(EMPTY_NUMBER_ARRAY as number[]):mowerRoomReadIndexes(data,room,task,readTimes as number[])
  let hasDormInTaskPlan=false
  if(data.alpha&&task){
   const plan=task.plan
   for(const r in plan)if(r.length>0&&r.charCodeAt(0)===100&&r.startsWith('dorm')){hasDormInTaskPlan=true;break}
  }
  const firstTask=findFirstTask(queue,data.adjustForRunOrders===false)
- let onRoomChanged=perf.onRoomChanged
- if(!onRoomChanged||perf.onRoomChangedState!==s){
-  onRoomChanged=(changed:MowerOperatorState,started?:boolean)=>currentRoomChanged(s,changed,started,source)
-  perf.onRoomChangedState=s
-  perf.onRoomChanged=onRoomChanged
- }
+ const onRoomChanged=getPerfOnRoomChanged(s,source,perf)
  const idleSet=getValidAvailableIdleEntry(s.config.availableIdleOperators)?.set
  // Pre-identify departing operators from the O(1) position index when collision-free.
  const preView=data._getValidPosIndex()
@@ -1189,7 +1359,7 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
   }
  }
  let readMask=0
- for(let i=0;i<readTimes.length;i++){const idx=readTimes[i]!;if(idx>=0&&idx<30)readMask|=1<<idx}
+ for(let i=0;i<activeReadTimes.length;i++){const idx=activeReadTimes[i]!;if(idx>=0&&idx<30)readMask|=1<<idx}
  for(let index=0;index<names.length;index++){
   const name=names[index]!
   let op=data.operators[name]
@@ -1206,16 +1376,20 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
   }
   if(!op)continue
   const departing=departingPlan!==undefined&&index<departingPlan.length&&departingPlan[index]!=='Current'&&!namesContains(departingPlan,name)
-  const read=departing&&task?.type!==T.FIAMMETTA||shouldMowerReadMood(data,name,room,index,readTimes,task,firstTask)
+  const read=departing&&task?.type!==T.FIAMMETTA||shouldMowerReadMood(data,name,room,index,activeReadTimes,task,firstTask)
   const prevRoom=op.currentRoom,prevIndex=op.currentIndex
   const displayedMood=read?s.morale[name]!:op.currentMood(data.nowMicros)
   const missing=mowerUpdateDetail(data,name,read?s.morale[name]!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,onRoomChanged)
   if(read)op.moodIsPrediction=false
   if(read&&departing&&!isDormRoom)(measuredWorkDepartures??=new Set()).add(name)
   if(hasDormInTaskPlan)recordMowerDormAdmissionSingle(data,task!,name,prevRoom,prevIndex)
-  if(data.alpha&&read&&task?.idleDormSearchNames[room]?.includes(name)){task.idleDormSearchNames[room]=task.idleDormSearchNames[room]!.filter(n=>n!==name);if(s.morale[name]!>=op.upperLimit)data.stopIdleDormSearch()}
-  if(missing!==undefined&&!readTimes.includes(missing)){readTimes.push(missing);if(missing>=0&&missing<30)readMask|=1<<missing}
-  if(index<30?(readMask&(1<<index))!==0:readTimes.includes(index)){
+  if(data.alpha&&read&&task?.idleDormSearchNames[room]?.includes(name)){task.idleDormSearchNames[room]=removeStringFromArray(task.idleDormSearchNames[room]!,name);if(s.morale[name]!>=op.upperLimit)data.stopIdleDormSearch()}
+  if(missing!==undefined&&!activeReadTimes.includes(missing)){
+   if(activeReadTimes===EMPTY_NUMBER_ARRAY)activeReadTimes=[missing]
+   else activeReadTimes.push(missing)
+   if(missing>=0&&missing<30)readMask|=1<<missing
+  }
+  if(index<30?(readMask&(1<<index))!==0:activeReadTimes.includes(index)){
    let due:number
    if(displayedMood===24||(room==='meeting'||room==='factory')&&!read){
     due=data.nowMicros
@@ -1276,9 +1450,9 @@ function readMissingMowerReturnRecovery(s:RuntimeState,rates:RuntimeRates,task:M
  }
  for(const [room,indexes] of rooms)observeRoom(s,rates,room,task,indexes,undefined,undefined,EMPTY_STRING_SET,source)
 }
-function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSourceRuntime):boolean {
+function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):boolean {
  const source=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),{data}=source,ops=data.operatorList(),nowMicros=data.nowMicros
- const perf=getSourcePerf(source),rm=perf.readMood
+ const perf=existingPerf??getSourcePerf(source),rm=perf.readMood
  if(rm&&rm.data===data&&rm.syncEpoch===perf.syncEpoch&&rm.posEpoch===data.posMutationEpoch&&rm.lastTrain===source.lastTrainMoodReadMicros&&rm.opCount===ops.length&&nowMicros<=rm.nextStaleMicros)return false
  let rooms:Set<string>|undefined
  let nextStaleMicros=Infinity
@@ -1308,7 +1482,8 @@ function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSo
   const dorms=data.dorms,groupDorms=data.groupDorms
   for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.name&&b.timeMicros!==undefined&&b.timeMicros<nextStaleMicros)nextStaleMicros=b.timeMicros}
   for(let i=0;i<groupDorms.length;i++){const b=groupDorms[i]!;if(b.name&&b.timeMicros!==undefined&&b.timeMicros<nextStaleMicros)nextStaleMicros=b.timeMicros}
-  perf.readMood={data,syncEpoch:perf.syncEpoch,posEpoch:data.posMutationEpoch,lastTrain:source.lastTrainMoodReadMicros,opCount:ops.length,nextStaleMicros}
+  if(rm){rm.data=data;rm.syncEpoch=perf.syncEpoch;rm.posEpoch=data.posMutationEpoch;rm.lastTrain=source.lastTrainMoodReadMicros;rm.opCount=ops.length;rm.nextStaleMicros=nextStaleMicros}
+  else perf.readMood={data,syncEpoch:perf.syncEpoch,posEpoch:data.posMutationEpoch,lastTrain:source.lastTrainMoodReadMicros,opCount:ops.length,nextStaleMicros}
   return false
  }
  let observedAny=false
@@ -1326,19 +1501,19 @@ function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSo
   }
   if(hasCurrent&&allFresh)continue
   if(room==='train')source.lastTrainMoodReadMicros=nowMicros
-  observeRoom(s,rates,room,undefined,room==='central'?data.plan[room]!.map((_,i)=>i):[],undefined,undefined,EMPTY_STRING_SET,source)
+  observeRoom(s,rates,room,undefined,room==='central'?getRoomIndexSequence(data.plan[room]!.length):EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,source,perf)
   observedAny=true
  }
  return observedAny
 }
-function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime):void {
+function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):void {
  const source=existingSource??getMowerSourceRuntime(s),{data,queue}=source
- const perf=getSourcePerf(source)
- const curPhysMutEpoch=getMowerPhysicalMutationEpoch(s)
+ const perf=existingPerf??getSourcePerf(source)
+ const curOccBedCfgEpoch=getCachedOccBedCfgEpoch(s,perf)
  const curExclSize=data.excludedCandidates.size
  const skipOpScan=perf.lastProjectedData===data
   &&perf.lastProjectedPhysicalEpoch===perf.physicalEpoch
-  &&perf.lastProjectedPhysMutEpoch===curPhysMutEpoch
+  &&perf.lastProjectedOccBedCfgEpoch===curOccBedCfgEpoch
   &&perf.lastProjectedPosEpoch===data.posMutationEpoch
   &&perf.lastProjectedExclSize===curExclSize
   &&perf.lastProjectedOcc===s.occupants
@@ -1352,18 +1527,20 @@ function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime):v
   for(const k in bedOcc)publicOccupiedScratch.add(bedOcc[k]!)
   for(const k in occ)publicOccupiedScratch.add(occ[k]!)
   const completedRest:string[]=[],standbyWorkaholics:string[]=[],pendingRest:string[]=[]
-  let highOps=perf.highOps
-  if(!highOps||perf.highOpsData!==data){
+  let highOps=perf.highOps,highNonDorm=perf.highOpsNonDorm
+  if(!highOps||!highNonDorm||perf.highOpsData!==data){
    const ops=data.operatorList()
    highOps=[]
    for(let i=0;i<ops.length;i++){const o=ops[i]!;if(o.operatorType==='high')highOps.push(o)}
-   perf.highOps=highOps;perf.highOpsData=data
+   highNonDorm=new Uint8Array(highOps.length)
+   for(let i=0;i<highOps.length;i++){const r=highOps[i]!.room;highNonDorm[i]=(r.length>0&&r.charCodeAt(0)===100&&r.startsWith('dorm'))?0:1}
+   perf.highOps=highOps;perf.highOpsNonDorm=highNonDorm;perf.highOpsData=data
   }
   for(let i=0;i<highOps.length;i++){
    const o=highOps[i]!
    if(o.workaholic){if(!o.currentRoom)standbyWorkaholics.push(o.name);continue}
    if(!o.currentRoom&&o.timeStampMicros!==undefined&&o.mood>=o.upperLimit){completedRest.push(o.name);continue}
-   if(!publicOccupiedScratch.has(o.name)&&!(o.room.length>0&&o.room.charCodeAt(0)===100&&o.room.startsWith('dorm'))&&!data.isStandby(o.name))pendingRest.push(o.name)
+   if(highNonDorm[i]&&!publicOccupiedScratch.has(o.name)&&!data.isStandby(o.name))pendingRest.push(o.name)
   }
   publicOccupiedScratch.clear()
   s.completedRest=completedRest
@@ -1371,98 +1548,87 @@ function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime):v
   s.pendingRest=pendingRest
   perf.lastProjectedData=data
   perf.lastProjectedPhysicalEpoch=perf.physicalEpoch
-  perf.lastProjectedPhysMutEpoch=curPhysMutEpoch
+  perf.lastProjectedOccBedCfgEpoch=curOccBedCfgEpoch
   perf.lastProjectedPosEpoch=data.posMutationEpoch
   perf.lastProjectedExclSize=curExclSize
   perf.lastProjectedOcc=s.occupants
   perf.lastProjectedBedOcc=s.bedOccupants
  }
  const tasks=queue.tasks,tLen=tasks.length
- let skipTaskScan=perf.lastTaskProjData===data
+ let nextPlanningTime=Infinity,nextFiammettaCheckTime=Infinity
+ let shiftOnMatch=perf.lastTaskProjData===data
   &&perf.lastTaskProjPlanMutEpoch===perf.planMutEpoch
   &&s.returnDeadlines===perf.lastReturnDeadlines
-  &&tLen===perf.projTaskCount
- if(skipTaskScan){
-  const pTasks=perf.projTasks,pTimes=perf.projTaskTimes,pTypes=perf.projTaskTypes,pPlans=perf.projTaskPlans
-  for(let i=0;i<tLen;i++){
-   const t=tasks[i]!
-   if(t!==pTasks[i]||t.timeMicros!==pTimes[i]||t.type!==pTypes[i]||t.plan!==pPlans[i]){skipTaskScan=false;break}
-  }
- }
- if(skipTaskScan)return
- const returnDeadlines:Record<string,number>={}
- let nextPlanningTime=Infinity,nextFiammettaCheckTime=Infinity
- const opMap=data.operators
- const pTasks=perf.projTasks,pTimes=perf.projTaskTimes,pTypes=perf.projTaskTypes,pPlans=perf.projTaskPlans
+  &&perf.projShiftOnCount>=0
+ const pTasks=perf.projShiftOnTasks,pTimes=perf.projShiftOnTimes,pPlans=perf.projShiftOnPlans,pCount=perf.projShiftOnCount
+ let shiftOnIdx=0
  for(let i=0;i<tLen;i++){
   const task=tasks[i]!
-  pTasks[i]=task;pTimes[i]=task.timeMicros;pTypes[i]=task.type;pPlans[i]=task.plan
-  if(task.type===T.SHIFT_ON){
-   const plan=task.plan
-   for(const room in plan){
-    const row=plan[room]!
-    for(let j=0;j<row.length;j++){
-     const name=row[j]!
-     if(name==='Current'||name==='Free'||name==='')continue
-     const op=opMap[name]
-     if(op&&op.room&&!(op.room.charCodeAt(0)===100&&op.room.startsWith('dorm')))returnDeadlines[op.group?'group:'+op.group:'slot:'+op.room+'_'+op.index]=task.time
-    }
+  const type=task.type
+  if(type===T.SHIFT_ON){
+   if(shiftOnMatch){
+    if(shiftOnIdx>=pCount||task!==pTasks[shiftOnIdx]||task.timeMicros!==pTimes[shiftOnIdx]||task.plan!==pPlans[shiftOnIdx])shiftOnMatch=false
    }
-  }else if(task.type===T.NOT_SPECIFIC){
-   if(!hasOwnKeys(task.plan)&&task.time<nextPlanningTime)nextPlanningTime=task.time
-  }else if(task.type===T.FIAMMETTA){
-   if(task.time<nextFiammettaCheckTime)nextFiammettaCheckTime=task.time
+   pTasks[shiftOnIdx]=task;pTimes[shiftOnIdx]=task.timeMicros;pPlans[shiftOnIdx]=task.plan
+   shiftOnIdx++
+  }else if(type===T.NOT_SPECIFIC){
+   if(!hasOwnKeys(task.plan)){const tm=task.time;if(tm<nextPlanningTime)nextPlanningTime=tm}
+  }else if(type===T.FIAMMETTA){
+   const tm=task.time;if(tm<nextFiammettaCheckTime)nextFiammettaCheckTime=tm
   }
  }
- if(pTasks.length>tLen){pTasks.length=tLen;pPlans.length=tLen}
- s.returnDeadlines=returnDeadlines
  s.nextPlanningTime=nextPlanningTime
  s.nextFiammettaCheckTime=nextFiammettaCheckTime
+ if(shiftOnMatch&&shiftOnIdx===pCount)return
+ if(pTasks.length>shiftOnIdx){pTasks.length=shiftOnIdx;pPlans.length=shiftOnIdx}
+ const returnDeadlines:Record<string,number>={}
+ const opMap=data.operators
+ for(let i=0;i<shiftOnIdx;i++){
+  const task=pTasks[i]!,plan=pPlans[i]!,tm=task.time
+  for(const room in plan){
+   const row=plan[room]!
+   for(let j=0;j<row.length;j++){
+    const name=row[j]!
+    if(name==='Current'||name==='Free'||name==='')continue
+    const op=opMap[name]
+    if(op&&op.room&&!(op.room.charCodeAt(0)===100&&op.room.startsWith('dorm')))returnDeadlines[op.group?getGroupReturnKey(op.group):getSlotReturnKey(op.room,op.index)]=tm
+   }
+  }
+ }
+ s.returnDeadlines=returnDeadlines
  perf.lastTaskProjData=data
  perf.lastTaskProjPlanMutEpoch=perf.planMutEpoch
  perf.lastReturnDeadlines=returnDeadlines
- perf.projTaskCount=tLen
+ perf.projShiftOnCount=shiftOnIdx
 }
 /** Concrete game confirmation seam: a partial list leaves trailing slots empty. */
-function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingSource?:MowerSourceRuntime):void {
- const workSlots=getWorkSlotSet(s.config.positions),bedSlots=getBedSlotSet(s.config.beds)
- const occ=s.occupants,beds=s.bedOccupants,prefix=room+'_',prefixLen=prefix.length,p0=prefix.charCodeAt(0)
+function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):void {
+ const source=existingSource??(s.config.mowerAlpha?getMowerSourceRuntime(s):s.mowerSource)
+ const perf=existingPerf??(source?getSourcePerf(source):undefined)
+ const workSlots=getWorkSlotSet(s.config.positions,perf),bedInfo=getBedSlotInfo(s.config.beds,perf),bedSlots=bedInfo.set
+ const occ=s.occupants,beds=s.bedOccupants,prefix=room+'_',prefixLen=prefix.length,p0=prefix.charCodeAt(0),pLast=prefix.charCodeAt(prefixLen-2)
+ const isDormRoom=room.length>0&&p0===100&&room.startsWith('dorm')
+ const checkBedsInRoom=isDormRoom||bedInfo.rooms.has(room)
  const nLen=names.length
  const roomSlots=getRoomSlots(room,nLen)
- const source=existingSource??(s.config.mowerAlpha?getMowerSourceRuntime(s):s.mowerSource)
- const alphaData=s.config.mowerAlpha?source!.data:undefined
+ const alphaData=s.config.mowerAlpha&&isDormRoom?source!.data:undefined
  let cLen=0
  for(let i=0;i<nLen;i++){
   const slot=roomSlots[i]!
-  confirmTargetIsBedScratch[i]=bedSlots.has(slot)||Boolean(alphaData?.dynamicDormPosition(room,i))
+  confirmTargetIsBedScratch[i]=bedSlots.has(slot)||(alphaData!==undefined&&alphaData.dynamicDormPosition(room,i))
   const name=names[i]!
   if(name!==''&&name!=='Free'&&name!=='Current')confirmConcreteNamesScratch[cLen++]=name
  }
- const c0=cLen>0?confirmConcreteNamesScratch[0]:''
- const c1=cLen>1?confirmConcreteNamesScratch[1]:''
- const c2=cLen>2?confirmConcreteNamesScratch[2]:''
- const c3=cLen>3?confirmConcreteNamesScratch[3]:''
- const c4=cLen>4?confirmConcreteNamesScratch[4]:''
- const matchConcrete=(val:string):boolean=>{
-  if(cLen===0)return false
-  if(val===c0)return true
-  if(cLen===1)return false
-  if(val===c1)return true
-  if(cLen===2)return false
-  if(val===c2)return true
-  if(cLen===3)return false
-  if(val===c3)return true
-  if(cLen===4)return false
-  if(val===c4)return true
-  for(let i=5;i<cLen;i++)if(confirmConcreteNamesScratch[i]===val)return true
-  return false
- }
+ const c0=cLen>0?confirmConcreteNamesScratch[0]!:'\0'
+ const c1=cLen>1?confirmConcreteNamesScratch[1]!:'\0'
+ const c2=cLen>2?confirmConcreteNamesScratch[2]!:'\0'
+ const c3=cLen>3?confirmConcreteNamesScratch[3]!:'\0'
+ const c4=cLen>4?confirmConcreteNamesScratch[4]!:'\0'
  let occChanged=false,bedChanged=false
  let removedNames:string[]|undefined,removedSlots:string[]|undefined
  for(const slot in occ){
   const val=occ[slot]!
-  const inRoom=slot.length>prefixLen&&slot.charCodeAt(0)===p0&&slot.startsWith(prefix)
-  if(inRoom){
+  if(slot.length>prefixLen&&slot.charCodeAt(prefixLen-2)===pLast&&slot.charCodeAt(0)===p0&&slot.startsWith(prefix)){
    const idx=slot.length===prefixLen+1?slot.charCodeAt(prefixLen)-48:Number(slot.slice(prefixLen))
    if(idx>=0&&idx<nLen&&names[idx]===val&&val!=='Free'&&!confirmTargetIsBedScratch[idx])continue
    if(workSlots.has(slot)){
@@ -1471,26 +1637,35 @@ function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingS
    }
    delete occ[slot]
    occChanged=true
-  }else if(cLen>0&&matchConcrete(val)){
-   if(workSlots.has(slot)){
-    if(!removedNames){removedNames=[val];removedSlots=[slot]}
-    else{removedNames.push(val);removedSlots!.push(slot)}
+  }else if(cLen>0){
+   let matched=val===c0||val===c1||val===c2||val===c3||val===c4
+   if(!matched&&cLen>5){for(let i=5;i<cLen;i++)if(confirmConcreteNamesScratch[i]===val){matched=true;break}}
+   if(matched){
+    if(workSlots.has(slot)){
+     if(!removedNames){removedNames=[val];removedSlots=[slot]}
+     else{removedNames.push(val);removedSlots!.push(slot)}
+    }
+    delete occ[slot]
+    occChanged=true
    }
-   delete occ[slot]
-   occChanged=true
   }
  }
- for(const slot in beds){
-  const val=beds[slot]!
-  const inRoom=slot.length>prefixLen&&slot.charCodeAt(0)===p0&&slot.startsWith(prefix)
-  if(inRoom){
-   const idx=slot.length===prefixLen+1?slot.charCodeAt(prefixLen)-48:Number(slot.slice(prefixLen))
-   if(idx>=0&&idx<nLen&&names[idx]===val&&val!=='Free'&&confirmTargetIsBedScratch[idx])continue
-   delete beds[slot]
-   bedChanged=true
-  }else if(cLen>0&&matchConcrete(val)){
-   delete beds[slot]
-   bedChanged=true
+ if(checkBedsInRoom||cLen>0){
+  for(const slot in beds){
+   const val=beds[slot]!
+   if(checkBedsInRoom&&slot.length>prefixLen&&slot.charCodeAt(prefixLen-2)===pLast&&slot.charCodeAt(0)===p0&&slot.startsWith(prefix)){
+    const idx=slot.length===prefixLen+1?slot.charCodeAt(prefixLen)-48:Number(slot.slice(prefixLen))
+    if(idx>=0&&idx<nLen&&names[idx]===val&&val!=='Free'&&confirmTargetIsBedScratch[idx])continue
+    delete beds[slot]
+    bedChanged=true
+   }else if(cLen>0){
+    let matched=val===c0||val===c1||val===c2||val===c3||val===c4
+    if(!matched&&cLen>5){for(let i=5;i<cLen;i++)if(confirmConcreteNamesScratch[i]===val){matched=true;break}}
+    if(matched){
+     delete beds[slot]
+     bedChanged=true
+    }
+   }
   }
  }
  for(let index=0;index<nLen;index++){
@@ -1505,8 +1680,9 @@ function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingS
   }
  }
  if(occChanged||bedChanged){
-  if(source)markPhysicalDirty(source)
-  const epochs=getMowerPhysicalMutationEpochs(s)
+  if(perf){perf.syncEpoch++;perf.physicalEpoch++}
+  else if(source)markPhysicalDirty(source)
+  const epochs=perf?getCachedPhysEpochs(s,perf):getMowerPhysicalMutationEpochs(s)
   if(occChanged)epochs.occ++
   if(bedChanged)epochs.bed++
  }
@@ -1527,8 +1703,20 @@ function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingS
   }
  }
 }
+interface FreeCandidatePool {
+ head:string[]
+ rejectedIdle:string[]|undefined
+ validIdle:readonly string[]|undefined
+ nextIdleIdx:number
+ tail:string[]|undefined
+ registered:Record<string,MowerOperatorState>
+ forbidden:Set<string>
+}
+function sortNamesByMorale(arr:string[],morale:Record<string,number>):void {
+ arr.sort((a,b)=>(morale[a]??24)-(morale[b]??24))
+}
 /** Native get_free_list includes both registered idle operators and unregistered catalog cards. */
-function freeCandidateNames(s:RuntimeState,data:MowerSchedulingData,forbidden:Set<string>):string[]{
+function buildFreeCandidatePool(s:RuntimeState,data:MowerSchedulingData,forbidden:Set<string>,includeUnregistered=true):FreeCandidatePool {
  const ops=data.operatorList(),known:MowerOperatorState[]=[]
  let hasLowOrdinary=false
  for(let i=0;i<ops.length;i++){
@@ -1548,19 +1736,43 @@ function freeCandidateNames(s:RuntimeState,data:MowerSchedulingData,forbidden:Se
   else if(m===24)at24.push(op.name)
   else above24.push(op.name)
  }
- const validIdle=getValidAvailableIdle(s.config.availableIdleOperators),registered=data.operators
- for(let i=0;i<validIdle.length;i++){
-  const name=validIdle[i]!
-  if(registered[name]||forbidden.has(name))continue
-  const m=morale[name]??24
-  if(m<24)below24.push(name)
-  else if(m===24)at24.push(name)
-  else above24.push(name)
+ const registered=data.operators
+ let lazyIdle:readonly string[]|undefined
+ if(includeUnregistered){
+  const idleEntry=getValidAvailableIdleEntry(s.config.availableIdleOperators)
+  if(idleEntry){
+   const idleSet=idleEntry.set
+   let hasUnregNon24=false
+   for(const name in morale){
+    if(!registered[name]&&morale[name]!==24&&idleSet.has(name)){hasUnregNon24=true;break}
+   }
+   if(hasUnregNon24){
+    const validIdle=idleEntry.valid
+    for(let i=0;i<validIdle.length;i++){
+     const name=validIdle[i]!
+     if(registered[name]||forbidden.has(name))continue
+     const m=morale[name]??24
+     if(m<24)below24.push(name)
+     else if(m===24)at24.push(name)
+     else above24.push(name)
+    }
+   }else{
+    lazyIdle=idleEntry.valid
+   }
+  }
  }
- if(below24.length>1)below24.sort((a,b)=>(morale[a]??24)-(morale[b]??24))
- if(above24.length>1)above24.sort((a,b)=>(morale[a]??24)-(morale[b]??24))
- if(!below24.length&&!above24.length)return at24
- return above24.length?[...below24,...at24,...above24]:[...below24,...at24]
+ if(below24.length>1)sortNamesByMorale(below24,morale)
+ if(above24.length>1)sortNamesByMorale(above24,morale)
+ let head:string[]
+ if(!below24.length){
+  head=at24
+ }else if(!at24.length){
+  head=below24
+ }else{
+  head=below24
+  for(let i=0;i<at24.length;i++)head.push(at24[i]!)
+ }
+ return {head,rejectedIdle:undefined,validIdle:lazyIdle,nextIdleIdx:0,tail:above24.length?above24:undefined,registered,forbidden}
 }
 function recordMowerAlphaDormCard(s:RuntimeState,data:MowerSchedulingData,task:MowerTask,room:string,name:string):void {
  if(!data.alpha||!room.startsWith('dorm'))return
@@ -1571,19 +1783,63 @@ function recordMowerAlphaDormCard(s:RuntimeState,data:MowerSchedulingData,task:M
  ;(task.idleDormSearchNames[room]??=[]).push(name)
 }
 /** Resolve each Free against the complete in-flight row, including earlier concrete picks. */
-function takeMowerFreeCard(data:MowerSchedulingData,free:string[],room:string,index:number,row:string[],task:MowerTask):string|undefined {
- const next=free.findIndex(name=>!data.alpha||!room.startsWith('dorm')||mowerDormCapacityAllows(data,name,[room,index],{...task.plan,[room]:row},undefined,task.groupShiftTransitions))
- return next<0?undefined:free.splice(next,1)[0]
+function takeMowerFreeCardFromPool(data:MowerSchedulingData,pool:FreeCandidatePool,room:string,index:number,row:string[],task:MowerTask):string|undefined {
+ const isAlphaDorm=data.alpha&&room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
+ const pos:[string,number]|undefined=isAlphaDorm?[room,index]:undefined
+ const planWithRow:MowerTaskPlan|undefined=isAlphaDorm?{...task.plan,[room]:row}:undefined
+ const head=pool.head
+ for(let i=0;i<head.length;i++){
+  const name=head[i]!
+  if(name==='')continue
+  if(!isAlphaDorm||mowerDormCapacityAllows(data,name,pos!,planWithRow!,undefined,task.groupShiftTransitions)){
+   head[i]=''
+   return name
+  }
+ }
+ const rejected=pool.rejectedIdle
+ if(rejected){
+  for(let i=0;i<rejected.length;i++){
+   const name=rejected[i]!
+   if(name==='')continue
+   if(!isAlphaDorm||mowerDormCapacityAllows(data,name,pos!,planWithRow!,undefined,task.groupShiftTransitions)){
+    rejected[i]=''
+    return name
+   }
+  }
+ }
+ const validIdle=pool.validIdle
+ if(validIdle){
+  const registered=pool.registered,forbidden=pool.forbidden,vLen=validIdle.length
+  while(pool.nextIdleIdx<vLen){
+   const name=validIdle[pool.nextIdleIdx++]!
+   if(registered[name]||forbidden.has(name))continue
+   if(!isAlphaDorm||mowerDormCapacityAllows(data,name,pos!,planWithRow!,undefined,task.groupShiftTransitions)){
+    return name
+   }
+   ;(pool.rejectedIdle??=[]).push(name)
+  }
+ }
+ const tail=pool.tail
+ if(tail){
+  for(let i=0;i<tail.length;i++){
+   const name=tail[i]!
+   if(name==='')continue
+   if(!isAlphaDorm||mowerDormCapacityAllows(data,name,pos!,planWithRow!,undefined,task.groupShiftTransitions)){
+    tail[i]=''
+    return name
+   }
+  }
+ }
+ return undefined
 }
 function selectConcreteNames(s:RuntimeState,room:string,names:string[],task:MowerTask,preserve=false,existingSource?:MowerSourceRuntime):string[] {
- const {data}=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),selected=[...names]
+ const {data}=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),selected=names.slice()
  prepareMowerDormSelection(data,selected,room,preserve,false,task)
- if(!selected.includes('Free'))return selected
- const forbidden=new Set([...selected,...Object.values(task.plan).flat(),...(s.config.freeBlacklist??[])])
- const trainee=data.currentOperator('train',0)?.name;if(trainee)forbidden.add(trainee)
- const free=freeCandidateNames(s,data,forbidden)
- for(const [index,name] of selected.entries())if(name==='Free'){
-  const card=takeMowerFreeCard(data,free,room,index,selected,task);if(!card)throw new MowerArrangementError('Mower Free selection needs an owned idle operator: '+room+'_'+index)
+ if(!namesContains(selected,'Free'))return selected
+ const trainee=data.currentOperator('train',0)?.name
+ const pool=buildFreeCandidatePool(s,data,buildArrangeForbidden(s,selected,task,trainee),true)
+ for(let index=0;index<selected.length;index++)if(selected[index]==='Free'){
+  const card=takeMowerFreeCardFromPool(data,pool,room,index,selected,task);if(!card)throw new MowerArrangementError('Mower Free selection needs an owned idle operator: '+room+'_'+index)
   selected[index]=card
  }
  return selected
@@ -1625,13 +1881,54 @@ function stringArraysEqual(a:readonly string[],b:readonly string[]):boolean {
  for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false
  return true
 }
-function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[],getTime:boolean,task:MowerTask,chooseError=0,sharedRestoration:MowerTaskPlan={},existingSource?:MowerSourceRuntime):Generator<MowerRoomReturn,MowerTaskPlan|void,void> {
+function runEnsureDormRecovery(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,task:MowerTask,room:string,resolved:string[]):boolean {
+ const data=source.data
+ return ensureMowerDormRecovery(data,source.queue,task,room,resolved,{
+  arrangeTemporary:retained=>{
+   const selected=selectConcreteNames(s,room,retained,task,true,source)
+   retained.splice(0,retained.length,...selected)
+   const confirmed=[...selected,...Array(data.plan[room]!.length-selected.length).fill('')]
+   // Observe departures before temporary single-target ordering removes them.
+   // Completion is valid only after observing this exact intermediate roster.
+   observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,confirmed,undefined,EMPTY_STRING_SET,source,perf)
+   confirmPhysicalRoom(s,room,selected,source,perf)
+   observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,undefined,confirmed,EMPTY_STRING_SET,source,perf)
+  }
+ })
+}
+function resolveWorkshopDormFreeSlots(s:RuntimeState,data:MowerSchedulingData,room:string,resolved:string[],task:MowerTask,trainee:string|undefined):void {
+ let ordinary:MowerOperatorState[]|undefined
+ const now=data.nowMicros
+ for(let index=0;index<resolved.length;index++)if(resolved[index]==='Free'){
+  const cur=data.currentOperator(room,index)
+  if(cur?.workshop&&cur.currentMood(now)<cur.upperLimit&&!namesContains(resolved,cur.name)){
+   if(!ordinary){
+    const pool=buildFreeCandidatePool(s,data,buildArrangeForbidden(s,resolved,task,trainee),false)
+    ordinary=[]
+    const opMap=data.operators
+    const head=pool.head
+    for(let j=0;j<head.length;j++){const op=opMap[head[j]!];if(op&&!op.workshop&&op.currentMood(now)<=22)ordinary.push(op)}
+    if(pool.tail)for(let j=0;j<pool.tail.length;j++){const op=opMap[pool.tail[j]!];if(op&&!op.workshop&&op.currentMood(now)<=22)ordinary.push(op)}
+    if(ordinary.length>1)ordinary.sort((a,b)=>a.currentMood(now)-b.currentMood(now))
+   }
+   const pos:[string,number]=[room,index]
+   const planWithRow:MowerTaskPlan|undefined=data.alpha?{...task.plan,[room]:resolved}:undefined
+   let eligible=-1
+   for(let j=0;j<ordinary.length;j++){
+    if(!data.alpha||mowerDormCapacityAllows(data,ordinary[j]!.name,pos,planWithRow!,undefined,task.groupShiftTransitions)){eligible=j;break}
+   }
+   const next=(eligible<0?undefined:ordinary.splice(eligible,1)[0])??cur;resolved[index]=next.name
+  }
+ }
+}
+function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[],getTime:boolean,task:MowerTask,chooseError=0,sharedRestoration:MowerTaskPlan={},existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):MowerTaskPlan|void {
  const source=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),{data}=source
+ const perf=existingPerf??getSourcePerf(source)
  if(data.alpha)prepareMowerGroupExecutionTargets(data,task)
  // refresh_current_room uses cached positions when all requested slots are known.
  const requested:number[]=[]
  for(let i=0;i<names.length;i++)if(names[i]==='Current')requested.push(i)
- if(data.currentRoom(room,false,requested)===undefined)observeRoom(s,rates,room,task,[],undefined,undefined,EMPTY_STRING_SET,source)
+ if(data.currentRoom(room,false,requested)===undefined)observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,source,perf)
  const current=data.currentRoom(room,true)!,fia=s.config.fiammetta?.operatorId
  const resolved=new Array<string>(names.length)
  for(let i=0;i<names.length;i++){
@@ -1649,7 +1946,7 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
   if(name==='Free'||name==='')continue
   for(let prev=0;prev<index;prev++)if(resolved[prev]===name){resolved[index]='Free';break}
  }
- if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);getSourcePerf(source).planMutEpoch++}
+ if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);perf.planMutEpoch++}
  // Restoration is reserved for Fiammetta; ideal runners never enter a trade room.
  let restoration:MowerTaskPlan|undefined,fiammettaCharge=false
  if(room in data.runOrderRooms&&task.type!==T.RUN_ORDER&&!stringArraysEqual(resolved,current))
@@ -1665,30 +1962,17 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
  const fiaArrangement=task.type===T.FIAMMETTA&&hasFiaInResolved
  // Native admission resolves the final roster before recovery ordering and no-op detection.
  const isDormRoom=room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
- if(isDormRoom){prepareMowerDormSelection(data,resolved,room,false,false,task);relocateMowerGroupTargets(task,room,resolved);enforceMowerGroupTargets(data,task,room,resolved);if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);getSourcePerf(source).planMutEpoch++}}
+ if(isDormRoom){prepareMowerDormSelection(data,resolved,room,false,false,task);relocateMowerGroupTargets(task,room,resolved);enforceMowerGroupTargets(data,task,room,resolved);if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);perf.planMutEpoch++}}
  const resumingRecovery=isDormRoom&&task.dormRecoveryRestore.includes(room)
- const runEnsureRecovery=isDormRoom&&task.type!==T.FIAMMETTA
-  ?()=>ensureMowerDormRecovery(data,source.queue,task,room,resolved,{
-   arrangeTemporary:retained=>{
-    const selected=selectConcreteNames(s,room,retained,task,true,source)
-    retained.splice(0,retained.length,...selected)
-    const confirmed=[...selected,...Array(data.plan[room]!.length-selected.length).fill('')]
-    // Observe departures before temporary single-target ordering removes them.
-    // Completion is valid only after observing this exact intermediate roster.
-    observeRoom(s,rates,room,task,[],confirmed,undefined,EMPTY_STRING_SET,source)
-    confirmPhysicalRoom(s,room,selected,source)
-    observeRoom(s,rates,room,task,[],undefined,confirmed,EMPTY_STRING_SET,source)
-   }
-  })
-  :undefined
- let recoveryOrdered=runEnsureRecovery?runEnsureRecovery():false
+ const canEnsureRecovery=isDormRoom&&task.type!==T.FIAMMETTA
+ let recoveryOrdered=canEnsureRecovery?runEnsureDormRecovery(s,rates,source,perf,task,room,resolved):false
  const afterRecovery=data.currentRoom(room,true)!
  if(stringArraysEqual(resolved,afterRecovery)){
-  if(data.alpha&&isDormRoom&&!fiaArrangement&&getTime)observeRoom(s,rates,room,task,collectRefreshDormIndexes(data,room,resolved),undefined,undefined,EMPTY_STRING_SET,source)
+  if(data.alpha&&isDormRoom&&!fiaArrangement&&getTime)observeRoom(s,rates,room,task,collectRefreshDormIndexes(data,room,resolved),undefined,undefined,EMPTY_STRING_SET,source,perf)
   return restoration
  }
  // Native get_agent_from_room(departing_plan) reads departures before selection.
- const observedWorkDepartures=data.alpha&&task.type!==T.RUN_ORDER&&task.type!==T.FIAMMETTA&&room!=='train'?observeRoom(s,rates,room,task,[],resolved,undefined,EMPTY_STRING_SET,source):EMPTY_STRING_SET
+ const observedWorkDepartures=data.alpha&&task.type!==T.RUN_ORDER&&task.type!==T.FIAMMETTA&&room!=='train'?observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,resolved,undefined,EMPTY_STRING_SET,source,perf):EMPTY_STRING_SET
  if(fiaArrangement&&resolved.length===2){
   fiammettaCharge=true
   restoration=sharedRestoration
@@ -1697,40 +1981,37 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
  // Default get_free_list; the UI chooses eligible idle cards in ascending physical mood.
  // Account-specific tie order is the provided roster registration order.
  let traineeLoaded=false,trainee:string|undefined
- const getTrainee=()=>{if(!traineeLoaded){trainee=data.currentOperator('train',0)?.name;traineeLoaded=true}return trainee}
  if(isDormRoom&&namesContains(resolved,'Free')){
-  let ordinary:MowerOperatorState[]|undefined
+  let hasWorkshopCur=false
   for(let index=0;index<resolved.length;index++)if(resolved[index]==='Free'){
    const cur=data.currentOperator(room,index)
-   if(cur?.workshop&&cur.currentMood(data.nowMicros)<cur.upperLimit&&!namesContains(resolved,cur.name)){
-    if(!ordinary){
-     const free=freeCandidateNames(s,data,buildArrangeForbidden(s,resolved,task,getTrainee()))
-     ordinary=free.map(n=>data.operators[n]).filter((op):op is MowerOperatorState=>!!op&&!op.workshop&&op.currentMood(data.nowMicros)<=22).sort((a,b)=>a.currentMood(data.nowMicros)-b.currentMood(data.nowMicros))
-    }
-    const eligible=ordinary.findIndex(op=>!data.alpha||mowerDormCapacityAllows(data,op.name,[room,index],{...task.plan,[room]:resolved},undefined,task.groupShiftTransitions))
-    const next=(eligible<0?undefined:ordinary.splice(eligible,1)[0])??cur;resolved[index]=next.name
-   }
+   if(cur?.workshop&&cur.currentMood(data.nowMicros)<cur.upperLimit&&!namesContains(resolved,cur.name)){hasWorkshopCur=true;break}
+  }
+  if(hasWorkshopCur){
+   trainee=data.currentOperator('train',0)?.name;traineeLoaded=true
+   resolveWorkshopDormFreeSlots(s,data,room,resolved,task,trainee)
   }
  }
  // choose_agent mutates the list shared with task.plan after no-op detection.
  prepareMowerDormSelection(data,resolved,room,recoveryOrdered,false,task)
  if(data.alpha&&!recoveryOrdered)relocateMowerGroupTargets(task,room,resolved)
  if(data.alpha)enforceMowerGroupTargets(data,task,room,resolved)
- if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);getSourcePerf(source).planMutEpoch++}
+ if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);perf.planMutEpoch++}
  if(namesContains(resolved,'Free')){
-  const free=freeCandidateNames(s,data,buildArrangeForbidden(s,resolved,task,getTrainee()))
+  if(!traineeLoaded){trainee=data.currentOperator('train',0)?.name;traineeLoaded=true}
+  const pool=buildFreeCandidatePool(s,data,buildArrangeForbidden(s,resolved,task,trainee),true)
   for(let index=0;index<resolved.length;index++)if(resolved[index]==='Free'){
-   const card=takeMowerFreeCard(data,free,room,index,resolved,task)
+   const card=takeMowerFreeCardFromPool(data,pool,room,index,resolved,task)
    if(!card)throw new MowerArrangementError('Mower Free selection needs an owned idle operator: '+room+'_'+index)
    recordMowerAlphaDormCard(s,data,task,room,card)
    resolved[index]=card
   }
  }
- if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);getSourcePerf(source).planMutEpoch++}
+ if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);perf.planMutEpoch++}
  // Ideal selection knows the concrete Free cards before confirmation. Establish
  // their real recovery order now, so an identical following backup can reuse it.
- if(data.adjustForRunOrders===false&&!resumingRecovery&&runEnsureRecovery){
-  recoveryOrdered=runEnsureRecovery()
+ if(data.adjustForRunOrders===false&&!resumingRecovery&&canEnsureRecovery){
+  recoveryOrdered=runEnsureDormRecovery(s,rates,source,perf,task,room,resolved)
   // A temporary observation may prove a card has already reached its custom
   // recovery limit. Such completed cards are excluded from subsequent picks.
   while(recoveryOrdered){
@@ -1739,7 +2020,7 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
    const selected=selectConcreteNames(s,room,prepared,task,true,source)
    for(let index=0;index<prepared.length;index++)if(prepared[index]==='Free')recordMowerAlphaDormCard(s,data,task,room,selected[index]!)
    resolved.splice(0,resolved.length,...selected);names.splice(0,names.length,...resolved)
-   recoveryOrdered=runEnsureRecovery()
+   recoveryOrdered=runEnsureDormRecovery(s,rates,source,perf,task,room,resolved)
   }
   if(recoveryOrdered)readTimes=freePlanIndexes(data,room)
  }
@@ -1751,24 +2032,27 @@ function* arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string
   s.events.push({time:s.time,type:'fiammetta',operators:[fia,target],moraleBefore:[24,old],moraleAfter:[old,24]})
   data.operators[fia]!.timeStampMicros=undefined;data.operators[target]!.timeStampMicros=undefined
  }
- confirmPhysicalRoom(s,room,resolved,source)
+ confirmPhysicalRoom(s,room,resolved,source,perf)
 
- observeRoom(s,rates,room,task,data.alpha&&isDormRoom&&!fiaArrangement?collectRefreshDormIndexes(data,room,resolved):readTimes,undefined,undefined,observedWorkDepartures,source)
+ observeRoom(s,rates,room,task,data.alpha&&isDormRoom&&!fiaArrangement?collectRefreshDormIndexes(data,room,resolved):readTimes,undefined,undefined,observedWorkDepartures,source,perf)
  return restoration
 }
 /** Actual agent_arrange_room: four attempts, three back(0.5) retry boundaries. */
-function* arrangeRoomSteps(s:RuntimeState,rates:RuntimeRates,room:string,names:string[],getTime:boolean,task:MowerTask,restoration:MowerTaskPlan={},existingSource?:MowerSourceRuntime):Generator<MowerRoomReturn,MowerTaskPlan|void,void>{
+function* arrangeRoomSteps(s:RuntimeState,rates:RuntimeRates,room:string,names:string[],getTime:boolean,task:MowerTask,restoration:MowerTaskPlan={},existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):Generator<MowerRoomReturn,MowerTaskPlan|void,void>{
  const initSource=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s)
  for(let attempt=initSource.data.alpha&&task.arrangementRetryRoom===room?1:0;;attempt++){
   try {
    const stepSource=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s)
+   const stepPerf=stepSource===existingSource&&existingPerf?existingPerf:getSourcePerf(stepSource)
    if(attempt){
     // Reconcile a successfully confirmed selection before attempting another arrangement.
-    observeRoom(s,rates,room,task,[],undefined,undefined,EMPTY_STRING_SET,stepSource)
+    observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,stepSource,stepPerf)
     const actual=stepSource.data.currentRoom(room,true)!
-    if(actual.length===names.length&&actual.every((name,index)=>name===names[index]||names[index]==='Free'))return restoration
+    if(actual.length===names.length&&actual.every((name,index)=>name===names[index]||names[index]==='Free')){stepSource.lastArrangedRoom=room;return restoration}
    }
-   return yield* arrangeRoom(s,rates,room,names,getTime,task,attempt,restoration,stepSource)
+   const result=arrangeRoom(s,rates,room,names,getTime,task,attempt,restoration,stepSource,stepPerf)
+   stepSource.lastArrangedRoom=room
+   return result
   }catch(error){
    rethrowMowerInfraFatal(error)
    if(error instanceof MowerShiftPreviewError)throw error
@@ -1914,192 +2198,682 @@ function runMowerCorrectDorm(data:MowerSchedulingData,perf:SourcePerfCache):void
  }
  if(needsCorrect){mowerCorrectDorm(data);perf.syncEpoch++}
 }
-export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(phase:BackupTiming)=>boolean):void {
- const existing=s.mowerSource
- const existed=!!existing,prevConfig=existing?.config
- const source=existed&&prevConfig===s.config?(existing.data.nowMicros=toMowerMicros(s.time),syncPendingGroupTransitions(existing),refreshMowerGroupWaitNames(existing),existing):getMowerSourceRuntime(s)
- const queue=source.queue
- const perf=getSourcePerf(source)
- const startEpoch=perf.syncEpoch
- let publicDirty=!existed||prevConfig!==s.config||s.completedRest===undefined
- if(prevConfig&&prevConfig!==s.config){markPhysicalDirty(source);bumpMowerAllPhysicalEpochs(s)}
- if(continueMowerStartup(s,rates,source)){markPhysicalDirty(source);projectPublicState(s,source);return}
- if(hasOwnKeys(source.data.urgentRecoverySupporters))reconcileMowerUrgentRecovery(source.data)
- if(resumeMowerGroupPredecessors(source))publicDirty=true
- const queueRefBeforeSync=queue.tasks,queueLenBeforeSync=queue.tasks.length
- syncReplacementChecks(s,rates,source)
- if(queue.tasks!==queueRefBeforeSync||queue.tasks.length!==queueLenBeforeSync)publicDirty=true
- let checksClean=true
- let hasExhaustOff=false,hasExhaustSupport=false
- {
-  const qt=queue.tasks
-  for(let i=0;i<qt.length;i++){const t=qt[i]!;if(t.type===T.EXHAUST_OFF)hasExhaustOff=true;if(t.exhaustSupport)hasExhaustSupport=true}
+interface MowerPlanningStartState {
+ proceed:boolean
+ corrData:MowerSchedulingData
+ corrSyncEpoch:number
+ corrIdleRefreshEpoch:number
+ corrMeta:MowerCorrectionMeta
+}
+function skipRunFlags(source:MowerSourceRuntime):void {
+ const f=source.runFlags
+ if(f){f.planned=true;f.todoTask=true;f.collectNotification=true}
+ else source.runFlags={planned:true,todoTask:true,collectNotification:true}
+}
+function getPerfSkipFn(source:MowerSourceRuntime,perf:SourcePerfCache):()=>void {
+ return perf.skipFn??=(()=>skipRunFlags(source))
+}
+function getPerfDependencyReturnFn(s:RuntimeState,perf:SourcePerfCache):(data:MowerSchedulingData,retained:MowerTask,candidate:MowerTask,pending:readonly MowerTask[])=>boolean {
+ if(perf.boundState!==s||!perf.dependencyReturnFn){
+  perf.boundState=s
+  perf.boundRates=undefined
+  perf.dependencyReturnFn=(data:MowerSchedulingData,retained:MowerTask,candidate:MowerTask,pending:readonly MowerTask[])=>!!s.mowerShiftModel&&mowerVerifiedRecoveryDependencyReturn(data,retained,candidate,pending,s.mowerShiftModel)
+  perf.onSolverExceptionFn=undefined
+  perf.onSolverBlockedFn=undefined
+  perf.coordRatesFn=undefined
  }
- if(hasExhaustOff)for(const task of [...queue.tasks])if(task!==source.execution?.task&&task.type===T.EXHAUST_OFF&&(task.backupGroupRequest
-  ?source.data.groupIsResting(task.backupGroupRequest.group):mowerCoordinationRequestFulfilled(source.data,task.metadata.split(',')))){queue.consume(task);checksClean=false;publicDirty=true}
- if(hasExhaustSupport)for(const task of [...queue.tasks])if(task!==source.execution?.task&&task.exhaustSupport&&task.coordinationRequestNames.length&&!queue.tasks.some(request=>request.type===T.EXHAUST_OFF&&request.metadata.split(',').some(name=>task.coordinationRequestNames.includes(name)))){queue.consume(task);checksClean=false;publicDirty=true}
- if(tryResumeFailedTasks(s,source,perf)){checksClean=false;publicDirty=true;if(!source.execution&&!source.phaseExecution)delete source.runReturn}
- if(!source.execution&&!source.phaseExecution&&!source.runReturn&&source.planningWake&&source.planningWake.timeMicros<=source.data.nowMicros){
-  source.planningMoodRefreshNames=[...new Set([...(source.planningMoodRefreshNames??[]),...source.planningWake.names])]
-  if(!queue.tasks.some(task=>task.type===T.NOT_SPECIFIC&&!hasOwnKeys(task.plan)&&task.timeMicros<=source.data.nowMicros)){queue.tasks.push(new MowerTask({time:s.time}));checksClean=false}
-  delete source.planningWake;queue.sort();publicDirty=true
- }
- // Fast-return path for waiting runReturn before allocating planning/solver closures.
+ return perf.dependencyReturnFn
+}
+function computeCoordinationRates(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,projected:MowerSchedulingData){
+ if(!rates.forecastRates)return undefined
+ const pOps=projected.operatorList()
+ const cached=coordForecastCache.get(projected)
  if(
-  source.runReturn&&
-  !source.execution&&
-  !source.phaseExecution&&
-  !source.initial&&
-  !source.waitingRecovery?.length&&
-  !(source.conditionWakeMicros!==undefined&&source.conditionWakeMicros<=source.data.nowMicros)
+  cached!==undefined&&
+  cached.posEpoch===projected.posMutationEpoch&&
+  cached.state===s&&
+  cached.source===source&&
+  cached.config===s.config&&
+  cached.opCount===pOps.length
  ){
-  const clock=s.config.mowerRunLoopClock
-  if(!clock||(Number.isSafeInteger(clock.minimumClockStepMicros)&&clock.minimumClockStepMicros>=1&&Number.isSafeInteger(clock.notificationSleepMicros)&&clock.notificationSleepMicros>=0)){
-   if(source.runReturn.wakeMicros>source.data.nowMicros){
-    if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source)
-    return
-   }
-   let fallbackAdded=false
-   if(source.runReturn.finishFallback){source.runFlags!.collectNotification=true;fallbackAdded=queue.ensureFallback(s.time,s.config.mowerTaskScheduling)!==undefined}
-   delete source.runReturn;queue.sort();checksClean=false
-   if(fallbackAdded)publicDirty=true
-   const pending=peekNextOrderReadTask(queue,source.data.nowMicros,s.config.mowerTaskScheduling)
-   if(!pending||pending.timeMicros>source.data.nowMicros){
-    if(publicDirty||perf.syncEpoch!==startEpoch)projectPublicState(s,source)
-    return
-   }
-  }
- }
- const skip=()=>{Object.assign(source.runFlags??={planned:false,todoTask:false,collectNotification:false}, {planned:true,todoTask:true,collectNotification:true})}
- const dependencyReturn=(data:MowerSchedulingData,retained:MowerTask,candidate:MowerTask,pending:readonly MowerTask[])=>!!s.mowerShiftModel&&mowerVerifiedRecoveryDependencyReturn(data,retained,candidate,pending,s.mowerShiftModel)
- const syncGroupRequests=()=>{
-  const data=source.data
-  if(!data.backupGroupTasks.length)return false
-  const groupTasks=source.backupGroupTaskState??={issued:new Set(),held:new Set()}
-  const parked=[...(source.waitingRecovery??[]),...(source.waitingGroupShifts??[])].map(wait=>wait.task)
-  syncMowerBackupGroupTasks(data,queue,groupTasks.issued,parked)
-  if(source.waitingRecovery)source.waitingRecovery=source.waitingRecovery.filter(wait=>parked.includes(wait.task))
-  if(source.waitingGroupShifts)source.waitingGroupShifts=source.waitingGroupShifts.filter(wait=>parked.includes(wait.task))
-  const held=mowerHeldRestGroups(data)
-  const released=[...groupTasks.held].some(group=>!held.has(group))
-  if(released||queue.tasks.some(task=>task.waitingForcedRest)){
-   tryResumeFailedTasks(s,source,perf)
-  }
-  if(released)planMowerMetadata(data,queue,dependencyReturn)
-  groupTasks.held=held
-  return true
- }
- const coordinationRates=(projected:MowerSchedulingData)=>{
-  if(!rates.forecastRates)return undefined
-  const pOps=projected.operatorList()
-  const cached=coordForecastCache.get(projected)
-  if(
-   cached!==undefined&&
-   cached.posEpoch===projected.posMutationEpoch&&
-   cached.state===s&&
-   cached.source===source&&
-   cached.config===s.config&&
-   cached.opCount===pOps.length
-  ){
-   const moods=cached.moods,morale=cached.morale
-   for(let i=0;i<pOps.length;i++){
-    const op=pOps[i]!,m=op.mood
-    if(m!==moods[i]){moods[i]=m;morale[op.name]=m}
-   }
-   cached.runtimeState.time=fromMowerMicros(projected.nowMicros)
-   return rates.forecastRates(cached.runtimeState)
-  }
-  coordBedSlotsScratch.clear()
-  const pDorms=projected.dorms,pGroupDorms=projected.groupDorms
-  for(let i=0;i<pDorms.length;i++){const pos=pDorms[i]!.position;coordBedSlotsScratch.add(getRoomSlots(pos[0],pos[1]+1)[pos[1]]!)}
-  for(let i=0;i<pGroupDorms.length;i++){const pos=pGroupDorms[i]!.position;coordBedSlotsScratch.add(getRoomSlots(pos[0],pos[1]+1)[pos[1]]!)}
-  const occupants:Record<string,string>={},bedOccupants:Record<string,string>={},morale:Record<string,number>={}
-  const moods=new Array<number>(pOps.length)
+  const moods=cached.moods,morale=cached.morale
   for(let i=0;i<pOps.length;i++){
    const op=pOps[i]!,m=op.mood
-   moods[i]=m
-   morale[op.name]=m
-   const cr=op.currentRoom
-   if(cr){
-    const ci=op.currentIndex
-    const key=ci>=0?getRoomSlots(cr,ci+1)[ci]!:cr+'_'+ci
-    ;(coordBedSlotsScratch.has(key)?bedOccupants:occupants)[key]=op.name
+   if(m!==moods[i]){moods[i]=m;morale[op.name]=m}
+  }
+  cached.runtimeState.time=fromMowerMicros(projected.nowMicros)
+  return rates.forecastRates(cached.runtimeState)
+ }
+ coordBedSlotsScratch.clear()
+ const pDorms=projected.dorms,pGroupDorms=projected.groupDorms
+ for(let i=0;i<pDorms.length;i++){const pos=pDorms[i]!.position;coordBedSlotsScratch.add(getRoomSlots(pos[0],pos[1]+1)[pos[1]]!)}
+ for(let i=0;i<pGroupDorms.length;i++){const pos=pGroupDorms[i]!.position;coordBedSlotsScratch.add(getRoomSlots(pos[0],pos[1]+1)[pos[1]]!)}
+ const occupants:Record<string,string>={},bedOccupants:Record<string,string>={},morale:Record<string,number>={}
+ const moods=new Array<number>(pOps.length)
+ for(let i=0;i<pOps.length;i++){
+  const op=pOps[i]!,m=op.mood
+  moods[i]=m
+  morale[op.name]=m
+  const cr=op.currentRoom
+  if(cr){
+   const ci=op.currentIndex
+   const key=ci>=0?getRoomSlots(cr,ci+1)[ci]!:cr+'_'+ci
+   ;(coordBedSlotsScratch.has(key)?bedOccupants:occupants)[key]=op.name
+  }
+ }
+ coordBedSlotsScratch.clear()
+ const runtimeState:RuntimeState={...s,time:fromMowerMicros(projected.nowMicros),occupants,bedOccupants,morale,mowerSource:{...source,data:projected}}
+ coordForecastCache.set(projected,{posEpoch:projected.posMutationEpoch,state:s,source,config:s.config,opCount:pOps.length,ops:pOps,moods,occupants,bedOccupants,morale,runtimeState})
+ return rates.forecastRates(runtimeState)
+}
+function ensurePerfSolverFns(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache):void {
+ const depFn=getPerfDependencyReturnFn(s,perf)
+ void depFn
+ if(!perf.onSolverExceptionFn){
+  perf.onSolverExceptionFn=(error:unknown)=>s.diagnostics.push({code:'mower-plan-solver-exception',message:error instanceof Error?error.message:String(error)})
+ }
+ if(!perf.isDormReplacementFn){
+  perf.isDormReplacementFn=(n:string)=>mowerIsDormReplacement(source.data,n)
+ }
+ if(!perf.isMasteryBusyFn){
+  perf.isMasteryBusyFn=(n:string)=>source.data.busyRestingNames.has(n)
+ }
+ if(!perf.onSolverBlockedFn){
+  perf.onSolverBlockedFn=(names:string[])=>{
+   const op=source.data.operators[names[0]!]!,key=op.group?'group:'+op.group:'slot:'+op.room+'_'+op.index,message=key+': insufficient available candidates or beds; original occupants retained'
+   if(!s.diagnostics.some(d=>d.code==='group-blocked'&&d.message===message))s.diagnostics.push({code:'group-blocked',message})
+  }
+ }
+ if(perf.boundRates!==rates||!perf.coordRatesFn){
+  perf.boundRates=rates
+  perf.coordRatesFn=(projected:MowerSchedulingData)=>computeCoordinationRates(s,rates,source,projected)
+ }
+}
+function buildMowerSolverOptions(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache){
+ ensurePerfSolverFns(s,rates,source,perf)
+ const curData=source.config===s.config?source.data:getMowerSourceRuntime(s).data
+ const resTasks=mowerReservationTasks(source,source.activeTask)
+ const reservations=hasTaskReservations(curData,resTasks)
+  ?mowerReplacementReservations(curData,resTasks,source.activeTask?.urgentRecoveryRequestNames)
+  :{reservedNames:EMPTY_STRING_SET,reservedSlots:EMPTY_STRING_SET}
+ return {
+  dependencyReturn:perf.dependencyReturnFn!,
+  urgentRecoveryPendingSupporters:urgentPendingSupporters(source.queue.tasks),
+  urgentExhaust:!!source.activeTask&&!source.activeTask.ordinaryCoordination&&(source.activeTask.type===T.EXHAUST_OFF||source.activeTask.exhaustSupport),
+  reservedNames:reservations.reservedNames,
+  reservedSlots:reservations.reservedSlots,
+  coordinationRates:perf.coordRatesFn!,
+  priorityScheduling:s.config.mowerTaskScheduling,
+  onException:perf.onSolverExceptionFn!,
+  fiaTargets:s.config.fiammetta?.orderedTargets??[],
+  isDormReplacement:perf.isDormReplacementFn!,
+  isMasteryBusy:perf.isMasteryBusyFn!,
+  onBlocked:perf.onSolverBlockedFn!,
+ }
+}
+function syncMowerGroupRequests(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):boolean {
+ const data=source.data
+ if(!data.backupGroupTasks.length)return false
+ const queue=source.queue
+ const groupTasks=source.backupGroupTaskState??={issued:new Set(),held:new Set()}
+ const parked=[...(source.waitingRecovery??[]),...(source.waitingGroupShifts??[])].map(wait=>wait.task)
+ syncMowerBackupGroupTasks(data,queue,groupTasks.issued,parked)
+ if(source.waitingRecovery)source.waitingRecovery=source.waitingRecovery.filter(wait=>parked.includes(wait.task))
+ if(source.waitingGroupShifts)source.waitingGroupShifts=source.waitingGroupShifts.filter(wait=>parked.includes(wait.task))
+ const held=mowerHeldRestGroups(data)
+ const released=[...groupTasks.held].some(group=>!held.has(group))
+ if(released||queue.tasks.some(task=>task.waitingForcedRest)){
+  tryResumeFailedTasks(s,source,perf)
+ }
+ if(released)planMowerMetadata(data,queue,getPerfDependencyReturnFn(s,perf))
+ groupTasks.held=held
+ return true
+}
+function runMowerBackupPhase(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,phase:BackupTiming,_task?:MowerTask,context:MowerBackupContext={appendEmptyTask:true,restoreOnDeactivate:false}):MowerBackupResult {
+ if(!onPhase)return {changed:false,generated:[]}
+ const queue=source.queue,qTasks=queue.tasks,nowMicros=source.data.nowMicros
+ for(let i=0;i<qTasks.length;i++){
+  const t=qTasks[i]!
+  if(t.executionFailure)continue
+  if(t.backupShiftActive)return {changed:false,generated:[]}
+  if(t.type===T.FIAMMETTA&&t.timeMicros<=nowMicros)return {changed:false,generated:[]}
+ }
+ if(_task?.type===T.FIAMMETTA)return {changed:false,generated:[]}
+ const previousConfig=s.config
+ s.mowerBackupContext=context;s.mowerBackupGenerated=[]
+ const changed=onPhase(phase)
+ const generated=s.mowerBackupGenerated??[];delete s.mowerBackupContext
+ if(source.config!==s.config||generated.length)getMowerSourceRuntime(s)
+ if(changed||previousConfig!==s.config){perf.syncEpoch++;perf.physicalEpoch++;bumpMowerAllPhysicalEpochs(s)}
+ for(let i=0;i<generated.length;i++){const task=generated[i]!;if(!queue.tasks.includes(task))queue.tasks.push(task)}
+ if(previousConfig!==s.config){
+  let hasMetaTask=false
+  const curTasks=queue.tasks
+  for(let i=0;i<curTasks.length;i++){const tt=curTasks[i]!.type;if(tt===T.SHIFT_ON||tt===T.RELEASE_DORM){hasMetaTask=true;break}}
+  if(hasMetaTask)planMowerMetadata(source.data,queue,getPerfDependencyReturnFn(s,perf))
+ }
+ if(s.mowerSource!==source||source.config!==s.config)throw new Error('Mower source config identity lost')
+ return {changed,generated}
+}
+function* mowerClueSteps(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,flow:boolean):Generator<MowerNativeIOYield,null,void>{
+ if(!rates.mowerClueIO)throw new Error('Native clue lifecycle requires explicit observations')
+ const generator=(flow?runMowerClueFlow:executeMowerClueNew)(mowerClueState(s),{nowMicros:()=>toMowerMicros(s.time)})
+ return yield* bridgeMowerNativeIO(generator,request=>{
+  if(request.kind!=='backup-plan')return rates.mowerClueIO!(request,s)
+  return {delayMicros:0,observe:()=>({kind:request.kind,observedAtMicros:toMowerMicros(s.time),value:runMowerBackupPhase(s,source,perf,onPhase,'END')})}
+ },()=> 'meeting')
+}
+function* mowerClueTaskGen(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,task:MowerTask):Generator<MowerRoomReturn,boolean,void>{
+ yield* mowerClueSteps(s,rates,source,perf,onPhase,true)
+ source.queue.consume(task)
+ return true
+}
+function* mowerRefreshTaskGen(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,task:MowerTask):Generator<MowerRoomReturn,boolean,void>{
+ if(yield* readMowerOrderRoom(s,rates,task.metadata,task,source)){source.runFlags!.todoTask=true;source.runFlags!.collectNotification=true}
+ return true
+}
+function noPendingMowerTask(s:RuntimeState,queue:MowerTaskQueue,minutes:number):boolean {
+ const limit=toMowerMicros(s.time)+minutes*60_000_000
+ const qTasks=queue.tasks
+ for(let i=0;i<qTasks.length;i++){const t=qTasks[i]!;if(!t.executionFailure&&t.timeMicros<limit)return false}
+ return true
+}
+function todoTaskNeedsIO(s:RuntimeState,source:MowerSourceRuntime):boolean {
+ const settings=s.config.mowerServices,nowMicros=toMowerMicros(s.time),queue=source.queue
+ const enableParty=settings?.enableParty??true
+ const lastClue=source.lastClueMicros??null
+ if(enableParty&&(lastClue===null||nowMicros-lastClue>3_600_000_000)&&noPendingMowerTask(s,queue,3))return true
+ const droneRoom=s.config.mowerDroneRoom??null
+ const droneTime=source.droneTimeMicros??null
+ if(droneRoom!==null&&(droneTime===null||droneTime<nowMicros-toMowerMicros(settings?.droneIntervalHours??3))&&noPendingMowerTask(s,queue,2))return true
+ const reloadRooms=settings?.reloadRooms??null
+ const reloadTime=source.reloadTimeMicros??null
+ if(reloadRooms!==null&&noPendingMowerTask(s,queue,2)&&(reloadTime===null||reloadTime<nowMicros-toMowerMicros(settings?.maaGapHours??3)))return true
+ return false
+}
+function runMowerPlanningStart(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache):MowerPlanningStartState {
+ if(source.planningMoodRefreshNames){
+  const current=source.data,rooms=new Map<string,number[]>()
+  for(const name of source.planningMoodRefreshNames){
+   const op=current.operators[name];if(!op?.currentRoom)continue
+   const indexes=rooms.get(op.currentRoom)??[]
+   indexes.push(op.currentIndex);rooms.set(op.currentRoom,indexes)
+  }
+  delete source.planningMoodRefreshNames
+  for(const [room,indexes] of rooms)observeRoom(s,rates,room,undefined,indexes,undefined,undefined,EMPTY_STRING_SET,source,perf)
+ }
+ readAgentMood(s,rates,source,perf)
+ const corrData=source.data
+ const corrSyncEpoch=perf.syncEpoch
+ const corrIdleRefreshEpoch=corrData.idleDormRefreshEpoch
+ const ec=perf.emptyCorr
+ const corrMeta:MowerCorrectionMeta={dormSuppressed:false,empty:false,usedPending:false}
+ let proceed:boolean
+ if(ec&&ec.data===corrData&&ec.syncEpoch===corrSyncEpoch&&ec.posEpoch===corrData.posMutationEpoch&&ec.idleEpoch===corrIdleRefreshEpoch&&corrData.nowMicros<=ec.validUntilMicros&&corrData.alpha&&!corrData.waitingRecoveryNames.size&&!corrData.busyRestingNames.size&&!corrData.backupExplicitTasks.length&&corrData.excludedCandidates.size===ec.exclSize&&corrData.dormMoodEstimates.size===ec.estSize&&corrData.operatorList().length===ec.opCount&&(corrData.pendingGroupTransitions===EMPTY_GROUP_TRANSITIONS||!hasOwnKeys(corrData.pendingGroupTransitions))){
+  corrMeta.empty=true
+  proceed=true
+ }else{
+  proceed=!planMowerCorrection(corrData,source.queue,false,undefined,true,getPerfSkipFn(source,perf),s.config.mowerTaskScheduling,corrMeta)
+  if(proceed&&corrMeta.empty&&!corrMeta.dormSuppressed&&!corrMeta.usedPending&&corrMeta.validUntilMicros!==undefined&&corrMeta.validUntilMicros>=corrData.nowMicros&&corrData.alpha&&!corrData.waitingRecoveryNames.size&&!corrData.busyRestingNames.size&&!corrData.backupExplicitTasks.length&&(corrData.pendingGroupTransitions===EMPTY_GROUP_TRANSITIONS||!hasOwnKeys(corrData.pendingGroupTransitions))){
+   perf.emptyCorr={data:corrData,syncEpoch:corrSyncEpoch,posEpoch:corrData.posMutationEpoch,idleEpoch:corrIdleRefreshEpoch,opCount:corrData.operatorList().length,exclSize:corrData.excludedCandidates.size,estSize:corrData.dormMoodEstimates.size,validUntilMicros:corrMeta.validUntilMicros}
+  }
+ }
+ return {proceed,corrData,corrSyncEpoch,corrIdleRefreshEpoch,corrMeta}
+}
+function runMowerPlanningAfterOrder(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,ranOrderTail:boolean,st:MowerPlanningStartState):void {
+ const queue=source.queue
+ const current=source.config===s.config?source.data:getMowerSourceRuntime(s).data
+ scheduleFiaAndExhaust(s,rates,source)
+ const ordinaryPlan=planMowerOrdinary(current,queue,buildMowerSolverOptions(s,rates,source,perf))
+ if(ordinaryPlan&&hasOwnKeys(ordinaryPlan))perf.syncEpoch++
+ let filledEmptyDorms=false,dormFillTask:MowerTask|undefined
+ if(current.alpha){
+  if(hasEmptyDormOrFillTask(current,queue.tasks)){fillMowerAlphaEmptyDorms(current,queue,{priorityScheduling:s.config.mowerTaskScheduling},true);filledEmptyDorms=true}
+  if(current.freeRoom||!queue.find({time:s.time+5/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false}))dormFillTask=planMowerAlphaDormFill(current,queue,false,s.config.mowerTaskScheduling)
+ }
+ if(!mowerPlanningHasNearTask(current,queue,s.config.mowerTaskScheduling)){
+  const observedAny=readAgentMood(s,rates,source,perf)
+  const canReuseEmpty=current.alpha
+   &&!observedAny
+   &&st.corrMeta.empty
+   &&!st.corrMeta.dormSuppressed
+   &&!st.corrMeta.usedPending
+   &&!ranOrderTail
+   &&!filledEmptyDorms
+   &&!dormFillTask
+   &&current===st.corrData
+   &&perf.syncEpoch===st.corrSyncEpoch
+   &&current.idleDormRefreshEpoch===st.corrIdleRefreshEpoch
+   &&(!ordinaryPlan||!hasOwnKeys(ordinaryPlan))
+  if(canReuseEmpty)runMowerBackupPhase(s,source,perf,onPhase,'END')
+  else if(!planMowerCorrection(current,queue,false,undefined,false,getPerfSkipFn(source,perf),s.config.mowerTaskScheduling))runMowerBackupPhase(s,source,perf,onPhase,'END')
+ }
+}
+function tryRunMowerOrderTailSync(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache):'noop'|'mutated-noop'|'needs-io' {
+ const queue=source.queue
+ const curData=source.config===s.config?source.data:getMowerSourceRuntime(s).data
+ const roRooms=curData.runOrderRooms
+ if(!hasOwnKeys(roRooms))return 'noop'
+ const plan=curData.plan
+ for(const room in plan){
+  if(room.includes('dormitory')&&curData.currentRoom(room)?.length!==5)return 'noop'
+ }
+ let mutated=false
+ if(tryResumeFailedTasks(s,source,perf))mutated=true
+ const nowMicros=toMowerMicros(s.time),qTasks=queue.tasks
+ for(const room in roRooms){
+  let found=false
+  for(let i=0;i<qTasks.length;i++){
+   const t=qTasks[i]!
+   if(isMowerRunOrderTask(t)&&(t.metadata===room||room in t.plan)){found=true;break}
+  }
+  if(!found){qTasks.push(new MowerTask({time:fromMowerMicros(nowMicros),type:T.REFRESH_TIME,metadata:room}));mutated=true}
+ }
+ let hasDueRefresh=false
+ for(let i=0;i<qTasks.length;i++){
+  const t=qTasks[i]!
+  if(t.type===T.REFRESH_TIME&&!t.executionFailure&&t.timeMicros<=nowMicros&&(t.metadata in roRooms)){hasDueRefresh=true;break}
+ }
+ if(!hasDueRefresh)return mutated?'mutated-noop':'noop'
+ if(mowerOrderReadPriorityTasks(qTasks,nowMicros,{...s.config.mowerTaskScheduling,alpha:curData.alpha}).length)return mutated?'mutated-noop':'noop'
+ return 'needs-io'
+}
+function* returnMowerToInfraMain(s:RuntimeState):Generator<MowerRoomReturn,void,void>{
+ if(!s.mowerUI||s.mowerUI.scene==='INFRA_MAIN'||s.mowerUI.scene==='INFRA_TODOLIST')return
+ if(s.mowerUI.scene!=='INFRA_DETAILS')throw new Error('Native scene graph input is unavailable for '+s.mowerUI.scene)
+ // graph.py infra_back directly calls BaseSolver.back(), whose default sleep is one second.
+ yield {room:s.mowerUI.lastRoom,delayMicros:s.config.mowerFastZeroDelayUI?0:1_000_000,nativeRunOrderIO:true}
+ s.mowerUI.scene='INFRA_MAIN';s.mowerUI.lastRoom=''
+}
+function* mowerPlanningSteps(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,ranSyncPreamble:boolean,skipPlanning:boolean,pendingOrderTailSt:MowerPlanningStartState|undefined):Generator<MowerRoomReturn,void,void>{
+ const queue=source.queue
+ if(s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST')yield* returnMowerToInfraMain(s)
+ if(!ranSyncPreamble&&(skipPlanning||queue.find({time:s.time+1/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})))skipRunFlags(source)
+ if(!source.runFlags!.planned){
+  try {
+  const st=pendingOrderTailSt??runMowerPlanningStart(s,rates,source,perf)
+  if(st.proceed){
+   let ranOrderTail=false
+   if(rates.mowerRunOrderIO&&!source.arrangementOrderReadDone){
+    ranOrderTail=true
+    const [state,seam]=mowerRunOrderContext(s,source)
+    yield* executeMowerRunOrderTail(state,{
+     ...seam,resumeFailures:()=>{if(source.config!==s.config)getMowerSourceRuntime(s);tryResumeFailedTasks(s,source,perf)},
+     readRoom:(room,refresh)=>readMowerOrderRoom(s,rates,room,refresh,source),
+    },source.lastArrangedRoom)
+   }else if(!rates.mowerRunOrderIO&&hasOwnKeys(source.data.runOrderRooms)&&!hasDiagnostic(s,'mower-run-order-io-unavailable')){
+    s.diagnostics.push({code:'mower-run-order-io-unavailable',message:'Native run-order lifecycle observations are absent; full Mower parity is unavailable'})
+   }
+   runMowerPlanningAfterOrder(s,rates,source,perf,onPhase,ranOrderTail,st)
+  }else skipRunFlags(source)
+  }catch(error){
+   rethrowMowerInfraFatal(error)
+   s.diagnostics.push({code:'mower-planning-exception',message:error instanceof Error?error.message:String(error)})
+   source.error=true
+  }
+  source.runFlags!.planned=true
+ }
+ if(s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST')yield* returnMowerToInfraMain(s)
+ let retryTimes=3
+ while(!source.runFlags!.todoTask){
+  try {
+  if(rates.mowerTodoTaskIO&&rates.mowerClueIO){
+   const settings=s.config.mowerServices
+   const todoState:MowerTodoTaskState={
+    queue,flags:source.runFlags!,enableParty:settings?.enableParty??true,
+    get lastClueMicros(){return source.lastClueMicros??null},set lastClueMicros(value){source.lastClueMicros=value},
+    get droneRoom(){return s.config.mowerDroneRoom??null},get runOrderRooms(){return []},
+    get droneTimeMicros(){return source.droneTimeMicros??null},set droneTimeMicros(value){source.droneTimeMicros=value},
+    droneIntervalHours:settings?.droneIntervalHours??3,reloadRooms:settings?.reloadRooms??null,
+    get reloadTimeMicros(){return source.reloadTimeMicros??null},set reloadTimeMicros(value){source.reloadTimeMicros=value},
+    maaGapHours:settings?.maaGapHours??3,
+   }
+   yield* bridgeMowerNativeIO(executeMowerTodoTask(todoState,{nowMicros:()=>toMowerMicros(s.time)}),request=>{
+    if(request.kind==='reload')return (function*(){
+     const reloadState={rooms:request.rooms,reloadTimeMicros:source.reloadTimeMicros??null,width:1920,height:1080,waitingScenes:[]}
+     const value=yield* bridgeMowerNativeIO(executeMowerReload(reloadState,{nowMicros:()=>toMowerMicros(s.time),isMowerExit:error=>error instanceof MowerExitError}),step=>{
+      if(!rates.mowerReloadIO)throw new Error('Native nonempty reload lifecycle observations are unavailable')
+      return rates.mowerReloadIO(step,s)
+     })
+     return {kind:request.kind,observedAtMicros:toMowerMicros(s.time),value:{result:value,reloadTimeMicros:reloadState.reloadTimeMicros}}
+    })()
+    if(request.kind!=='clue-new')return rates.mowerTodoTaskIO!(request,s)
+    return (function*(){const value=yield* mowerClueSteps(s,rates,source,perf,onPhase,false);return {kind:request.kind,observedAtMicros:toMowerMicros(s.time),value}})()
+   })
+  }else{
+   if(!hasDiagnostic(s,'mower-todo-io-unavailable'))s.diagnostics.push({code:'mower-todo-io-unavailable',message:'Native clue/drone/reload lifecycle input is unavailable in this decision-only run'})
+   source.runFlags!.todoTask=true
+  }
+  }catch(error){
+   if(!(error instanceof MowerRecognizeError))throw error
+   s.diagnostics.push({code:'mower-todo-recognize-retry',message:error.message})
+   --retryTimes
+   yield {room:'',delayMicros:3_000_000,nativeRunOrderIO:true}
+   if(retryTimes===0){source.baseRunAborted=true;return}
+  }
+ }
+ if(rates.mowerNotificationIO){
+  const notificationState={queue,flags:source.runFlags!,
+   get collectRecycle(){return s.config.mowerRecycleBuilt||Object.prototype.hasOwnProperty.call(s.config.mowerSourcePlan??{},'recycle')},
+   get lastTodoMicros(){return source.lastTodoMicros??null},set lastTodoMicros(value:number|null){source.lastTodoMicros=value}}
+  retryTimes=3
+  while(!source.runFlags!.collectNotification||rates.mowerTodoListVisible?.()){
+  try {
+  const seam={nowMicros:()=>toMowerMicros(s.time)}
+  if(s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST')yield* returnMowerToInfraMain(s)
+  if(!source.runFlags!.collectNotification){
+   yield* bridgeMowerNativeIO(collectMowerInfraNotification(notificationState,seam),request=>rates.mowerNotificationIO!(request,s),()=> '')
+   // BaseSolver.run resets its budget after each successful transition.
+   retryTimes=3
+  }
+  while(rates.mowerTodoListVisible?.()){
+   yield* bridgeMowerNativeIO(collectMowerTodoList(notificationState,seam),request=>rates.mowerNotificationIO!(request,s),()=> '')
+   retryTimes=3
+  }
+  break
+  }catch(error){
+   if(!(error instanceof MowerRecognizeError))throw error
+   s.diagnostics.push({code:'mower-notification-recognize-retry',message:error.message})
+   --retryTimes
+   yield {room:'',delayMicros:3_000_000,nativeRunOrderIO:true}
+   if(retryTimes===0){source.baseRunAborted=true;return}
+  }
+  }
+ }
+}
+function observeAndResumePreviewRecovery(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache):boolean {
+ let changed=false
+ if(nextMowerPreviewRecoveryObservation(source)<=source.data.nowMicros){
+  const rooms=new Set(source.waitingRecovery?.flatMap(wait=>Object.entries(wait.deadlines).filter(([,due])=>due<=source.data.nowMicros).map(([room])=>room)))
+  for(const room of rooms){invalidateMowerDormTime(source.data,room);observeRoom(s,rates,room,undefined,source.data.plan[room]?.map((_,i)=>i)??EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,source,perf);changed=true}
+ }
+ if(resumeMowerSourcePreviewRecovery(s,source)){delete source.runReturn;source.queue.sort();changed=true}
+ return changed
+}
+function initializeMowerRooms(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache):void {
+ for(const room of Object.keys(source.data.plan)){
+  if(!canReuseMowerStartupMood(source.data,room,source.startupMoodObservations?.[room])){
+   observeRoom(s,rates,room,undefined,room==='central'||source.startupMoodObservations?.[room]!==undefined?source.data.plan[room]!.map((_,i)=>i):EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,source,perf)
+  }
+ }
+ source.initial=false;source.firstInit=false;source.initialStaffingPending=source.data.alpha;delete source.startupMoodObservations
+}
+function previewMowerShiftTask(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,task:MowerTask,data:MowerSchedulingData):{parked:boolean;previewNoop:boolean;data:MowerSchedulingData} {
+ const queue=source.queue
+ const model:MowerShiftModel=s.mowerShiftModel??{count:0,evaluate:d=>d.planConditions,swap:d=>d,transition:()=>({}),activate:()=>{}}
+ if(!task.initialStaffing){
+  if(prepareMowerCorrectionRecovery(data,task,queue.tasks))perf.planMutEpoch++
+  readMissingMowerReturnRecovery(s,rates,task,source)
+  if(prepareMowerCorrectionRecovery(data,task,queue.tasks))perf.planMutEpoch++
+ }
+ assertMowerGroupPredecessors(source,task)
+ const independentTasks:MowerTask[]=[]
+ if(!task.initialStaffing)splitMowerRecoveryTask(data,task,independentTasks,mowerUnfinishedReturnMembers(data,task,s.config.mowerTaskScheduling))
+ const originalKeys=Object.keys(task),original=cloneMowerShiftTask(task),pending=queue.tasks.slice()
+ const opList=data.operatorList(),fallbackVals=new Array<string>(opList.length)
+ for(let i=0;i<opList.length;i++)fallbackVals[i]=opList[i]!.dormMoodFallback
+ let previewNoop=false
+ try {
+  commitMowerGroupShifts(data,{})
+  const transitions=mowerArrangementGroupTransitions(data,task.plan)
+  task.groupShiftTransitions=task.arrangementStarted||task.backupShiftActive||task.productShiftLocked?{...task.groupShiftTransitions,...transitions}:transitions
+  if((task.arrangementStarted||task.backupShiftActive||task.productShiftLocked)&&!normalizeMowerSharedArrangement(data,task.plan,task.groupShiftTransitions,task.backupExplicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
+  const dependencyProofs=mowerRecoveryDependencyProofs(data,task,queue.tasks,model)
+  prepareMowerShiftCycle(data,task,queue,model,buildMowerSolverOptions(s,rates,source,perf),dependencyProofs)
+  const previewRules=task.backupShiftConditions?model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup):data
+  if(!normalizeMowerSharedArrangement(previewRules,task.plan,task.groupShiftTransitions,task.backupExplicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
+  if(!task.arrangementStarted){
+   const forced=mowerHeldRestGroups(previewRules,true)
+   const blocked=Object.entries(mowerArrangementGroupTransitions(previewRules,task.plan))
+    .filter(([group,resting])=>!resting&&data.groupIsResting(group)&&forced.has(group)).map(([group])=>group)
+   if(blocked.length)throw new MowerForcedRestBlocked(blocked)
+  }
+  assertMowerGroupPredecessors(source,task,previewRules)
+  previewNoop=!hasOwnKeys(task.plan)
+  if(previewNoop&&parkMowerPreviewRecovery(source,task,original,pending,model.observationNames))return {parked:true,previewNoop,data}
+  if(task.exhaustSupport&&task.coordinationRequestNames.length){
+   const effective=task.backupShiftConditions?model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup):data
+   const projected=projectMowerArrangements(data,[task.plan]),recalls=Object.values(data.operators).some(op=>op.isHigh()&&op.isResting()&&projected.operators[op.name]?.currentRoom===op.room&&!op.room.startsWith('dorm'))
+   if(recalls&&task.ordinaryCoordination&&task.backupShiftConditions&&JSON.stringify(task.backupShiftConditions)!==JSON.stringify(data.planConditions))throw new MowerShiftPreviewError('副表改变召回条件，保留任务等待实际配置确认')
+   if(!validateMowerCoordinationSupport(effective,task.plan,task.coordinationRequestNames,buildMowerSolverOptions(s,rates,source,perf)))throw new MowerShiftPreviewError('替班交接条件已变化，保留原任务等待依赖释放')
+  }
+  if(task.preferredReplacementRestore&&task.backupShiftConditions){
+   const effective=model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup),reserved=mowerReplacementReservations(effective,mowerReservationTasks(source,task)),current=planMowerPreferredReplacementRestore(effective,reserved.reservedNames,reserved.reservedSlots)
+   if(Object.entries(task.plan).some(([room,row])=>row.some((name,index)=>name!=='Current'&&!task.backupExplicitSlots.has(room+'\0'+index)&&current[room]?.[index]!==name)))throw new MowerShiftPreviewError('副表改变首选替班，等待实际配置后重新协调')
+  }
+ }catch(error){
+  if(!original.arrangementStarted&&!original.backupShiftActive&&!original.productShiftLocked){
+   const origKeySet=new Set(originalKeys)
+   for(const key of Object.keys(task))if(!origKeySet.has(key))Reflect.deleteProperty(task,key)
+   Object.assign(task,Object.fromEntries(Object.entries(original).filter(([key])=>origKeySet.has(key))))
+   queue.tasks=pending
+   for(let i=0;i<opList.length;i++)opList[i]!.dormMoodFallback=fallbackVals[i]!
+  }
+  throw error
+ }finally{queue.tasks.push(...independentTasks)}
+ if(task.backupShiftConditions){model.activate(task.backupShiftConditions,task);bumpMowerAllPhysicalEpochs(s);perf.syncEpoch++;perf.physicalEpoch++;data=getMowerSourceRuntime(s).data;task.backupShiftActive=true}
+ return {parked:false,previewNoop,data}
+}
+function dispatchMowerExhaustOffTask(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,task:MowerTask,data:MowerSchedulingData):{parked:boolean;skipPlanning:boolean} {
+ const queue=source.queue
+ const first=data.operators[task.metadata.split(',')[0]!],group=task.backupGroupRequest?.group??first?.group
+ const members=group?data.shiftGroupMembers(group):first?[first.name]:[],plan:MowerTaskPlan={}
+ const pendingSupport=queue.tasks.find(other=>other!==task&&other.exhaustSupport&&other.coordinationRequestNames.some(name=>members.includes(name)))
+ if(pendingSupport){
+  const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
+  task.coordinationRequestNames=[...members]
+  retainMowerFailedTask(s,data,task,'等待已排定的替班交接',rooms);task.coordinationDependencyWait=true
+  return {parked:true,skipPlanning:false}
+ }
+ let skipPlanning=false
+ const solverOpts=buildMowerSolverOptions(s,rates,source,perf)
+ mowerGetRestingPlan(data,[...members],[],plan,solverOpts)
+ if(Object.keys(plan).length){
+  const reorder=mowerTryReorder(data,plan);if(reorder)Object.assign(plan,reorder)
+  const departure=new MowerTask({time:s.time,type:T.SHIFT_OFF,plan});inheritMowerUrgentRecovery(departure,task);if(task.backupGroupRequest)departure.backupGroupRequest=task.backupGroupRequest;departure.ordinaryCoordination=task.ordinaryCoordination;departure.coordinationRequestNames=task.ordinaryCoordination?[...members]:[];queue.tasks.push(departure)
+ }else{
+  const support=planMowerExhaustSupport(data,members,solverOpts)
+  if(support&&Object.keys(support).length){
+   const supportTask=new MowerTask({time:s.time,type:T.SELF_CORRECTION,plan:support});supportTask.exhaustSupport=true;if(task.backupGroupRequest)supportTask.backupGroupRequest=task.backupGroupRequest;supportTask.ordinaryCoordination=task.ordinaryCoordination;supportTask.coordinationRequestNames=[...members]
+   queue.tasks.push(supportTask);skipPlanning=true
+   const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
+   task.coordinationRequestNames=[...members]
+   retainMowerFailedTask(s,data,task,'等待替班交接完成',rooms);task.coordinationDependencyWait=true
+  }
+  else {
+   solverOpts.onBlocked(members);skipPlanning=true
+   const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
+   retainMowerFailedTask(s,data,task,'替班或床位依赖尚未释放',rooms);task.coordinationDependencyWait=true
+  }
+ }
+ if(!task.executionFailure)queue.consume(task)
+ if(queue.find({ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?.type===T.SHIFT_ON)runMowerBackupPhase(s,source,perf,onPhase,'AFTER_PLANNING',task)
+ return {parked:false,skipPlanning}
+}
+function runMowerTaskArrangement(s:RuntimeState,rates:RuntimeRates,source:MowerSourceRuntime,perf:SourcePerfCache,onPhase:((phase:BackupTiming)=>boolean)|undefined,task:MowerTask,running:MowerSourceRuntime['execution'],data:MowerSchedulingData):{yielded:boolean;skipPlanning:boolean} {
+ const queue=source.queue
+ if(!running&&data.alpha){
+  assertMowerGroupPredecessors(source,task)
+  task.groupShiftTransitions={...task.groupShiftTransitions,...mowerArrangementGroupTransitions(data,task.plan)}
+  rememberMowerGroupTargets(data,task)
+ }
+ perf.ptValid=false
+ data.pendingGroupTransitions={...mowerArrangementGroupTransitions(data,running?.intent??task.plan),...task.groupShiftTransitions}
+ const intent=running?.intent??clonePlan(task.plan),positions=running?.positions??capturePositions(data)
+ const skipFn=getPerfSkipFn(source,perf)
+ const depFn=getPerfDependencyReturnFn(s,perf)
+ const steps=running?.steps??executeMowerArrangementOrderTail(executeMowerTaskArrangementSteps(task,queue,{
+  protectShift:mowerProtectedShift(task),alpha:data.alpha,adjustForRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders,
+  backup:(phase,_task,context)=>runMowerBackupPhase(s,source,perf,onPhase,phase,_task,context),
+  arrangeRoom:(room,names,getTime,current,restoration)=>arrangeRoomSteps(s,rates,room,names,getTime,current,restoration,source,perf),
+  metadata:()=>{planMowerMetadata(source.config===s.config?source.data:getMowerSourceRuntime(s).data,queue,depFn)},
+  completeArrangement:current=>{
+   const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data
+   if(!actual.alpha)return true
+   prepareMowerGroupExecutionTargets(actual,current)
+   const confirmation=completeMowerGroupConfirmation(actual,current)
+   if(confirmation.complete)return true
+   retainMowerFailedTask(s,actual,current,'换班实测驻员与目标不一致',Object.keys(confirmation.missing))
+   source.error=false
+   return false
+  },
+  corrections:()=>{readAgentMood(s,rates,source);const correction=planMowerCorrection(source.config===s.config?source.data:getMowerSourceRuntime(s).data,queue,true,task,false,skipFn,s.config.mowerTaskScheduling);return correction?[correction]:[]},
+  prepareRelease:current=>{
+   const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data,rooms=new Map<string,number[]>()
+   for(const name of mowerMandatoryReleaseNames(actual,current)){
+    const op=actual.operators[name]!,bed=actual.getDormByName(name)?.[1]
+    if(bed)bed.timeMicros=undefined
+    const indexes=rooms.get(op.currentRoom)??[];indexes.push(op.currentIndex);rooms.set(op.currentRoom,indexes)
+   }
+   for(const [room,indexes] of rooms)observeRoom(s,rates,room,current,indexes,undefined,undefined,EMPTY_STRING_SET,source,perf)
+   return prepareMowerRelease(actual,queue,current,s.config.mowerTaskScheduling)
+  },
+  deferRoom:(room,current)=>deferMowerAlphaDorm(current,queue.tasks,room,(source.config===s.config?source.data:getMowerSourceRuntime(s).data).nowMicros,s.config.mowerTaskScheduling),
+  skip:skipFn,
+ }),task,function*(){
+  if(!rates.mowerRunOrderIO)return
+  source.arrangementOrderReadDone=true
+  const [state,seam]=mowerRunOrderContext(s,source)
+  yield* executeMowerRunOrderTail(state,{
+   ...seam,resumeFailures:()=>{if(source.config!==s.config)getMowerSourceRuntime(s);tryResumeFailedTasks(s,source,perf)},
+   readRoom:(room,refresh)=>readMowerOrderRoom(s,rates,room,refresh,source),
+  },source.lastArrangedRoom)
+ })
+ if(data.alpha&&!task.idleDormShiftGroups&&(task.type===T.SHIFT_OFF||task.type===T.EXHAUST_OFF||task.type===T.SELF_CORRECTION||task.type===T.RE_ORDER)){
+  const groups:Record<string,string[]>={}
+  for(const [room,row] of Object.entries(intent))if(room.startsWith('dorm'))for(const name of row){const op=data.operators[name];if(op?.isHigh()&&op.group&&!op.room.startsWith('dorm')&&!op.workaholic&&!op.isResting())(groups[op.group]??=[]).push(name)}
+  task.idleDormShiftGroups=Object.fromEntries(Object.entries(groups).filter(([,names])=>names.length>=2))
+ }
+ let lastBoundary=running?.lastBoundary
+ const roomReturnMicros=s.config.mowerDeviceTiming?.roomReturnMicros??0
+ let next:IteratorResult<MowerRoomReturn,boolean>
+ let delay:number
+ while(true){
+  if(lastBoundary&&(!lastBoundary.nativeRunOrderIO||lastBoundary.returnsInfraMain)&&s.mowerUI)s.mowerUI.scene='INFRA_MAIN'
+  next=steps.next();lastBoundary=next.done?undefined:next.value
+  const observed=source.config===s.config?source.data:getMowerSourceRuntime(s).data
+  if(observed.alpha){
+   recordMowerUrgentSupport(observed,task,queue.tasks,positions)
+   recordMowerUrgentRecovery(observed,task,queue.tasks)
+   if(hasOwnKeys(observed.urgentRecoverySupporters))reconcileMowerUrgentRecovery(observed)
+  }
+  delay=next.done?0:next.value.nativeRunOrderIO?next.value.delayMicros:(s.config.mowerDeviceTiming?.roomReturnMicros??roomReturnMicros)
+  if(!Number.isSafeInteger(delay)||delay<0)throw new Error('Invalid Mower device clock')
+  if(next.done||delay!==0)break
+ }
+ if(!next.done){
+  if(running){running.wakeMicros=data.nowMicros+delay;running.lastBoundary=next.value}
+  else source.execution={task,steps,wakeMicros:data.nowMicros+delay,intent,data,lastBoundary:next.value,positions}
+  return {yielded:true,skipPlanning:false}
+ }
+ delete source.execution
+ syncPendingGroupTransitions(source,true,perf)
+ const success=next.value,eventData=running?.data??data
+ const skipPlanning=!success||task.type===T.RE_ORDER
+ if(success&&data.alpha){
+  const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data,off:string[]=[],on:string[]=[]
+  const ops=actual.operatorList()
+  for(let i=0;i<ops.length;i++){
+   const op=ops[i]!
+   if(!op.isHigh()||(op.room.charCodeAt(0)===100&&op.room.startsWith('dorm')))continue
+   const old=positions[op.name];if(!old)continue
+   if(old[0]&&!(old[0].charCodeAt(0)===100&&old[0].startsWith('dorm'))&&op.isResting())off.push(op.name)
+   if((old[0]!==op.room||old[1]!==op.index)&&op.currentRoom===op.room&&op.currentIndex===op.index)on.push(op.name)
+  }
+  recordMowerUrgentSupport(actual,task,queue.tasks,positions)
+  recordMowerUrgentRecovery(actual,task,queue.tasks)
+  if(hasOwnKeys(actual.urgentRecoverySupporters))reconcileMowerUrgentRecovery(actual)
+  if(off.length)s.events.push({time:s.time,type:'shift-off',operators:off})
+  if(on.length)s.events.push({time:s.time,type:'shift-on',operators:on,...(task.type===T.SELF_CORRECTION?{reason:'position-correction' as const}:{})})
+ }else if(success&&(task.type===T.SHIFT_OFF||task.type===T.SHIFT_ON||task.type===T.SELF_CORRECTION)){
+  const names=task.type===T.SHIFT_OFF?Object.values(eventData.operators).filter(op=>op.isHigh()&&!op.room.startsWith('dorm')&&Object.entries(intent).some(([room,slots])=>op.room===room&&slots[op.index]!=='Current'&&slots[op.index]!==op.name)).map(o=>o.name):Object.values(intent).flat().filter(n=>eventData.operators[n]?.isHigh()&&!eventData.operators[n]!.room.startsWith('dorm'))
+  if(task.type===T.SHIFT_ON||task.type===T.SELF_CORRECTION)for(const name of names){
+   const op=eventData.operators[name]!
+   if(op.currentRoom===op.room&&op.currentIndex===op.index)eventData.recentShiftOnByRestUnit.set(mowerRestUnitKey(op),eventData.nowMicros)
+  }
+  if(names.length)s.events.push({time:s.time,type:task.type===T.SHIFT_OFF?'shift-off':'shift-on',operators:names,...(task.type===T.SELF_CORRECTION?{reason:'position-correction' as const}:{})})
+ }
+ return {yielded:false,skipPlanning}
+}
+function pruneFulfilledExhaustTasks(source:MowerSourceRuntime,hasExhaustOff:boolean,hasExhaustSupport:boolean):boolean {
+ const queue=source.queue
+ let changed=false
+ const execTask=source.execution?.task
+ if(hasExhaustOff){
+  const snap=queue.tasks.slice()
+  for(let i=0;i<snap.length;i++){
+   const task=snap[i]!
+   if(task!==execTask&&task.type===T.EXHAUST_OFF&&(task.backupGroupRequest?source.data.groupIsResting(task.backupGroupRequest.group):mowerCoordinationRequestFulfilled(source.data,task.metadata.split(',')))){
+    queue.consume(task);changed=true
    }
   }
-  coordBedSlotsScratch.clear()
-  const runtimeState:RuntimeState={...s,time:fromMowerMicros(projected.nowMicros),occupants,bedOccupants,morale,mowerSource:{...source,data:projected}}
-  coordForecastCache.set(projected,{posEpoch:projected.posMutationEpoch,state:s,source,config:s.config,opCount:pOps.length,ops:pOps,moods,occupants,bedOccupants,morale,runtimeState})
-  return rates.forecastRates(runtimeState)
  }
- const onSolverException=(error:unknown)=>s.diagnostics.push({code:'mower-plan-solver-exception',message:error instanceof Error?error.message:String(error)})
- const isDormReplacementFn=(n:string)=>mowerIsDormReplacement(source.data,n)
- const isMasteryBusyFn=(n:string)=>source.data.busyRestingNames.has(n)
- const onSolverBlocked=(names:string[])=>{
-  const op=source.data.operators[names[0]!]!,key=op.group?'group:'+op.group:'slot:'+op.room+'_'+op.index,message=key+': insufficient available candidates or beds; original occupants retained'
-  if(!s.diagnostics.some(d=>d.code==='group-blocked'&&d.message===message))s.diagnostics.push({code:'group-blocked',message})
+ if(hasExhaustSupport){
+  const snap=queue.tasks.slice()
+  for(let i=0;i<snap.length;i++){
+   const task=snap[i]!
+   if(task===execTask||!task.exhaustSupport||!task.coordinationRequestNames.length)continue
+   const curTasks=queue.tasks,reqNames=task.coordinationRequestNames
+   let matched=false
+   for(let j=0;j<curTasks.length&&!matched;j++){
+    const req=curTasks[j]!
+    if(req.type!==T.EXHAUST_OFF)continue
+    const parts=req.metadata.split(',')
+    for(let k=0;k<parts.length;k++)if(namesContains(reqNames,parts[k]!)){matched=true;break}
+   }
+   if(!matched){queue.consume(task);changed=true}
+  }
  }
- const options=()=>{
-  const curData=source.config===s.config?source.data:getMowerSourceRuntime(s).data
-  const resTasks=mowerReservationTasks(source,source.activeTask)
-  const reservations=hasTaskReservations(curData,resTasks)
-   ?mowerReplacementReservations(curData,resTasks,source.activeTask?.urgentRecoveryRequestNames)
-   :{reservedNames:EMPTY_STRING_SET,reservedSlots:EMPTY_STRING_SET}
-  return {dependencyReturn,urgentRecoveryPendingSupporters:urgentPendingSupporters(queue.tasks),urgentExhaust:!!source.activeTask&&!source.activeTask.ordinaryCoordination&&(source.activeTask.type===T.EXHAUST_OFF||source.activeTask.exhaustSupport),reservedNames:reservations.reservedNames,reservedSlots:reservations.reservedSlots,coordinationRates,priorityScheduling:s.config.mowerTaskScheduling,onException:onSolverException,fiaTargets:s.config.fiammetta?.orderedTargets??[],isDormReplacement:isDormReplacementFn,isMasteryBusy:isMasteryBusyFn,onBlocked:onSolverBlocked}
+ return changed
+}
+function isPreviewNoopDecisionOnly(queue:MowerTaskQueue,nowMicros:number,sched:RuntimeConfig['mowerTaskScheduling']):boolean {
+ const dispatched=mowerOrderReadDispatchTasks(queue.tasks,nowMicros,sched)
+ let count=0
+ for(let i=0;i<dispatched.length;i++){
+  const t=dispatched[i]!
+  if(t.timeMicros>nowMicros)continue
+  if(sched?.adjustForRunOrders===false&&isMowerRunOrderTask(t))continue
+  count++
+  const tt=t.type
+  if(tt!==T.SHIFT_ON&&tt!==T.SHIFT_OFF&&tt!==T.EXHAUST_OFF&&tt!==T.SELF_CORRECTION&&tt!==T.RE_ORDER&&tt!==T.FILL_DORM&&tt!==T.NOT_SPECIFIC)return false
  }
-  const backup=(phase:BackupTiming,_task?:MowerTask,context:MowerBackupContext={appendEmptyTask:true,restoreOnDeactivate:false}):MowerBackupResult=>{
-   if(!onPhase)return {changed:false,generated:[]}
-   if(queue.tasks.some(task=>!task.executionFailure&&task.backupShiftActive))return {changed:false,generated:[]}
-  if(_task?.type===T.FIAMMETTA||queue.tasks.some(t=>!t.executionFailure&&t.type===T.FIAMMETTA&&t.timeMicros<=source.data.nowMicros))return {changed:false,generated:[]}
-  const previousConfig=s.config
-  s.mowerBackupContext=context;s.mowerBackupGenerated=[]
-  const changed=onPhase(phase)
-  const generated=s.mowerBackupGenerated??[];delete s.mowerBackupContext
-  if(source.config!==s.config||generated.length)getMowerSourceRuntime(s)
-  if(changed||previousConfig!==s.config){markPhysicalDirty(source);bumpMowerAllPhysicalEpochs(s)}
-  for(const task of generated)if(!queue.tasks.includes(task))queue.tasks.push(task)
-  if(previousConfig!==s.config&&queue.tasks.some(t=>t.type===T.SHIFT_ON||t.type===T.RELEASE_DORM))planMowerMetadata(source.data,queue,dependencyReturn)
-  if(s.mowerSource!==source||source.config!==s.config)throw new Error('Mower source config identity lost')
-  return {changed,generated}
- }
-
+ return count>0
+}
+function clearExpiredPartyTime(s:RuntimeState):void {
+ setMowerPartyTime(mowerClueState(s),null,{nowMicros:()=>toMowerMicros(s.time)})
+}
+function formatNonConvergenceError(queue:MowerTaskQueue,source:MowerSourceRuntime):string {
+ return 'Mower source task chain did not converge '+JSON.stringify({queue:queue.tasks.slice(0,4).map(t=>({type:t.type.key,plan:t.plan,time:t.time})),trace:source.trace.slice(-5)})
+}
+function settleMowerSourceLoop(s:RuntimeState,rates:RuntimeRates,onPhase:((phase:BackupTiming)=>boolean)|undefined,source:MowerSourceRuntime,perf:SourcePerfCache,startEpoch:number,publicDirty:boolean,checksClean:boolean):void {
+ const queue=source.queue
+ let failedDirty=false
  const observedWake=!source.execution&&!source.phaseExecution&&source.runReturn?s.mowerBackupObservationWakeMicros?.():undefined
  if(!source.execution&&!source.phaseExecution&&(!source.runReturn||observedWake!==undefined&&observedWake<=source.data.nowMicros)&&source.conditionWakeMicros!==undefined&&source.conditionWakeMicros<=source.data.nowMicros){
   delete source.conditionWakeMicros
   if(observedWake!==undefined)delete source.runReturn
-  backup('END')
+  runMowerBackupPhase(s,source,perf,onPhase,'END')
   checksClean=false
+  failedDirty=true
  }
-
- function* clueSteps(flow:boolean):Generator<MowerNativeIOYield,null,void>{
-  if(!rates.mowerClueIO)throw new Error('Native clue lifecycle requires explicit observations')
-  const generator=(flow?runMowerClueFlow:executeMowerClueNew)(mowerClueState(s),{nowMicros:()=>toMowerMicros(s.time)})
-  return yield* bridgeMowerNativeIO(generator,request=>{
-   if(request.kind!=='backup-plan')return rates.mowerClueIO!(request,s)
-   return {delayMicros:0,observe:()=>({kind:request.kind,observedAtMicros:toMowerMicros(s.time),value:backup('END')})}
-  },()=> 'meeting')
- }
- if(!source.execution&&!source.phaseExecution){
-  if(nextMowerPreviewRecoveryObservation(source)<=source.data.nowMicros){
-   const rooms=new Set(source.waitingRecovery?.flatMap(wait=>Object.entries(wait.deadlines).filter(([,due])=>due<=source.data.nowMicros).map(([room])=>room)))
-   for(const room of rooms){invalidateMowerDormTime(source.data,room);observeRoom(s,rates,room,undefined,source.data.plan[room]?.map((_,i)=>i)??[]);checksClean=false}
-  }
-  if(resumeMowerSourcePreviewRecovery(s,source)){delete source.runReturn;source.queue.sort();checksClean=false}
+ if(!source.execution&&!source.phaseExecution&&(source.waitingRecovery?.length||source.data.waitingRecoveryNames.size)){
+  if(observeAndResumePreviewRecovery(s,rates,source,perf)){checksClean=false;failedDirty=true}
  }
  if(source.initial){
-  for(const room of Object.keys(source.data.plan))if(!canReuseMowerStartupMood(source.data,room,source.startupMoodObservations?.[room]))observeRoom(s,rates,room,undefined,room==='central'||source.startupMoodObservations?.[room]!==undefined?source.data.plan[room]!.map((_,i)=>i):[])
-  source.initial=false;source.firstInit=false;source.initialStaffingPending=source.data.alpha;delete source.startupMoodObservations
+  initializeMowerRooms(s,rates,source,perf)
   checksClean=false
+  failedDirty=true
  }
- if(resumeMowerGroupPredecessors(source))checksClean=false
- if(!checksClean){syncReplacementChecks(s,rates,source);checksClean=true}
+ if(resumeMowerGroupPredecessors(source)){checksClean=false;failedDirty=true}
+ if(!checksClean){syncReplacementChecks(s,rates,source,perf);checksClean=true;failedDirty=true}
  // Recovery reads can release a retained dependency in this same run.
  // Admit it before dispatch so a next-action query cannot reveal overdue work.
- if(!source.execution&&!source.phaseExecution&&tryResumeFailedTasks(s,source,perf)){delete source.runReturn;checksClean=false;publicDirty=true}
+ if(failedDirty&&!source.execution&&!source.phaseExecution&&tryResumeFailedTasks(s,source,perf)){delete source.runReturn;checksClean=false;publicDirty=true}
  const clock=s.config.mowerRunLoopClock
  if(clock&&(!Number.isSafeInteger(clock.minimumClockStepMicros)||clock.minimumClockStepMicros<1||!Number.isSafeInteger(clock.notificationSleepMicros)||clock.notificationSleepMicros<0))throw new Error('Invalid Mower outer clock')
  if(source.runReturn){
   if(source.runReturn.wakeMicros>source.data.nowMicros){
-   if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source)
+   if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
    return
   }
   let fallbackAdded=false
@@ -2108,33 +2882,14 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
   if(fallbackAdded)publicDirty=true
   const pending=peekNextOrderReadTask(queue,source.data.nowMicros,s.config.mowerTaskScheduling)
   if(!pending||pending.timeMicros>source.data.nowMicros){
-   if(publicDirty||perf.syncEpoch!==startEpoch)projectPublicState(s,source)
+   if(publicDirty||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
    return
   }
  }
  if(!source.execution&&!source.phaseExecution){
   source.runFlags={planned:false,todoTask:false,collectNotification:false};source.error=false
-  if(source.partyTimeMicros!==undefined&&source.partyTimeMicros!==null&&source.partyTimeMicros<source.data.nowMicros)setMowerPartyTime(mowerClueState(s),null,{nowMicros:()=>toMowerMicros(s.time)})
+  if(source.partyTimeMicros!==undefined&&source.partyTimeMicros!==null&&source.partyTimeMicros<source.data.nowMicros)clearExpiredPartyTime(s)
   if(clock){prepareMowerRunEntry(queue,source.data.nowMicros,source.data.alpha,s.config.mowerTaskScheduling);checksClean=false;publicDirty=true}
- }
- const noPendingMowerTask=(minutes:number):boolean=>{
-  const limit=toMowerMicros(s.time)+minutes*60_000_000
-  const qTasks=queue.tasks
-  for(let i=0;i<qTasks.length;i++){const t=qTasks[i]!;if(!t.executionFailure&&t.timeMicros<limit)return false}
-  return true
- }
- const todoTaskNeedsIO=():boolean=>{
-  const settings=s.config.mowerServices,nowMicros=toMowerMicros(s.time)
-  const enableParty=settings?.enableParty??true
-  const lastClue=source.lastClueMicros??null
-  if(enableParty&&(lastClue===null||nowMicros-lastClue>3_600_000_000)&&noPendingMowerTask(3))return true
-  const droneRoom=s.config.mowerDroneRoom??null
-  const droneTime=source.droneTimeMicros??null
-  if(droneRoom!==null&&(droneTime===null||droneTime<nowMicros-toMowerMicros(settings?.droneIntervalHours??3))&&noPendingMowerTask(2))return true
-  const reloadRooms=settings?.reloadRooms??null
-  const reloadTime=source.reloadTimeMicros??null
-  if(reloadRooms!==null&&noPendingMowerTask(2)&&(reloadTime===null||reloadTime<nowMicros-toMowerMicros(settings?.maaGapHours??3)))return true
-  return false
  }
  let schedulingData:MowerSchedulingData|undefined
  let cachedScheduling:MowerTaskSchedulingOptions|undefined
@@ -2152,10 +2907,10 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
     source.initialStaffingPending=false
     checksClean=false
    }
-   if(syncGroupRequests())checksClean=false
-   if(!checksClean){syncReplacementChecks(s,rates,source);checksClean=true}
+   if(syncMowerGroupRequests(s,source,perf))checksClean=false
+   if(!checksClean){syncReplacementChecks(s,rates,source,perf);checksClean=true}
    const curData=source.data
-   if(curData.alpha&&hasEmptyDormOrFillTask(curData,queue.tasks))fillMowerAlphaEmptyDorms(curData,queue,options())
+   if(curData.alpha&&hasEmptyDormOrFillTask(curData,queue.tasks))fillMowerAlphaEmptyDorms(curData,queue,buildMowerSolverOptions(s,rates,source,perf))
    if(schedulingData!==curData){
     schedulingData=curData
     cachedScheduling={...s.config.mowerTaskScheduling,alpha:curData.alpha,mergeIntervalMinutes:curData.mergeIntervalMinutes,experimental:curData.policy.experimentalDormLogic}
@@ -2167,11 +2922,11 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
   const selected=runningPhase?undefined:running?.task??peekNextOrderReadTask(queue,source.data.nowMicros,s.config.mowerTaskScheduling)
   const task=selected&&(running||selected.timeMicros<=source.data.nowMicros)?selected:undefined
   if(!task&&!runningPhase)break
-  if(!running&&!runningPhase){runMowerCorrectDorm(source.data,perf);backup('BEGINNING',task);syncGroupRequests()}
+  if(!running&&!runningPhase){runMowerCorrectDorm(source.data,perf);runMowerBackupPhase(s,source,perf,onPhase,'BEGINNING',task);syncMowerGroupRequests(s,source,perf)}
   let data=source.data
   // infra_main must not execute a task removed by entry metadata rebuilding.
   if(task&&!running&&(!queue.tasks.includes(task)||task.timeMicros>data.nowMicros)){
-   skip()
+   skipRunFlags(source)
    // Native returns from infra_main here. Complete the same outer-run clock
    // boundary as every other finished run; the replacement task keeps its time.
    queue.sort()
@@ -2181,86 +2936,50 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
   }
   let skipPlanning=runningPhase?.skipPlanning??false,previewNoop=runningPhase?.previewNoop??false
   if(task){
-   if(task.type===T.SHIFT_ON||task.type===T.NOT_SPECIFIC)perf.planMutEpoch++
+   if(task.type===T.SHIFT_ON)perf.planMutEpoch++
    try {
     source.activeTask=task
     if(!running&&task.replacementCheck){
      if(runMowerReplacementCheck(data,queue,task,replacementCheckOptions(s,rates,task)))queue.consume(task)
      delete source.activeTask;queue.sort();continue
     }
-    if(!running&&!task.backupShiftActive&&!task.productShiftLocked&&!task.backupExplicitSlots.size&&task.ordinaryCoordination&&(task.exhaustSupport||[T.SHIFT_OFF,T.EXHAUST_OFF].includes(task.type))&&!mowerOrdinaryCoordinationNeeded(data,task.coordinationRequestNames.length?task.coordinationRequestNames:task.metadata.split(','))){queue.consume(task);delete source.activeTask;continue}
+    if(!running&&!task.backupShiftActive&&!task.productShiftLocked&&!task.backupExplicitSlots.size&&task.ordinaryCoordination&&(task.exhaustSupport||task.type===T.SHIFT_OFF||task.type===T.EXHAUST_OFF)&&!mowerOrdinaryCoordinationNeeded(data,task.coordinationRequestNames.length?task.coordinationRequestNames:task.metadata.split(','))){queue.consume(task);delete source.activeTask;continue}
     if(!running&&data.alpha&&task.exhaustSupport&&!task.arrangementStarted&&!task.backupShiftActive&&!task.productShiftLocked){
-     const names=task.coordinationRequestNames.filter(name=>data.operators[name])
-     task.plan=names.length?planMowerExhaustSupport(data,names,options())??{}:{}
+     const reqNames=task.coordinationRequestNames,names:string[]=[]
+     for(let i=0;i<reqNames.length;i++)if(data.operators[reqNames[i]!])names.push(reqNames[i]!)
+     task.plan=names.length?planMowerExhaustSupport(data,names,buildMowerSolverOptions(s,rates,source,perf))??{}:{}
      if(task.backupShiftIntent)task.backupShiftIntent=clonePlan(task.plan)
      task.groupShiftTransitions=mowerArrangementGroupTransitions(data,task.plan)
     }
     if(!running&&task.preferredReplacementRestore){
      const reservations=mowerReplacementReservations(data,mowerReservationTasks(source,task))
-     for(const pending of queue.tasks)if(pending!==task&&pending.type===T.EXHAUST_OFF&&pending.timeMicros<=data.nowMicros)mowerReplacementDependencyNames(data,pending.metadata.split(',')).forEach(name=>reservations.reservedNames.add(name))
-     task.plan=planMowerPreferredReplacementRestore(data,reservations.reservedNames,reservations.reservedSlots)
-     if(!Object.keys(task.plan).length){queue.consume(task);delete source.activeTask;continue}
-    }
-    if(!running&&data.alpha&&[T.SHIFT_ON,T.SHIFT_OFF,T.EXHAUST_OFF,T.SELF_CORRECTION,T.RE_ORDER].includes(task.type)&&Object.keys(task.plan).length){
-     const model:MowerShiftModel=s.mowerShiftModel??{count:0,evaluate:d=>d.planConditions,swap:d=>d,transition:()=>({}),activate:()=>{}}
-     if(!task.initialStaffing){
-      if(prepareMowerCorrectionRecovery(data,task,queue.tasks))perf.planMutEpoch++
-      readMissingMowerReturnRecovery(s,rates,task,source)
-      if(prepareMowerCorrectionRecovery(data,task,queue.tasks))perf.planMutEpoch++
-     }
-     assertMowerGroupPredecessors(source,task)
-     const independentTasks:MowerTask[]=[]
-     if(!task.initialStaffing)splitMowerRecoveryTask(data,task,independentTasks,mowerUnfinishedReturnMembers(data,task,s.config.mowerTaskScheduling))
-     const originalKeys=Object.keys(task),original=cloneMowerShiftTask(task),pending=queue.tasks.slice()
-     const opList=data.operatorList(),fallbackVals=new Array<string>(opList.length)
-     for(let i=0;i<opList.length;i++)fallbackVals[i]=opList[i]!.dormMoodFallback
-     try {
-     commitMowerGroupShifts(data,{})
-     const transitions=mowerArrangementGroupTransitions(data,task.plan)
-     task.groupShiftTransitions=task.arrangementStarted||task.backupShiftActive||task.productShiftLocked?{...task.groupShiftTransitions,...transitions}:transitions
-     if((task.arrangementStarted||task.backupShiftActive||task.productShiftLocked)&&!normalizeMowerSharedArrangement(data,task.plan,task.groupShiftTransitions,task.backupExplicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
-     const dependencyProofs=mowerRecoveryDependencyProofs(data,task,queue.tasks,model)
-     prepareMowerShiftCycle(data,task,queue,model,options(),dependencyProofs)
-     const previewRules=task.backupShiftConditions?model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup):data
-     if(!normalizeMowerSharedArrangement(previewRules,task.plan,task.groupShiftTransitions,task.backupExplicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
-     if(!task.arrangementStarted){
-      const forced=mowerHeldRestGroups(previewRules,true)
-      const blocked=Object.entries(mowerArrangementGroupTransitions(previewRules,task.plan))
-       .filter(([group,resting])=>!resting&&data.groupIsResting(group)&&forced.has(group)).map(([group])=>group)
-      if(blocked.length)throw new MowerForcedRestBlocked(blocked)
-     }
-     assertMowerGroupPredecessors(source,task,previewRules)
-     previewNoop=!hasOwnKeys(task.plan)
-     if(previewNoop&&parkMowerPreviewRecovery(source,task,original,pending,model.observationNames)){delete source.activeTask;continue}
-     if(task.exhaustSupport&&task.coordinationRequestNames.length){
-      const effective=task.backupShiftConditions?model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup):data
-      const projected=projectMowerArrangements(data,[task.plan]),recalls=Object.values(data.operators).some(op=>op.isHigh()&&op.isResting()&&projected.operators[op.name]?.currentRoom===op.room&&!op.room.startsWith('dorm'))
-      if(recalls&&task.ordinaryCoordination&&task.backupShiftConditions&&JSON.stringify(task.backupShiftConditions)!==JSON.stringify(data.planConditions))throw new MowerShiftPreviewError('副表改变召回条件，保留任务等待实际配置确认')
-      if(!validateMowerCoordinationSupport(effective,task.plan,task.coordinationRequestNames,options()))throw new MowerShiftPreviewError('替班交接条件已变化，保留原任务等待依赖释放')
-     }
-     if(task.preferredReplacementRestore&&task.backupShiftConditions){
-      const effective=model.swap(projectMowerArrangements(data,[]),task.backupShiftConditions,task.backupGroup),reserved=mowerReplacementReservations(effective,mowerReservationTasks(source,task)),current=planMowerPreferredReplacementRestore(effective,reserved.reservedNames,reserved.reservedSlots)
-      if(Object.entries(task.plan).some(([room,row])=>row.some((name,index)=>name!=='Current'&&!task.backupExplicitSlots.has(room+'\0'+index)&&current[room]?.[index]!==name)))throw new MowerShiftPreviewError('副表改变首选替班，等待实际配置后重新协调')
-     }
-     }catch(error){
-      if(!original.arrangementStarted&&!original.backupShiftActive&&!original.productShiftLocked){
-       const origKeySet=new Set(originalKeys)
-       for(const key of Object.keys(task))if(!origKeySet.has(key))Reflect.deleteProperty(task,key)
-       Object.assign(task,Object.fromEntries(Object.entries(original).filter(([key])=>origKeySet.has(key))))
-       queue.tasks=pending
-       for(let i=0;i<opList.length;i++)opList[i]!.dormMoodFallback=fallbackVals[i]!
+     const qTasks=queue.tasks
+     for(let i=0;i<qTasks.length;i++){
+      const pending=qTasks[i]!
+      if(pending!==task&&pending.type===T.EXHAUST_OFF&&pending.timeMicros<=data.nowMicros){
+       for(const name of mowerReplacementDependencyNames(data,pending.metadata.split(',')))reservations.reservedNames.add(name)
       }
-      throw error
-     }finally{queue.tasks.push(...independentTasks)}
-     if(task.backupShiftConditions){model.activate(task.backupShiftConditions,task);bumpMowerAllPhysicalEpochs(s);markPhysicalDirty(source);data=getMowerSourceRuntime(s).data;task.backupShiftActive=true}
+     }
+     task.plan=planMowerPreferredReplacementRestore(data,reservations.reservedNames,reservations.reservedSlots)
+     if(!hasOwnKeys(task.plan)){queue.consume(task);delete source.activeTask;continue}
+    }
+    if(!running&&data.alpha&&(task.type===T.SHIFT_ON||task.type===T.SHIFT_OFF||task.type===T.EXHAUST_OFF||task.type===T.SELF_CORRECTION||task.type===T.RE_ORDER)&&hasOwnKeys(task.plan)){
+     const prevRes=previewMowerShiftTask(s,rates,source,perf,task,data)
+     previewNoop=prevRes.previewNoop
+     data=prevRes.data
+     if(prevRes.parked){delete source.activeTask;continue}
     }
     if(!running&&mowerProtectedShift(task)){
      const prepared=prepareMowerShiftBeds(data,task,queue.tasks)
      if(!prepared.ready){
       task.timeMicros=prepared.retryAtMicros;queue.sort()
-      const message=prepared.names.map(name=>data.operators[name]!.nativeName).join('、')+': forced dorm task waits for valid recovery beds'
-      if(!s.diagnostics.some(d=>d.code==='mower-shift-bed-conflict'&&d.message===message))s.diagnostics.push({code:'mower-shift-bed-conflict',message})
-      delete source.activeTask;skip()
+      const parts:string[]=[]
+      for(let i=0;i<prepared.names.length;i++)parts.push(data.operators[prepared.names[i]!]!.nativeName)
+      const message=parts.join('、')+': forced dorm task waits for valid recovery beds'
+      let dup=false
+      for(let i=0;i<s.diagnostics.length;i++){const d=s.diagnostics[i]!;if(d.code==='mower-shift-bed-conflict'&&d.message===message){dup=true;break}}
+      if(!dup)s.diagnostics.push({code:'mower-shift-bed-conflict',message})
+      delete source.activeTask;skipRunFlags(source)
       // The blocked task now owns a future bed deadline. Finish already due
       // independent work in this run instead of exposing a zero-time wake.
       const next=peekNextOrderReadTask(queue,data.nowMicros,s.config.mowerTaskScheduling)
@@ -2269,184 +2988,63 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
      }
      task.plan=prepared.plan
     }
-   if(!running){delete source.lastArrangedRoom;delete source.arrangementOrderReadDone;source.trace.push({timeMicros:data.nowMicros,type:task.type.key,plan:clonePlan(task.plan),metadata:task.metadata});if(source.trace.length>300)source.trace.shift()}
-   if([T.CLUE,T.CLUE_PARTY].includes(task.type)){
-    const steps=running?.steps??(function*():Generator<MowerRoomReturn,boolean,void>{
-     yield* clueSteps(true);queue.consume(task);return true
-    })()
-    let next=steps.next()
-    while(!next.done&&next.value.delayMicros===0)next=steps.next()
-    if(!next.done){source.execution={task,steps,wakeMicros:data.nowMicros+next.value.delayMicros,intent:running?.intent??{},data:running?.data??data};break}
-    delete source.execution
-   }else if(task.type===T.REFRESH_TIME&&rates.mowerRunOrderIO){
-    const steps=running?.steps??(function*():Generator<MowerRoomReturn,boolean,void>{
-     if(yield* readMowerOrderRoom(s,rates,task.metadata,task,source)){source.runFlags!.todoTask=true;source.runFlags!.collectNotification=true}
-     return true
-    })()
-    let next=steps.next()
-    while(!next.done&&next.value.delayMicros===0)next=steps.next()
-    if(!next.done){source.execution={task,steps,wakeMicros:data.nowMicros+next.value.delayMicros,intent:running?.intent??{},data:running?.data??data};break}
-    delete source.execution
-   }else if(!running&&task.type===T.RUN_ORDER){
-    // Keep the native pre-order wake, then recheck at the observed completion time.
-    // The queued task suppresses repeated reads of this still-pending order.
-    if(task.wakeOnlyCompletion)queue.consume(task)
-    else {
-     if(task.observedOrderDueMicros===undefined)throw new Error('Wake-only order has no observed completion deadline')
-     task.wakeOnlyCompletion=true;task.plan={}
-     task.timeMicros=Math.max(data.nowMicros+1,task.observedOrderDueMicros)
-     queue.sort()
-    }
-   }else if(!running&&task.type===T.FIAMMETTA&&!Object.keys(task.plan).length){
-    const fia=s.config.fiammetta,target=fia?selectMowerFiaTarget(data,fia.orderedTargets,fia.fool??true,(fia.threshold??21.6)/24):undefined
-    if(target&&fia){
-     queue.tasks.push(new MowerTask({time:task.time,type:T.FIAMMETTA,plan:{[data.operators[fia.operatorId]!.room]:[target,fia.operatorId]},metadata:target}));for(const old of queue.tasks)if(old.type===T.SHIFT_ON&&Object.values(old.plan).flat().includes(target)){old.time=task.time+1/3600;queue.sort();break}
-    }else if(fia)queue.tasks.push(new MowerTask({time:task.time+(24-(fia.threshold??21.6))/2,type:T.FIAMMETTA}))
-    queue.consume(task)
-   }else if(!running&&task.type===T.EXHAUST_OFF&&!Object.keys(task.plan).length){
-    const first=data.operators[task.metadata.split(',')[0]!],group=task.backupGroupRequest?.group??first?.group
-    const members=group?data.shiftGroupMembers(group):first?[first.name]:[],plan:MowerTaskPlan={}
-    const pendingSupport=queue.tasks.find(other=>other!==task&&other.exhaustSupport&&other.coordinationRequestNames.some(name=>members.includes(name)))
-    if(pendingSupport){
-     const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
-     task.coordinationRequestNames=[...members]
-     retainMowerFailedTask(s,data,task,'等待已排定的替班交接',rooms);task.coordinationDependencyWait=true;delete source.activeTask;continue
-    }
-    mowerGetRestingPlan(data,[...members],[],plan,options())
-    if(Object.keys(plan).length){
-     const reorder=mowerTryReorder(data,plan);if(reorder)Object.assign(plan,reorder)
-     const departure=new MowerTask({time:s.time,type:T.SHIFT_OFF,plan});inheritMowerUrgentRecovery(departure,task);if(task.backupGroupRequest)departure.backupGroupRequest=task.backupGroupRequest;departure.ordinaryCoordination=task.ordinaryCoordination;departure.coordinationRequestNames=task.ordinaryCoordination?[...members]:[];queue.tasks.push(departure)
-    }else{
-     const support=planMowerExhaustSupport(data,members,options())
-     if(support&&Object.keys(support).length){
-      const supportTask=new MowerTask({time:s.time,type:T.SELF_CORRECTION,plan:support});supportTask.exhaustSupport=true;if(task.backupGroupRequest)supportTask.backupGroupRequest=task.backupGroupRequest;supportTask.ordinaryCoordination=task.ordinaryCoordination;supportTask.coordinationRequestNames=[...members]
-      queue.tasks.push(supportTask);skipPlanning=true
-      const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
-      task.coordinationRequestNames=[...members]
-      retainMowerFailedTask(s,data,task,'等待替班交接完成',rooms);task.coordinationDependencyWait=true
-     }
+    if(!running){delete source.lastArrangedRoom;delete source.arrangementOrderReadDone;source.trace.push({timeMicros:data.nowMicros,type:task.type.key,plan:clonePlan(task.plan),metadata:task.metadata});if(source.trace.length>300)source.trace.shift()}
+    if(task.type===T.CLUE||task.type===T.CLUE_PARTY){
+     const steps=running?.steps??mowerClueTaskGen(s,rates,source,perf,onPhase,task)
+     let next=steps.next()
+     while(!next.done&&next.value.delayMicros===0)next=steps.next()
+     if(!next.done){source.execution={task,steps,wakeMicros:data.nowMicros+next.value.delayMicros,intent:running?.intent??{},data:running?.data??data};break}
+     delete source.execution
+    }else if(task.type===T.REFRESH_TIME&&rates.mowerRunOrderIO){
+     const steps=running?.steps??mowerRefreshTaskGen(s,rates,source,task)
+     let next=steps.next()
+     while(!next.done&&next.value.delayMicros===0)next=steps.next()
+     if(!next.done){source.execution={task,steps,wakeMicros:data.nowMicros+next.value.delayMicros,intent:running?.intent??{},data:running?.data??data};break}
+     delete source.execution
+    }else if(!running&&task.type===T.RUN_ORDER){
+     // Keep the native pre-order wake, then recheck at the observed completion time.
+     // The queued task suppresses repeated reads of this still-pending order.
+     if(task.wakeOnlyCompletion)queue.consume(task)
      else {
-      options().onBlocked(members);skipPlanning=true
-      const dependencies=mowerReplacementDependencyNames(data,members),rooms=[...new Set([...dependencies].flatMap(name=>{const op=data.operators[name];return op?[op.room,op.currentRoom].filter(Boolean):[]}).concat(data.allDorms().map(bed=>bed.position[0])))]
-      retainMowerFailedTask(s,data,task,'替班或床位依赖尚未释放',rooms);task.coordinationDependencyWait=true
+      if(task.observedOrderDueMicros===undefined)throw new Error('Wake-only order has no observed completion deadline')
+      task.wakeOnlyCompletion=true;task.plan={}
+      task.timeMicros=Math.max(data.nowMicros+1,task.observedOrderDueMicros)
+      queue.sort()
      }
-    }
-    if(!task.executionFailure)queue.consume(task)
-    if(queue.find({ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?.type===T.SHIFT_ON)backup('AFTER_PLANNING',task)
-   }else if(!running&&!hasOwnKeys(task.plan)&&!task.backupShiftActive&&!hasOwnKeys(task.groupShiftExpected)&&!hasOwnKeys(task.groupShiftTransitions)&&!task.exhaustSupport&&!task.urgentRecoveryRequestNames.length&&!task.urgentRecoverySupportNames.length){
-    if(data.alpha&&(perf.groupShiftsReadyData!==data||data.hasMultiGroup())){
-     commitMowerGroupShifts(data,{})
-     if(!data.hasMultiGroup())perf.groupShiftsReadyData=data
-    }
-    queue.consume(task)
-    if(queue.find({ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?.type===T.SHIFT_ON){
-     const result=backup('AFTER_PLANNING',task,{appendEmptyTask:true,restoreOnDeactivate:false})
-     for(let i=0;i<result.generated.length;i++){const g=result.generated[i]!;if(!queue.tasks.includes(g))queue.tasks.push(g)}
-    }
-    const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data
-    if(actual.alpha){
-     const qTasks=queue.tasks
-     for(let i=0;i<qTasks.length;i++)if(qTasks[i]!.urgentRecoverySupportNames.length){recordMowerUrgentRecovery(actual,task,qTasks);break}
-     if(hasOwnKeys(actual.urgentRecoverySupporters))reconcileMowerUrgentRecovery(actual)
-    }
-    skipPlanning=task.type===T.RE_ORDER
-   }else{
-     if(!running&&data.alpha){
-      assertMowerGroupPredecessors(source,task)
-      task.groupShiftTransitions={...task.groupShiftTransitions,...mowerArrangementGroupTransitions(data,task.plan)}
-      rememberMowerGroupTargets(data,task)
+    }else if(!running&&task.type===T.FIAMMETTA&&!hasOwnKeys(task.plan)){
+     const fia=s.config.fiammetta,target=fia?selectMowerFiaTarget(data,fia.orderedTargets,fia.fool??true,(fia.threshold??21.6)/24):undefined
+     if(target&&fia){
+      queue.tasks.push(new MowerTask({time:task.time,type:T.FIAMMETTA,plan:{[data.operators[fia.operatorId]!.room]:[target,fia.operatorId]},metadata:target}))
+      const qt=queue.tasks
+      for(let i=0;i<qt.length;i++){const old=qt[i]!;if(old.type===T.SHIFT_ON&&planContainsName(old.plan,target)){old.time=task.time+1/3600;queue.sort();break}}
+     }else if(fia)queue.tasks.push(new MowerTask({time:task.time+(24-(fia.threshold??21.6))/2,type:T.FIAMMETTA}))
+     queue.consume(task)
+    }else if(!running&&task.type===T.EXHAUST_OFF&&!hasOwnKeys(task.plan)){
+     const exhRes=dispatchMowerExhaustOffTask(s,rates,source,perf,onPhase,task,data)
+     if(exhRes.parked){delete source.activeTask;continue}
+     if(exhRes.skipPlanning)skipPlanning=true
+    }else if(!running&&!hasOwnKeys(task.plan)&&!task.backupShiftActive&&!hasOwnKeys(task.groupShiftExpected)&&!hasOwnKeys(task.groupShiftTransitions)&&!task.exhaustSupport&&!task.urgentRecoveryRequestNames.length&&!task.urgentRecoverySupportNames.length){
+     if(data.alpha&&(perf.groupShiftsReadyData!==data||data.hasMultiGroup())){
+      commitMowerGroupShifts(data,{})
+      if(!data.hasMultiGroup())perf.groupShiftsReadyData=data
      }
-     perf.ptValid=false
-     data.pendingGroupTransitions={...mowerArrangementGroupTransitions(data,running?.intent??task.plan),...task.groupShiftTransitions}
-     const intent=running?.intent??clonePlan(task.plan),positions=running?.positions??capturePositions(data),steps=running?.steps??executeMowerArrangementOrderTail(executeMowerTaskArrangementSteps(task,queue,{
-      protectShift:mowerProtectedShift(task),alpha:data.alpha,adjustForRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders,
-     backup,
-     arrangeRoom:function*(room,names,getTime,current,restoration){
-      const result=yield* arrangeRoomSteps(s,rates,room,names,getTime,current,restoration,source)
-      source.lastArrangedRoom=room
-      return result
-     },
-     metadata:()=>{planMowerMetadata(source.config===s.config?source.data:getMowerSourceRuntime(s).data,queue,dependencyReturn)},
-     completeArrangement:current=>{
-      const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data
-      if(!actual.alpha)return true
-      prepareMowerGroupExecutionTargets(actual,current)
-      const confirmation=completeMowerGroupConfirmation(actual,current)
-      if(confirmation.complete)return true
-      retainMowerFailedTask(s,actual,current,'换班实测驻员与目标不一致',Object.keys(confirmation.missing))
-      source.error=false
-      return false
-     },
-     corrections:()=>{readAgentMood(s,rates,source);const correction=planMowerCorrection(source.config===s.config?source.data:getMowerSourceRuntime(s).data,queue,true,task,false,skip,s.config.mowerTaskScheduling);return correction?[correction]:[]},
-     prepareRelease:current=>{
-      const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data,rooms=new Map<string,number[]>()
-      for(const name of mowerMandatoryReleaseNames(actual,current)){
-       const op=actual.operators[name]!,bed=actual.getDormByName(name)?.[1]
-       if(bed)bed.timeMicros=undefined
-       const indexes=rooms.get(op.currentRoom)??[];indexes.push(op.currentIndex);rooms.set(op.currentRoom,indexes)
-      }
-      for(const [room,indexes] of rooms)observeRoom(s,rates,room,current,indexes,undefined,undefined,EMPTY_STRING_SET,source)
-      return prepareMowerRelease(actual,queue,current,s.config.mowerTaskScheduling)
-     },
-     deferRoom:(room,current)=>deferMowerAlphaDorm(current,queue.tasks,room,(source.config===s.config?source.data:getMowerSourceRuntime(s).data).nowMicros,s.config.mowerTaskScheduling),
-     skip
-     }),task,function*(){
-      if(!rates.mowerRunOrderIO)return
-      source.arrangementOrderReadDone=true
-      const [state,seam]=mowerRunOrderContext(s,source)
-      yield* executeMowerRunOrderTail(state,{
-       ...seam,resumeFailures:()=>{if(source.config!==s.config)getMowerSourceRuntime(s);tryResumeFailedTasks(s,source,perf)},
-       readRoom:(room,refresh)=>readMowerOrderRoom(s,rates,room,refresh,source),
-      },source.lastArrangedRoom)
-     })
-     if(data.alpha&&!task.idleDormShiftGroups&&[T.SHIFT_OFF,T.EXHAUST_OFF,T.SELF_CORRECTION,T.RE_ORDER].includes(task.type)){
-     const groups:Record<string,string[]>={}
-     for(const [room,row] of Object.entries(intent))if(room.startsWith('dorm'))for(const name of row){const op=data.operators[name];if(op?.isHigh()&&op.group&&!op.room.startsWith('dorm')&&!op.workaholic&&!op.isResting())(groups[op.group]??=[]).push(name)}
-     task.idleDormShiftGroups=Object.fromEntries(Object.entries(groups).filter(([,names])=>names.length>=2))
-    }
-    let lastBoundary=running?.lastBoundary
-    const resume=()=>{
-     if(lastBoundary&&(!lastBoundary.nativeRunOrderIO||lastBoundary.returnsInfraMain)&&s.mowerUI)s.mowerUI.scene='INFRA_MAIN'
-     const next=steps.next();lastBoundary=next.done?undefined:next.value
-     const observed=source.config===s.config?source.data:getMowerSourceRuntime(s).data
-     if(observed.alpha){
-      recordMowerUrgentSupport(observed,task,queue.tasks,positions)
-      recordMowerUrgentRecovery(observed,task,queue.tasks)
-      if(hasOwnKeys(observed.urgentRecoverySupporters))reconcileMowerUrgentRecovery(observed)
+     queue.consume(task)
+     if(queue.find({ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?.type===T.SHIFT_ON){
+      const result=runMowerBackupPhase(s,source,perf,onPhase,'AFTER_PLANNING',task,{appendEmptyTask:true,restoreOnDeactivate:false})
+      for(let i=0;i<result.generated.length;i++){const g=result.generated[i]!;if(!queue.tasks.includes(g))queue.tasks.push(g)}
      }
-     return next
-    }
-    let next=resume()
-    const boundaryDelay=()=>next.done?0:next.value.nativeRunOrderIO?next.value.delayMicros:s.config.mowerDeviceTiming?.roomReturnMicros??0
-    let delay=boundaryDelay()
-    if(!Number.isSafeInteger(delay)||delay<0)throw new Error('Invalid Mower device clock')
-    while(!next.done&&delay===0){next=resume();delay=boundaryDelay()}
-    if(!next.done){source.execution={task,steps,wakeMicros:data.nowMicros+delay,intent,data:running?.data??data,lastBoundary:next.value,positions};break}
-    delete source.execution
-    syncPendingGroupTransitions(source,true)
-    const success=next.value,eventData=running?.data??data
-    skipPlanning=!success||task.type===T.RE_ORDER
-    if(success&&data.alpha){
-     const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data,off:string[]=[],on:string[]=[]
-     for(const op of actual.operatorList())if(op.isHigh()&&!op.room.startsWith('dorm')){
-      const old=positions[op.name];if(!old)continue
-      if(old[0]&&!old[0].startsWith('dorm')&&op.isResting())off.push(op.name)
-      if((old[0]!==op.room||old[1]!==op.index)&&op.currentRoom===op.room&&op.currentIndex===op.index)on.push(op.name)
+     const actual=source.config===s.config?source.data:getMowerSourceRuntime(s).data
+     if(actual.alpha){
+      const qTasks=queue.tasks
+      for(let i=0;i<qTasks.length;i++)if(qTasks[i]!.urgentRecoverySupportNames.length){recordMowerUrgentRecovery(actual,task,qTasks);break}
+      if(hasOwnKeys(actual.urgentRecoverySupporters))reconcileMowerUrgentRecovery(actual)
      }
-     recordMowerUrgentSupport(actual,task,queue.tasks,positions)
-     recordMowerUrgentRecovery(actual,task,queue.tasks)
-     if(hasOwnKeys(actual.urgentRecoverySupporters))reconcileMowerUrgentRecovery(actual)
-     if(off.length)s.events.push({time:s.time,type:'shift-off',operators:off})
-     if(on.length)s.events.push({time:s.time,type:'shift-on',operators:on,...(task.type===T.SELF_CORRECTION?{reason:'position-correction' as const}:{})})
-    }else if(success&&[T.SHIFT_OFF,T.SHIFT_ON,T.SELF_CORRECTION].includes(task.type)){
-     const names=task.type===T.SHIFT_OFF?Object.values(eventData.operators).filter(op=>op.isHigh()&&!op.room.startsWith('dorm')&&Object.entries(intent).some(([room,slots])=>op.room===room&&slots[op.index]!=='Current'&&slots[op.index]!==op.name)).map(o=>o.name):Object.values(intent).flat().filter(n=>eventData.operators[n]?.isHigh()&&!eventData.operators[n]!.room.startsWith('dorm'))
-      if(task.type===T.SHIFT_ON||task.type===T.SELF_CORRECTION)for(const name of names){
-      const op=eventData.operators[name]!
-      if(op.currentRoom===op.room&&op.currentIndex===op.index)eventData.recentShiftOnByRestUnit.set(mowerRestUnitKey(op),eventData.nowMicros)
-     }
-     if(names.length)s.events.push({time:s.time,type:task.type===T.SHIFT_OFF?'shift-off':'shift-on',operators:names,...(task.type===T.SELF_CORRECTION?{reason:'position-correction' as const}:{})})
+     skipPlanning=task.type===T.RE_ORDER
+    }else{
+     const arrRes=runMowerTaskArrangement(s,rates,source,perf,onPhase,task,running,data)
+     if(arrRes.yielded)break
+     skipPlanning=arrRes.skipPlanning
     }
-   }
    }catch(error){
     // The driver can fail after a yield, outside the executor's try/finally.
     if(!(data.alpha&&(error instanceof MowerRoomArrangementDeferred||error instanceof MowerGroupPredecessorBlocked)))task.backupShiftActive=false
@@ -2456,137 +3054,52 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
     s.diagnostics.push({code:'mower-task-exception',message:error instanceof Error?error.message:String(error)})
     delete source.execution
     if(data.alpha&&error instanceof MowerRoomArrangementDeferred){
-     deferMowerArrangementRetry(task,queue,error.room,data.nowMicros);skip();skipPlanning=true
+     deferMowerArrangementRetry(task,queue,error.room,data.nowMicros);skipRunFlags(source);skipPlanning=true
      if(s.mowerUI){s.mowerUI.scene='INFRA_MAIN';s.mowerUI.lastRoom=''}
     }else{
-    source.error=true;skip();skipPlanning=true
-    if(error instanceof MowerShiftPreviewError){
-     retainMowerFailedTask(s,data,task,error.message)
-     if(error instanceof MowerForcedRestBlocked)task.waitingForcedRest=error.groups
-     source.error=false
-     delete source.activeTask
-     continue
-    }
+     source.error=true;skipRunFlags(source);skipPlanning=true
+     if(error instanceof MowerShiftPreviewError){
+      retainMowerFailedTask(s,data,task,error.message)
+      if(error instanceof MowerForcedRestBlocked)task.waitingForcedRest=error.groups
+      source.error=false
+      delete source.activeTask
+      continue
+     }
     }
    }
   }
   delete source.activeTask // Native infra_main clears self.task before planning (1169).
-  const runPlanningStart=():{proceed:boolean;corrData:MowerSchedulingData;corrSyncEpoch:number;corrIdleRefreshEpoch:number;corrMeta:MowerCorrectionMeta}=>{
-   if(source.planningMoodRefreshNames){
-    const current=source.data,rooms=new Map<string,number[]>()
-    for(const name of source.planningMoodRefreshNames){
-     const op=current.operators[name];if(!op?.currentRoom)continue
-     const indexes=rooms.get(op.currentRoom)??[]
-     indexes.push(op.currentIndex);rooms.set(op.currentRoom,indexes)
-    }
-    delete source.planningMoodRefreshNames
-    for(const [room,indexes] of rooms)observeRoom(s,rates,room,undefined,indexes,undefined,undefined,EMPTY_STRING_SET,source)
-   }
-   readAgentMood(s,rates,source)
-   const corrData=source.data
-   const corrSyncEpoch=perf.syncEpoch
-   const corrIdleRefreshEpoch=corrData.idleDormRefreshEpoch
-   const ec=perf.emptyCorr
-   const corrMeta:MowerCorrectionMeta={dormSuppressed:false,empty:false,usedPending:false}
-   let proceed:boolean
-   if(ec&&ec.data===corrData&&ec.syncEpoch===corrSyncEpoch&&ec.posEpoch===corrData.posMutationEpoch&&ec.idleEpoch===corrIdleRefreshEpoch&&corrData.nowMicros<=ec.validUntilMicros&&corrData.alpha&&!corrData.waitingRecoveryNames.size&&!corrData.busyRestingNames.size&&!corrData.backupExplicitTasks.length&&corrData.excludedCandidates.size===ec.exclSize&&corrData.dormMoodEstimates.size===ec.estSize&&corrData.operatorList().length===ec.opCount&&(corrData.pendingGroupTransitions===EMPTY_GROUP_TRANSITIONS||!hasOwnKeys(corrData.pendingGroupTransitions))){
-    corrMeta.empty=true
-    proceed=true
-   }else{
-    proceed=!planMowerCorrection(corrData,queue,false,undefined,true,skip,s.config.mowerTaskScheduling,corrMeta)
-    if(proceed&&corrMeta.empty&&!corrMeta.dormSuppressed&&!corrMeta.usedPending&&corrMeta.validUntilMicros!==undefined&&corrMeta.validUntilMicros>=corrData.nowMicros&&corrData.alpha&&!corrData.waitingRecoveryNames.size&&!corrData.busyRestingNames.size&&!corrData.backupExplicitTasks.length&&(corrData.pendingGroupTransitions===EMPTY_GROUP_TRANSITIONS||!hasOwnKeys(corrData.pendingGroupTransitions))){
-     perf.emptyCorr={data:corrData,syncEpoch:corrSyncEpoch,posEpoch:corrData.posMutationEpoch,idleEpoch:corrIdleRefreshEpoch,opCount:corrData.operatorList().length,exclSize:corrData.excludedCandidates.size,estSize:corrData.dormMoodEstimates.size,validUntilMicros:corrMeta.validUntilMicros}
-    }
-   }
-   return {proceed,corrData,corrSyncEpoch,corrIdleRefreshEpoch,corrMeta}
-  }
-  const runPlanningAfterOrder=(ranOrderTail:boolean,st:{corrData:MowerSchedulingData;corrSyncEpoch:number;corrIdleRefreshEpoch:number;corrMeta:MowerCorrectionMeta}):void=>{
-   const current=source.config===s.config?source.data:getMowerSourceRuntime(s).data
-   scheduleFiaAndExhaust(s,rates,source)
-   const ordinaryPlan=planMowerOrdinary(current,queue,options())
-   if(ordinaryPlan&&hasOwnKeys(ordinaryPlan))markPhysicalDirty(source)
-   let filledEmptyDorms=false,dormFillTask:MowerTask|undefined
-   if(current.alpha){
-    if(hasEmptyDormOrFillTask(current,queue.tasks)){fillMowerAlphaEmptyDorms(current,queue,{priorityScheduling:s.config.mowerTaskScheduling},true);filledEmptyDorms=true}
-    if(current.freeRoom||!queue.find({time:s.time+5/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false}))dormFillTask=planMowerAlphaDormFill(current,queue,false,s.config.mowerTaskScheduling)
-   }
-   if(!mowerPlanningHasNearTask(current,queue,s.config.mowerTaskScheduling)){
-    const observedAny=readAgentMood(s,rates,source)
-    const canReuseEmpty=current.alpha
-     &&!observedAny
-     &&st.corrMeta.empty
-     &&!st.corrMeta.dormSuppressed
-     &&!st.corrMeta.usedPending
-     &&!ranOrderTail
-     &&!filledEmptyDorms
-     &&!dormFillTask
-     &&current===st.corrData
-     &&perf.syncEpoch===st.corrSyncEpoch
-     &&current.idleDormRefreshEpoch===st.corrIdleRefreshEpoch
-     &&(!ordinaryPlan||!hasOwnKeys(ordinaryPlan))
-    if(canReuseEmpty)backup('END')
-    else if(!planMowerCorrection(current,queue,false,undefined,false,skip,s.config.mowerTaskScheduling))backup('END')
-   }
-  }
-  const tryRunOrderTailSync=():'noop'|'mutated-noop'|'needs-io'=>{
-   const curData=source.config===s.config?source.data:getMowerSourceRuntime(s).data
-   const roRooms=curData.runOrderRooms
-   if(!hasOwnKeys(roRooms))return 'noop'
-   const plan=curData.plan
-   for(const room in plan){
-    if(room.includes('dormitory')&&curData.currentRoom(room)?.length!==5)return 'noop'
-   }
-   let mutated=false
-   if(tryResumeFailedTasks(s,source,perf))mutated=true
-   const nowMicros=toMowerMicros(s.time),qTasks=queue.tasks
-   for(const room in roRooms){
-    let found=false
-    for(let i=0;i<qTasks.length;i++){
-     const t=qTasks[i]!
-     if(isMowerRunOrderTask(t)&&(t.metadata===room||room in t.plan)){found=true;break}
-    }
-    if(!found){qTasks.push(new MowerTask({time:fromMowerMicros(nowMicros),type:T.REFRESH_TIME,metadata:room}));mutated=true}
-   }
-   let hasDueRefresh=false
-   for(let i=0;i<qTasks.length;i++){
-    const t=qTasks[i]!
-    if(t.type===T.REFRESH_TIME&&!t.executionFailure&&t.timeMicros<=nowMicros&&(t.metadata in roRooms)){hasDueRefresh=true;break}
-   }
-   if(!hasDueRefresh)return mutated?'mutated-noop':'noop'
-   if(mowerOrderReadPriorityTasks(qTasks,nowMicros,{...s.config.mowerTaskScheduling,alpha:curData.alpha}).length)return mutated?'mutated-noop':'noop'
-   return 'needs-io'
-  }
   if(s.config.mowerFastZeroDelayUI&&s.mowerUI?.scene==='INFRA_DETAILS'){s.mowerUI.scene='INFRA_MAIN';s.mowerUI.lastRoom=''}
   const uiNeedsReturn=!!s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST'
-  let pendingOrderTailSt:{proceed:boolean;corrData:MowerSchedulingData;corrSyncEpoch:number;corrIdleRefreshEpoch:number;corrMeta:MowerCorrectionMeta}|undefined
+  let pendingOrderTailSt:MowerPlanningStartState|undefined
   let ranSyncPreamble=false
   if(!runningPhase&&!uiNeedsReturn){
    ranSyncPreamble=true
-   if(skipPlanning||queue.find({time:s.time+1/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false}))skip()
+   if(skipPlanning||queue.find({time:s.time+1/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false}))skipRunFlags(source)
    if(!source.runFlags!.planned){
     try {
-     const st=runPlanningStart()
+     const st=runMowerPlanningStart(s,rates,source,perf)
      if(st.proceed){
       if(!rates.mowerRunOrderIO){
        if(hasOwnKeys(source.data.runOrderRooms)&&!hasDiagnostic(s,'mower-run-order-io-unavailable')){
         s.diagnostics.push({code:'mower-run-order-io-unavailable',message:'Native run-order lifecycle observations are absent; full Mower parity is unavailable'})
        }
-       runPlanningAfterOrder(false,st)
+       runMowerPlanningAfterOrder(s,rates,source,perf,onPhase,false,st)
        source.runFlags!.planned=true
       }else if(source.arrangementOrderReadDone){
-       runPlanningAfterOrder(false,st)
+       runMowerPlanningAfterOrder(s,rates,source,perf,onPhase,false,st)
        source.runFlags!.planned=true
       }else{
-       const tail=tryRunOrderTailSync()
+       const tail=tryRunMowerOrderTailSync(s,source,perf)
        if(tail!=='needs-io'){
-        runPlanningAfterOrder(tail==='mutated-noop',st)
+        runMowerPlanningAfterOrder(s,rates,source,perf,onPhase,tail==='mutated-noop',st)
         source.runFlags!.planned=true
        }else{
         pendingOrderTailSt=st
        }
       }
      }else{
-      skip()
+      skipRunFlags(source)
       source.runFlags!.planned=true
      }
     }catch(error){
@@ -2600,126 +3113,24 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
     if(!(rates.mowerTodoTaskIO&&rates.mowerClueIO)){
      if(!hasDiagnostic(s,'mower-todo-io-unavailable'))s.diagnostics.push({code:'mower-todo-io-unavailable',message:'Native clue/drone/reload lifecycle input is unavailable in this decision-only run'})
      source.runFlags!.todoTask=true
-    }else if(!todoTaskNeedsIO()){
+    }else if(!todoTaskNeedsIO(s,source)){
      source.runFlags!.todoTask=true
     }
    }
    if(source.runFlags!.planned&&source.runFlags!.todoTask&&rates.mowerNotificationIO&&!source.runFlags!.collectNotification&&!rates.mowerTodoListVisible?.()){
-    if(!noPendingMowerTask(1))source.runFlags!.collectNotification=true
+    if(!noPendingMowerTask(s,queue,1))source.runFlags!.collectNotification=true
    }
   }
   const needsPhaseGen=!!runningPhase||uiNeedsReturn||!source.runFlags!.planned||!source.runFlags!.todoTask||(!!rates.mowerNotificationIO&&(!source.runFlags!.collectNotification||!!rates.mowerTodoListVisible?.()))
   if(needsPhaseGen){
-   // Native planning stays in the same run through real order I/O continuations.
-   function* returnToInfraMain():Generator<MowerRoomReturn,void,void>{
-    if(!s.mowerUI||['INFRA_MAIN','INFRA_TODOLIST'].includes(s.mowerUI.scene))return
-    if(s.mowerUI.scene!=='INFRA_DETAILS')throw new Error('Native scene graph input is unavailable for '+s.mowerUI.scene)
-    // graph.py infra_back directly calls BaseSolver.back(), whose default sleep is one second.
-    yield {room:s.mowerUI.lastRoom,delayMicros:s.config.mowerFastZeroDelayUI?0:1_000_000,nativeRunOrderIO:true}
-    s.mowerUI.scene='INFRA_MAIN';s.mowerUI.lastRoom=''
-   }
-   function* planningSteps():Generator<MowerRoomReturn,void,void>{
-    if(s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST')yield* returnToInfraMain()
-    if(!ranSyncPreamble&&(skipPlanning||queue.find({time:s.time+1/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})))skip()
-    if(!source.runFlags!.planned){
-     try {
-     const st=pendingOrderTailSt??runPlanningStart()
-     if(st.proceed){
-      let ranOrderTail=false
-      if(rates.mowerRunOrderIO&&!source.arrangementOrderReadDone){
-       ranOrderTail=true
-       const [state,seam]=mowerRunOrderContext(s,source)
-       yield* executeMowerRunOrderTail(state,{
-        ...seam,resumeFailures:()=>{if(source.config!==s.config)getMowerSourceRuntime(s);tryResumeFailedTasks(s,source,perf)},
-        readRoom:(room,refresh)=>readMowerOrderRoom(s,rates,room,refresh,source),
-       },source.lastArrangedRoom)
-      }else if(!rates.mowerRunOrderIO&&hasOwnKeys(source.data.runOrderRooms)&&!hasDiagnostic(s,'mower-run-order-io-unavailable')){
-       s.diagnostics.push({code:'mower-run-order-io-unavailable',message:'Native run-order lifecycle observations are absent; full Mower parity is unavailable'})
-      }
-      runPlanningAfterOrder(ranOrderTail,st)
-     }else skip()
-     }catch(error){
-      rethrowMowerInfraFatal(error)
-      s.diagnostics.push({code:'mower-planning-exception',message:error instanceof Error?error.message:String(error)})
-      source.error=true
-     }
-     source.runFlags!.planned=true
-    }
-    if(s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST')yield* returnToInfraMain()
-    let retryTimes=3
-    while(!source.runFlags!.todoTask){
-     try {
-     if(rates.mowerTodoTaskIO&&rates.mowerClueIO){
-      const settings=s.config.mowerServices
-      const todoState:MowerTodoTaskState={
-       queue,flags:source.runFlags!,enableParty:settings?.enableParty??true,
-       get lastClueMicros(){return source.lastClueMicros??null},set lastClueMicros(value){source.lastClueMicros=value},
-       get droneRoom(){return s.config.mowerDroneRoom??null},get runOrderRooms(){return []},
-       get droneTimeMicros(){return source.droneTimeMicros??null},set droneTimeMicros(value){source.droneTimeMicros=value},
-       droneIntervalHours:settings?.droneIntervalHours??3,reloadRooms:settings?.reloadRooms??null,
-       get reloadTimeMicros(){return source.reloadTimeMicros??null},set reloadTimeMicros(value){source.reloadTimeMicros=value},
-       maaGapHours:settings?.maaGapHours??3,
-      }
-      yield* bridgeMowerNativeIO(executeMowerTodoTask(todoState,{nowMicros:()=>toMowerMicros(s.time)}),request=>{
-       if(request.kind==='reload')return (function*(){
-        const reloadState={rooms:request.rooms,reloadTimeMicros:source.reloadTimeMicros??null,width:1920,height:1080,waitingScenes:[]}
-        const value=yield* bridgeMowerNativeIO(executeMowerReload(reloadState,{nowMicros:()=>toMowerMicros(s.time),isMowerExit:error=>error instanceof MowerExitError}),step=>{
-         if(!rates.mowerReloadIO)throw new Error('Native nonempty reload lifecycle observations are unavailable')
-         return rates.mowerReloadIO(step,s)
-        })
-        return {kind:request.kind,observedAtMicros:toMowerMicros(s.time),value:{result:value,reloadTimeMicros:reloadState.reloadTimeMicros}}
-       })()
-       if(request.kind!=='clue-new')return rates.mowerTodoTaskIO!(request,s)
-       return (function*(){const value=yield* clueSteps(false);return {kind:request.kind,observedAtMicros:toMowerMicros(s.time),value}})()
-      })
-     }else{
-      if(!hasDiagnostic(s,'mower-todo-io-unavailable'))s.diagnostics.push({code:'mower-todo-io-unavailable',message:'Native clue/drone/reload lifecycle input is unavailable in this decision-only run'})
-      source.runFlags!.todoTask=true
-     }
-     }catch(error){
-      if(!(error instanceof MowerRecognizeError))throw error
-      s.diagnostics.push({code:'mower-todo-recognize-retry',message:error.message})
-      --retryTimes
-      yield {room:'',delayMicros:3_000_000,nativeRunOrderIO:true}
-      if(retryTimes===0){source.baseRunAborted=true;return}
-     }
-    }
-    if(rates.mowerNotificationIO){
-     const notificationState={queue,flags:source.runFlags!,
-      get collectRecycle(){return s.config.mowerRecycleBuilt||Object.prototype.hasOwnProperty.call(s.config.mowerSourcePlan??{},'recycle')},
-      get lastTodoMicros(){return source.lastTodoMicros??null},set lastTodoMicros(value:number|null){source.lastTodoMicros=value}}
-     retryTimes=3
-     while(!source.runFlags!.collectNotification||rates.mowerTodoListVisible?.()){
-     try {
-     const seam={nowMicros:()=>toMowerMicros(s.time)}
-     if(s.mowerUI&&s.mowerUI.scene!=='INFRA_MAIN'&&s.mowerUI.scene!=='INFRA_TODOLIST')yield* returnToInfraMain()
-     if(!source.runFlags!.collectNotification){
-      yield* bridgeMowerNativeIO(collectMowerInfraNotification(notificationState,seam),request=>rates.mowerNotificationIO!(request,s),()=> '')
-      // BaseSolver.run resets its budget after each successful transition.
-      retryTimes=3
-     }
-     while(rates.mowerTodoListVisible?.()){
-      yield* bridgeMowerNativeIO(collectMowerTodoList(notificationState,seam),request=>rates.mowerNotificationIO!(request,s),()=> '')
-      retryTimes=3
-     }
-     break
-     }catch(error){
-      if(!(error instanceof MowerRecognizeError))throw error
-      s.diagnostics.push({code:'mower-notification-recognize-retry',message:error.message})
-      --retryTimes
-      yield {room:'',delayMicros:3_000_000,nativeRunOrderIO:true}
-      if(retryTimes===0){source.baseRunAborted=true;return}
-     }
-     }
-    }
-   }
-   const phaseSteps=runningPhase?.steps??planningSteps()
+   const phaseSteps=runningPhase?.steps??mowerPlanningSteps(s,rates,source,perf,onPhase,ranSyncPreamble,skipPlanning,pendingOrderTailSt)
    let phaseNext=phaseSteps.next()
    while(!phaseNext.done&&phaseNext.value.delayMicros===0)phaseNext=phaseSteps.next()
    if(!phaseNext.done){
     // Planning may yield for native order/notification I/O after an empty preview.
     // Retain that decision until the whole run finishes, including repeated yields.
-    source.phaseExecution={steps:phaseSteps,wakeMicros:toMowerMicros(s.time)+phaseNext.value.delayMicros,skipPlanning,previewNoop}
+    if(runningPhase){runningPhase.wakeMicros=toMowerMicros(s.time)+phaseNext.value.delayMicros}
+    else source.phaseExecution={steps:phaseSteps,wakeMicros:toMowerMicros(s.time)+phaseNext.value.delayMicros,skipPlanning,previewNoop}
     break
    }
   }
@@ -2739,8 +3150,7 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
    // Recognition/transport are separate zero-time seams; near tasks skip this branch.
    if(source.error)prepareMowerRunEntry(queue,data.nowMicros,data.alpha,s.config.mowerTaskScheduling)
    const notification=!source.runFlags?.collectNotification&&!skipPlanning&&!queue.find({time:s.time+1/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?clock.notificationSleepMicros:0
-   const due=previewNoop?mowerOrderReadDispatchTasks(queue.tasks,data.nowMicros,s.config.mowerTaskScheduling).filter(t=>t.timeMicros<=data.nowMicros&&(s.config.mowerTaskScheduling?.adjustForRunOrders!==false||!isMowerRunOrderTask(t))):undefined
-   if(due&&due.length&&due.every(t=>[T.SHIFT_ON,T.SHIFT_OFF,T.EXHAUST_OFF,T.SELF_CORRECTION,T.RE_ORDER,T.FILL_DORM,T.NOT_SPECIFIC].includes(t.type))){
+   if(previewNoop&&isPreviewNoopDecisionOnly(queue,data.nowMicros,s.config.mowerTaskScheduling)){
     source.runReturn={wakeMicros:nextMowerDecisionMicros(s,rates),finishFallback:false}
    }else if(notification>0)source.runReturn={wakeMicros:data.nowMicros+notification,finishFallback:true}
    else {
@@ -2749,7 +3159,12 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
     const qTasks=queue.tasks
     let anyDue=false
     for(let i=0;i<qTasks.length;i++){const t=qTasks[i]!;if(!t.executionFailure&&t.timeMicros<=data.nowMicros){anyDue=true;break}}
-    if(anyDue&&mowerOrderReadDispatchTasks(qTasks,data.nowMicros,s.config.mowerTaskScheduling).some(t=>t.timeMicros<=data.nowMicros))source.runReturn={wakeMicros:data.nowMicros+clock.minimumClockStepMicros,finishFallback:false}
+    if(anyDue){
+     const dispatched=mowerOrderReadDispatchTasks(qTasks,data.nowMicros,s.config.mowerTaskScheduling)
+     let hasDueDispatch=false
+     for(let i=0;i<dispatched.length;i++)if(dispatched[i]!.timeMicros<=data.nowMicros){hasDueDispatch=true;break}
+     if(hasDueDispatch)source.runReturn={wakeMicros:data.nowMicros+clock.minimumClockStepMicros,finishFallback:false}
+    }
    }
    break
   }
@@ -2757,32 +3172,199 @@ export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(ph
   if(source.error)prepareMowerRunEntry(queue,data.nowMicros,false,s.config.mowerTaskScheduling)
   else queue.ensureFallback(s.time,s.config.mowerTaskScheduling)
  }
- if(pass===256)throw new Error('Mower source task chain did not converge '+JSON.stringify({queue:queue.tasks.slice(0,4).map(t=>({type:t.type.key,plan:t.plan,time:t.time})),trace:source.trace.slice(-5)}))
+ if(pass===256)throw new Error(formatNonConvergenceError(queue,source))
  queue.sort()
- if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source)
+ if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
  source.lastWakeMicros=source.data.nowMicros
+}
+export function settleMowerSource(s:RuntimeState,rates:RuntimeRates,onPhase?:(phase:BackupTiming)=>boolean):void {
+ const existing=s.mowerSource
+ const existed=!!existing,prevConfig=existing?.config
+ let source:MowerSourceRuntime,perf:SourcePerfCache
+ if(existed&&prevConfig===s.config){
+  source=existing
+  perf=getSourcePerf(source)
+  source.data.nowMicros=toMowerMicros(s.time)
+  syncPendingGroupTransitions(source,false,perf)
+  refreshMowerGroupWaitNames(source)
+ }else{
+  source=getMowerSourceRuntime(s)
+  perf=getSourcePerf(source)
+ }
+ const queue=source.queue
+ const startEpoch=perf.syncEpoch
+ let publicDirty=!existed||prevConfig!==s.config||s.completedRest===undefined
+ if(prevConfig&&prevConfig!==s.config){perf.syncEpoch++;perf.physicalEpoch++;bumpMowerAllPhysicalEpochs(s)}
+ if((source.phaseExecution?.startup||source.startupRunOrderCheckPending!==false)&&continueMowerStartup(s,rates,source)){perf.syncEpoch++;perf.physicalEpoch++;projectPublicState(s,source,perf);return}
+ if(hasOwnKeys(source.data.urgentRecoverySupporters))reconcileMowerUrgentRecovery(source.data)
+ const inFlight=!!source.execution||!!source.phaseExecution
+ if(!inFlight){
+  if(resumeMowerGroupPredecessors(source))publicDirty=true
+  const queueRefBeforeSync=queue.tasks,queueLenBeforeSync=queue.tasks.length
+  syncReplacementChecks(s,rates,source,perf)
+  if(queue.tasks!==queueRefBeforeSync||queue.tasks.length!==queueLenBeforeSync)publicDirty=true
+ }
+ let checksClean=true
+ let hasExhaustOff=false,hasExhaustSupport=false,hasFailedTask=false
+ {
+  const qt=queue.tasks
+  for(let i=0;i<qt.length;i++){
+   const t=qt[i]!
+   if(t.type===T.EXHAUST_OFF)hasExhaustOff=true
+   if(t.exhaustSupport)hasExhaustSupport=true
+   if(t.executionFailure&&!t.replacementCheck)hasFailedTask=true
+  }
+ }
+ if((hasExhaustOff||hasExhaustSupport)&&pruneFulfilledExhaustTasks(source,hasExhaustOff,hasExhaustSupport)){checksClean=false;publicDirty=true}
+ if(hasFailedTask&&tryResumeFailedTasks(s,source,perf)){checksClean=false;publicDirty=true;if(!inFlight)delete source.runReturn}
+ if(!source.execution&&!source.phaseExecution&&!source.runReturn&&source.planningWake&&source.planningWake.timeMicros<=source.data.nowMicros){
+  const merged=new Set(source.planningMoodRefreshNames)
+  for(let i=0;i<source.planningWake.names.length;i++)merged.add(source.planningWake.names[i]!)
+  source.planningMoodRefreshNames=Array.from(merged)
+  const qt=queue.tasks
+  let hasEmptyDue=false
+  for(let i=0;i<qt.length;i++){const t=qt[i]!;if(t.type===T.NOT_SPECIFIC&&!hasOwnKeys(t.plan)&&t.timeMicros<=source.data.nowMicros){hasEmptyDue=true;break}}
+  if(!hasEmptyDue){queue.tasks.push(new MowerTask({time:s.time}));checksClean=false}
+  delete source.planningWake;queue.sort();publicDirty=true
+ }
+ // Fast-return / fast-resume path for execution/phaseExecution before entering loop.
+ if((source.execution||source.phaseExecution)&&!source.initial&&!source.runReturn){
+  const clock=s.config.mowerRunLoopClock
+  if(!clock||(Number.isSafeInteger(clock.minimumClockStepMicros)&&clock.minimumClockStepMicros>=1&&Number.isSafeInteger(clock.notificationSleepMicros)&&clock.notificationSleepMicros>=0)){
+   const runningPhase=source.phaseExecution
+   if(runningPhase){
+    if(runningPhase.wakeMicros>source.data.nowMicros){
+     if(!checksClean)queue.sort()
+     if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
+     source.lastWakeMicros=source.data.nowMicros
+     return
+    }
+    if(s.config.mowerFastZeroDelayUI&&s.mowerUI?.scene==='INFRA_DETAILS'){s.mowerUI.scene='INFRA_MAIN';s.mowerUI.lastRoom=''}
+    const startTasksRef=queue.tasks,startTaskLen=startTasksRef.length,startPosEpoch=source.data.posMutationEpoch,startData=source.data,startPlanMutEpoch=perf.planMutEpoch
+    let phaseNext=runningPhase.steps.next()
+    while(!phaseNext.done&&phaseNext.value.delayMicros===0)phaseNext=runningPhase.steps.next()
+    if(!phaseNext.done){
+     runningPhase.wakeMicros=toMowerMicros(s.time)+phaseNext.value.delayMicros
+     const queueChanged=queue.tasks!==startTasksRef||queue.tasks.length!==startTaskLen
+     if(!checksClean||queueChanged)queue.sort()
+     if(publicDirty||!checksClean||queueChanged||perf.syncEpoch!==startEpoch||perf.planMutEpoch!==startPlanMutEpoch||source.data!==startData||source.data.posMutationEpoch!==startPosEpoch)projectPublicState(s,source,perf)
+     source.lastWakeMicros=source.data.nowMicros
+     return
+    }
+    delete source.phaseExecution
+    resumeMowerSourcePreviewRecovery(s,source)
+    if(source.config!==s.config)getMowerSourceRuntime(s)
+    tryResumeFailedTasks(s,source,perf)
+    if(source.baseRunAborted){
+     delete source.baseRunAborted
+     source.runReturn={wakeMicros:toMowerMicros(s.time)+(clock?.minimumClockStepMicros??1),finishFallback:false}
+     queue.sort()
+     projectPublicState(s,source,perf)
+     source.lastWakeMicros=source.data.nowMicros
+     return
+    }
+    if(clock){
+     const curData=source.data
+     if(source.error)prepareMowerRunEntry(queue,curData.nowMicros,curData.alpha,s.config.mowerTaskScheduling)
+     const notification=!source.runFlags?.collectNotification&&!runningPhase.skipPlanning&&!queue.find({time:s.time+1/60,ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?clock.notificationSleepMicros:0
+     if(runningPhase.previewNoop&&isPreviewNoopDecisionOnly(queue,curData.nowMicros,s.config.mowerTaskScheduling)){
+      source.runReturn={wakeMicros:nextMowerDecisionMicros(s,rates),finishFallback:false}
+     }else if(notification>0){
+      source.runReturn={wakeMicros:curData.nowMicros+notification,finishFallback:true}
+     }else{
+      source.runFlags!.collectNotification=true
+      queue.ensureFallback(s.time,s.config.mowerTaskScheduling)
+      const qTasks=queue.tasks
+      let anyDue=false
+      for(let i=0;i<qTasks.length;i++){const t=qTasks[i]!;if(!t.executionFailure&&t.timeMicros<=curData.nowMicros){anyDue=true;break}}
+      if(anyDue){
+       const dispatched=mowerOrderReadDispatchTasks(qTasks,curData.nowMicros,s.config.mowerTaskScheduling)
+       let hasDueDispatch=false
+       for(let i=0;i<dispatched.length;i++)if(dispatched[i]!.timeMicros<=curData.nowMicros){hasDueDispatch=true;break}
+       if(hasDueDispatch)source.runReturn={wakeMicros:curData.nowMicros+clock.minimumClockStepMicros,finishFallback:false}
+      }
+     }
+     queue.sort()
+     projectPublicState(s,source,perf)
+     source.lastWakeMicros=curData.nowMicros
+     return
+    }
+    source.runFlags!.collectNotification=true
+    if(source.error)prepareMowerRunEntry(queue,source.data.nowMicros,false,s.config.mowerTaskScheduling)
+    else queue.ensureFallback(s.time,s.config.mowerTaskScheduling)
+    publicDirty=true
+    checksClean=false
+   }else if(source.execution!.wakeMicros>source.data.nowMicros){
+    if(!checksClean)queue.sort()
+    if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
+    source.lastWakeMicros=source.data.nowMicros
+    return
+   }
+  }
+ }
+ // Fast-return path for waiting runReturn before entering loop.
+ if(
+  source.runReturn&&
+  !source.execution&&
+  !source.phaseExecution&&
+  !source.initial&&
+  !source.waitingRecovery?.length&&
+  !(source.conditionWakeMicros!==undefined&&source.conditionWakeMicros<=source.data.nowMicros)
+ ){
+  const clock=s.config.mowerRunLoopClock
+  if(!clock||(Number.isSafeInteger(clock.minimumClockStepMicros)&&clock.minimumClockStepMicros>=1&&Number.isSafeInteger(clock.notificationSleepMicros)&&clock.notificationSleepMicros>=0)){
+   if(source.runReturn.wakeMicros>source.data.nowMicros){
+    if(publicDirty||!checksClean||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
+    return
+   }
+   let fallbackAdded=false
+   if(source.runReturn.finishFallback){source.runFlags!.collectNotification=true;fallbackAdded=queue.ensureFallback(s.time,s.config.mowerTaskScheduling)!==undefined}
+   delete source.runReturn;queue.sort();checksClean=false
+   if(fallbackAdded)publicDirty=true
+   const pending=peekNextOrderReadTask(queue,source.data.nowMicros,s.config.mowerTaskScheduling)
+   if(!pending||pending.timeMicros>source.data.nowMicros){
+    if(publicDirty||perf.syncEpoch!==startEpoch)projectPublicState(s,source,perf)
+    return
+   }
+  }
+ }
+ settleMowerSourceLoop(s,rates,onPhase,source,perf,startEpoch,publicDirty,checksClean)
 }
 export function nextMowerSourceActionHours(s:RuntimeState,rates?:RuntimeRates):number {
  const existing=s.mowerSource
  if(existing&&existing.config===s.config&&(existing.execution||existing.phaseExecution)){
   existing.data.nowMicros=toMowerMicros(s.time)
-  if(tryResumeFailedTasks(s,existing,getSourcePerf(existing)))existing.queue.sort()
+  const perf=getSourcePerf(existing)
+  if(tryResumeFailedTasks(s,existing,perf))existing.queue.sort()
   const running=existing.execution?.wakeMicros??existing.phaseExecution!.wakeMicros
   return Math.max(0,(running-existing.data.nowMicros)/3_600_000_000)
  }
- const source=getMowerSourceRuntime(s)
- const perf=getSourcePerf(source)
+ let source:MowerSourceRuntime,perf:SourcePerfCache
+ if(existing&&existing.config===s.config){
+  source=existing
+  perf=getSourcePerf(source)
+  source.data.nowMicros=toMowerMicros(s.time)
+  syncPendingGroupTransitions(source,false,perf)
+  refreshMowerGroupWaitNames(source)
+ }else{
+  source=getMowerSourceRuntime(s)
+  perf=getSourcePerf(source)
+ }
  if(source.execution||source.phaseExecution){
   if(tryResumeFailedTasks(s,source,perf))source.queue.sort()
   const running=source.execution?.wakeMicros??source.phaseExecution!.wakeMicros
   return Math.max(0,(running-source.data.nowMicros)/3_600_000_000)
  }
- resumeMowerGroupPredecessors(source)
- if(rates)syncReplacementChecks(s,rates,source)
- if(resumeMowerSourcePreviewRecovery(s,source))delete source.runReturn
- if(tryResumeFailedTasks(s,source,perf))delete source.runReturn
- source.queue.sort()
+ let queueMutated=resumeMowerGroupPredecessors(source)
+ if(rates){
+  const qRef=source.queue.tasks,qLen=qRef.length
+  syncReplacementChecks(s,rates,source,perf)
+  if(source.queue.tasks!==qRef||source.queue.tasks.length!==qLen)queueMutated=true
+ }
+ if(resumeMowerSourcePreviewRecovery(s,source)){delete source.runReturn;queueMutated=true}
+ if(tryResumeFailedTasks(s,source,perf)){delete source.runReturn;queueMutated=true}
  const running=source.runReturn?.wakeMicros
+ if(running===undefined||queueMutated)source.queue.sort()
  if(running===undefined)source.conditionWakeMicros??=s.mowerShiftModel?.nextIdleConditionWakeMicros?.(source.data)
  // New ledger or product observations may wake an idle/sleeping outer run, never an in-flight room operation.
  const observationWake=s.mowerBackupObservationWakeMicros?.()
@@ -2793,11 +3375,11 @@ export function nextMowerSourceActionHours(s:RuntimeState,rates?:RuntimeRates):n
   // Physical integration can reach the threshold before its ceil deadline,
   // while the rounded scheduler clock is still one microsecond behind.
   if(!source.planningWake||source.planningWake.timeMicros>source.data.nowMicros+1){
-   const perf=getSourcePerf(source),pw=perf.planningWake
+   const pw=perf.planningWake
    const mEpoch=rosterMoraleEpoch.get(s)??0
    const snapWork=rates.snapshotRates?rates.snapshotRates().work:undefined
    const curPosEpoch=source.data.posMutationEpoch
-   const curPhysMutEpoch=getMowerPhysicalMutationEpoch(s)
+   const curPhysMutEpoch=getCachedPhysMutEpoch(s,perf)
    const envUnchanged=!!pw&&snapWork!==undefined&&pw.workRef===snapWork&&pw.data===source.data&&pw.rates===rates&&pw.occupants===s.occupants&&pw.syncEpoch===perf.syncEpoch&&pw.posEpoch===curPosEpoch&&pw.physMutEpoch===curPhysMutEpoch&&pw.wake===source.planningWake
    const otherMin=Math.min(nextTaskMicros,source.conditionWakeMicros??Infinity,observationWake??Infinity,previewObs)
    if(envUnchanged&&pw.time===s.time&&pw.moraleEpoch===mEpoch){

@@ -35,8 +35,8 @@ export interface ProductionOptions {
 export interface ProductionFrame {desiredProducts?:Record<string,string>;time:number;config:AppConfig;active:Set<string>;morale:Map<string,number>;evaluations:Record<string,OperatorEfficiencyResult>;staticEvaluationKey?:number;globalContext?:RiicGlobalContext}
 export interface ProductionEvent {time:number;type:string;roomId?:string;orderId?:string;amount?:number;operatorIds?:string[];delta?:ResourceAmounts;order?:CompletedOrder;fromProduct?:string;toProduct?:string}
 type CompletedOrder=ReturnType<typeof finishOrder>
-interface ManufactureRoom {completedByProduct:Record<string,number>;pendingSwitch?:{target:string;accelerated:boolean;readyAt?:number};roomId:string;state:ManufacturingState;blockedHours:number;blockedMaterialHours:number;collectedItems:number}
-interface TradeRoom {product:string;roomId:string;active:ActiveOrder|null;pending:CompletedOrder[];completedOrders:number;collectedOrders:number;blockedHours:number;limit:number|null;disabled:boolean;rng:number}
+interface ManufactureRoom {completedByProduct:Record<string,number>;pendingSwitch?:{target:string;accelerated:boolean;readyAt?:number};roomId:string;state:ManufacturingState;blockedHours:number;blockedMaterialHours:number;collectedItems:number;capRoomRef?:AppConfig['rooms'][number];capRecordsRef?:AppConfig['operatorRecords'];capActiveBits:number;capHasTotter:boolean;capTotterLow:number;capHasUrsu:boolean;capUrsuDrink:number;capBonus:number}
+interface TradeRoom {product:string;roomId:string;active:ActiveOrder|null;pending:CompletedOrder[];completedOrders:number;collectedOrders:number;blockedHours:number;limit:number|null;disabled:boolean;rng:number;capRoomRef?:AppConfig['rooms'][number];capRecordsRef?:AppConfig['operatorRecords'];capActiveBits:number;capCtrlKey:number;capHasJaye:boolean;capEvalRef?:OperatorEfficiencyResult;capResult?:ReturnType<typeof evaluateTradeOrderCapacity>}
 export interface ProductionReport {
  recycle?: RecycleProduction
  success:boolean;ledger:ReturnType<typeof createLedger>;sample:{completed:{exp:number;gold:number;orderLmd:number};opening:ResourceAmounts;closing:ResourceAmounts;inflows:ResourceAmounts;outflows:ResourceAmounts;net:ResourceAmounts}
@@ -129,13 +129,9 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   mowerFacilityTypes:{configurable:true,enumerable:true,get:()=>observedFacilityTypes},
  })
  let recycle: ReturnType<typeof createRecycleTimeline> | undefined
- const capacityByEvaluation=new WeakMap<ProductionFrame['evaluations'],Map<string,{moodBand:number;bonus:number}>>()
- const tradeCapacityByEvaluation=new WeakMap<ProductionFrame['evaluations'],Map<string,ReturnType<typeof evaluateTradeOrderCapacity>>>()
  let synchronizedInitialized=false,lastSyncedStaticKey=-1,lastSyncedRecycleLevel=0
  let lastSyncedRooms:AppConfig['rooms']|undefined
- let cachedStaticCapKey=-1
- const cachedStaticManuBonus=new Map<string,number>()
- const cachedStaticTradeCap=new Map<string,ReturnType<typeof evaluateTradeOrderCapacity>>()
+ let maxRoomSkillBonus=0,maxObservedEff=500
  let opening:ResourceAmounts|undefined=warmupHours===0?{...ledger.balances}:undefined,openingIn:ResourceAmounts={},openingOut:ResourceAmounts={}
  let completedOrderLmd=0
  const unsupported=(code:string,message:string)=>{valid=false;diagnostic(code,message)}
@@ -245,32 +241,58 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    observedFacilityTypes=types
   }
   if(recycleLevel&&!recycle)recycle=createRecycleTimeline(recycleLevel)
-  if(staticKey!==undefined){
-   if(staticKey!==cachedStaticCapKey){cachedStaticCapKey=staticKey;cachedStaticManuBonus.clear();cachedStaticTradeCap.clear()}
+  const cfg=frame.config,active=frame.active,records=cfg.operatorRecords
+  const ctrlIds=cfg.controlOperatorIds
+  let ctrlTradeKey=cfg.jayeElite0?4:0
+  for(let i=0;i<ctrlIds.length;i++){
+   const id=ctrlIds[i]!
+   if(!active.has(id))continue
+   if(id==='char_206_gnosis')ctrlTradeKey|=1
+   else if(id==='char_1035_wisdel')ctrlTradeKey|=2
+   else{
+    const name=(records?records[id]??OPERATOR_MAP.get(id):OPERATOR_MAP.get(id))?.name
+    if(name==='灵知')ctrlTradeKey|=1
+    else if(name==='维什戴尔')ctrlTradeKey|=2
+   }
   }
-  let capacities=staticKey===undefined?capacityByEvaluation.get(frame.evaluations):undefined
-  let tradeCapacities=staticKey===undefined?tradeCapacityByEvaluation.get(frame.evaluations):undefined
+  const hasMoraleMap=frame.morale.size>0
+  const opMorale=cfg.operatorMorale
   for(let i=0;i<rooms.length;i++){
    const room=rooms[i]!
+   if(room.skillBonus>maxRoomSkillBonus)maxRoomSkillBonus=room.skillBonus
    const evaluation=frame.evaluations[room.id]!
    if(room.type==='manufacture'){
     let m=manufactures.get(room.id)
     if(!m){const formula:ManufacturingFormulaId=room.product==='exp'?'exp-medium':room.product==='fragment'?(options.fragmentFormulaByRoom?.[room.id]??(schedule.sourceWorkspace.compatibility.facilityMetadata?.[room.id]?.rawProduct==='orirock_device'?'fragment-device':'fragment-orirock')):'gold'
      if(room.level<MANUFACTURING_FORMULAS[formula].requiredRoomLevel){unsupported('MANUFACTURE_FORMULA_LEVEL',`${room.id}：所选配方不满足设施等级，未计产出`);continue}
-     m={completedByProduct:{},roomId:room.id,state:startManufacturing({formula,capacityWeight:0,paymentAuthorized:false}),blockedHours:0,blockedMaterialHours:0,collectedItems:0};manufactures.set(room.id,m);manufactureList.push(m);markProductsDirty()}
+     m={completedByProduct:{},roomId:room.id,state:startManufacturing({formula,capacityWeight:0,paymentAuthorized:false}),blockedHours:0,blockedMaterialHours:0,collectedItems:0,capActiveBits:-1,capHasTotter:false,capTotterLow:-1,capHasUrsu:false,capUrsuDrink:-1,capBonus:0};manufactures.set(room.id,m);manufactureList.push(m);markProductsDirty()}
+    const opIds=room.operatorIds
+    let activeBits=0
+    for(let j=0;j<opIds.length;j++){if(active.has(opIds[j]!))activeBits|=1<<j}
+    let sameRoom=m.capRoomRef===room&&m.capRecordsRef===records
+    if(!sameRoom){
+     let hasTotter=false,hasUrsu=false
+     for(let j=0;j<opIds.length;j++){
+      const id=opIds[j]!
+      if(id==='char_4062_totter'||hasOperatorSkill(cfg,id,'manu_prod_spd_addition&cost[000]'))hasTotter=true
+      if(hasOperatorSkill(cfg,id,'manu_prod_bd[000]'))hasUrsu=true
+     }
+     m.capHasTotter=hasTotter;m.capHasUrsu=hasUrsu
+    }
+    let totterLow=0
+    if(m.capHasTotter){
+     for(let j=0;j<opIds.length;j++){
+      const id=opIds[j]!
+      if((activeBits&(1<<j))!==0&&((hasMoraleMap?frame.morale.get(id):undefined)??opMorale[id]??24)<12)totterLow|=1<<j
+     }
+    }
+    const ursuDrink=m.capHasUrsu?(frame.globalContext?frame.globalContext.ursuSpecialDrink:-1):0
     let bonus:number
-    if(staticKey!==undefined){
-     const cachedBonus=cachedStaticManuBonus.get(room.id)
-     if(cachedBonus!==undefined){bonus=cachedBonus}
-     else{bonus=evaluateManufacturingCapacity(room,frame.config,frame.active,frame.morale,frame.globalContext);cachedStaticManuBonus.set(room.id,bonus)}
+    if(sameRoom&&m.capActiveBits===activeBits&&(!m.capHasTotter||m.capTotterLow===totterLow)&&(!m.capHasUrsu||(ursuDrink>=0&&m.capUrsuDrink===ursuDrink))){
+     bonus=m.capBonus
     }else{
-     // The same efficiency snapshot has stable staffing and capacity-relevant mood boundaries.
-     if(!capacities){capacities=new Map();capacityByEvaluation.set(frame.evaluations,capacities)}
-     let moodBand=0
-     for(let j=0;j<room.operatorIds.length;j++){if((frame.morale.get(room.operatorIds[j]!)??frame.config.operatorMorale[room.operatorIds[j]!]??24)<12)moodBand|=1<<j}
-     let cached=capacities.get(room.id)
-     if(!cached||cached.moodBand!==moodBand){cached={moodBand,bonus:evaluateManufacturingCapacity(room,frame.config,frame.active,frame.morale,frame.globalContext)};capacities.set(room.id,cached)}
-     bonus=cached.bonus
+     bonus=evaluateManufacturingCapacity(room,cfg,active,frame.morale,frame.globalContext)
+     m.capRoomRef=room;m.capRecordsRef=records;m.capActiveBits=activeBits;m.capTotterLow=totterLow;m.capUrsuDrink=ursuDrink;m.capBonus=bonus
     }
     const nextCapacity=Math.max(0,[24,36,54][room.level-1]!+bonus)
     const nextBlocked=m.state.awaitingPayment?m.state.storedWeight+m.state.formula.storageWeight>nextCapacity+EPS:m.state.blockedByStorage
@@ -279,15 +301,24 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     }
    }else if(room.type==='trading'){
     let t=trades.get(room.id)
-    if(!t){let hash=seed;for(const c of room.id)hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;t={product:room.strategy==='orundum'?'orundum':'lmd',roomId:room.id,active:null,pending:[],completedOrders:0,collectedOrders:0,blockedHours:0,limit:0,disabled:false,rng:hash};trades.set(room.id,t);tradeList.push(t);markProductsDirty()}
-    let capacity:ReturnType<typeof evaluateTradeOrderCapacity>|undefined
-    if(staticKey!==undefined){
-     capacity=cachedStaticTradeCap.get(room.id)
-     if(!capacity){capacity=evaluateTradeOrderCapacity(room,frame.config,frame.active,evaluation);cachedStaticTradeCap.set(room.id,capacity)}
+    if(!t){let hash=seed;for(const c of room.id)hash=Math.imul(hash^c.charCodeAt(0),16777619)>>>0;t={product:room.strategy==='orundum'?'orundum':'lmd',roomId:room.id,active:null,pending:[],completedOrders:0,collectedOrders:0,blockedHours:0,limit:0,disabled:false,rng:hash,capActiveBits:-1,capCtrlKey:-1,capHasJaye:false};trades.set(room.id,t);tradeList.push(t);markProductsDirty()}
+    const opIds=room.operatorIds
+    let activeBits=0
+    for(let j=0;j<opIds.length;j++){if(active.has(opIds[j]!))activeBits|=1<<j}
+    const sameRoom=t.capRoomRef===room&&t.capRecordsRef===records
+    if(!sameRoom){
+     let hasJaye=false
+     for(let j=0;j<opIds.length;j++){
+      if(hasOperatorSkill(cfg,opIds[j]!,'trade_ord_limit_diff[000]')){hasJaye=true;break}
+     }
+     t.capHasJaye=hasJaye
+    }
+    let capacity:ReturnType<typeof evaluateTradeOrderCapacity>
+    if(sameRoom&&t.capResult!==undefined&&t.capActiveBits===activeBits&&t.capCtrlKey===ctrlTradeKey&&(!t.capHasJaye||t.capEvalRef===evaluation)){
+     capacity=t.capResult
     }else{
-     if(!tradeCapacities){tradeCapacities=new Map();tradeCapacityByEvaluation.set(frame.evaluations,tradeCapacities)}
-     capacity=tradeCapacities.get(room.id)
-     if(!capacity){capacity=evaluateTradeOrderCapacity(room,frame.config,frame.active,evaluation);tradeCapacities.set(room.id,capacity)}
+     capacity=evaluateTradeOrderCapacity(room,cfg,active,evaluation)
+     t.capRoomRef=room;t.capRecordsRef=records;t.capActiveBits=activeBits;t.capCtrlKey=ctrlTradeKey;t.capEvalRef=evaluation;t.capResult=capacity
     }
     t.limit=capacity.limit
     if(capacity.limit===null)unsupported('UNQUANTIFIED_ORDER_CAPACITY',`${room.id}：${capacity.unquantified.join('；')}，停止新单获取`)
@@ -567,6 +598,22 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     if(m.pendingSwitch.readyAt!==undefined)dt=Math.min(dt,Math.max(0,m.pendingSwitch.readyAt-state.time))
     else if(!m.pendingSwitch.accelerated)dt=Math.min(dt,1/60)
    }}
+   if(nativeScheduler&&!switchSettings.enable&&!recycle&&synchronizedInitialized&&dt>0){
+    const effUpper=Math.max(20,(maxRoomSkillBonus+1000)/100,maxObservedEff*2/100)
+    const maxWork=dt*60*effUpper
+    let mayFinish=false
+    for(let i=0;i<manufactureList.length;i++){
+     const ms=manufactureList[i]!.state
+     if(!ms.awaitingPayment&&!ms.blockedByStorage&&ms.remainingBaseMinutes<=maxWork){mayFinish=true;break}
+    }
+    if(!mayFinish){
+     for(let i=0;i<tradeList.length;i++){
+      const active=tradeList[i]!.active
+      if(active&&active.remainingBaseMinutes<=maxWork){mayFinish=true;break}
+     }
+    }
+    if(!mayFinish)return dt
+   }
    const zero=getFrame(0)
    if(recycle)dt=Math.min(dt,recycle.nextEventHours(getRecycleEff(zero)))
    // Capped charging is an event; smaller numerical steps must not change spending policy.
@@ -715,7 +762,9 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     const ms=m.state
     if(ms.blockedByStorage){m.blockedHours+=hours;continue}
     if(ms.awaitingPayment){m.blockedMaterialHours+=hours;continue}
-    const work=minutes*evals[m.roomId]!.efficiencyPercent/100
+    const effPct=evals[m.roomId]!.efficiencyPercent
+    if(effPct>maxObservedEff)maxObservedEff=effPct
+    const work=minutes*effPct/100
     if(work>=0&&ms.remainingBaseMinutes-work>EPS){
      ms.remainingBaseMinutes-=work
     }else{
@@ -726,7 +775,9 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     const t=tradeList[i]!
     const active=t.active
     if(active){
-     const eff=evals[t.roomId]!.efficiencyPercent/100
+     const effPct=evals[t.roomId]!.efficiencyPercent
+     if(effPct>maxObservedEff)maxObservedEff=effPct
+     const eff=effPct/100
      if(!Number.isFinite(eff)||eff<0)throw new Error('Invalid order progress')
      const natural=minutes*(active.base.efficiencyAffected?eff:1)
      const rem=active.remainingBaseMinutes-natural
