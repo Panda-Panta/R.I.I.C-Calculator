@@ -10,6 +10,7 @@ import { projectRosterConfig } from './rosterProjection'
 import { valueManufacturingCrewColumns } from './manufacturingCrewValuation'
 import * as controlImpact from './controlImpact'
 import * as morale from '../engine/morale'
+import * as compiler from '../scheduler/compileRosterSchedule'
 
 function fixture(main = '砾', backup = '斑点', product: 'gold' | 'exp' = 'gold', elitePhase?: number): ManufacturingCrewDomain {
   const initial = createDefaultWorkspace()
@@ -45,6 +46,39 @@ describe('finite manufacturing crew valuation', () => {
     expect(backup.compatibleCycleKeys).toContain(main.cycleKey)
     expect(Number.isFinite(backup.scoreByCycleKey[main.cycleKey])).toBe(true)
     expect(domain).toEqual(before)
+  })
+
+  it.each(['砾', '芬', '铅踝'])('shares only %s crew rules across gold and EXP, keeping both clocks and values', main => {
+    const domain = fixture(main)
+    const source = domain.initialColumns.find(row => row.role === 'main')!
+    const other = 'room_1_2' as const
+    domain.rooms.push(other)
+    domain.initial.mainPlan.facilities[other] = {
+      roomId: other, type: 'manufacture', level: 1, product: 'exp',
+      slots: [{ occupant: { kind: 'empty' }, groupId: null, replacements: [] }],
+    }
+    const columns = [...domain.initialColumns, { ...source, id: 'exp-row', roomId: other }]
+    const uncached = structuredClone(domain)
+    uncached.initial.mainPlan.facilities[other].slots[0]!.metadata = { imported: true }
+    const compile = vi.spyOn(compiler, 'compileRosterSchedule')
+    try {
+      const options = { ...ample, includeDetails: true }
+      const reference = valueManufacturingCrewColumns(uncached, columns, options)
+      const calls = compile.mock.calls.length
+      compile.mockClear()
+      const shared = valueManufacturingCrewColumns(domain, columns, options)
+      expect(compile.mock.calls.length).toBeLessThan(calls)
+      expect(shared.rows).toEqual(reference.rows)
+      expect(shared.mainProfiles).toEqual(reference.mainProfiles)
+      expect(shared.diagnostics).toEqual(reference.diagnostics)
+      expect(shared.stats.operations).toBe(reference.stats.operations)
+      expect(shared.stats.projections).toBe(reference.stats.projections)
+      const a = shared.mainProfiles![source.id]!, b = shared.mainProfiles!['exp-row']!
+      expect(a.cycleKey).not.toBe(b.cycleKey)
+      expect(a.actors).toEqual(b.actors)
+      expect(a.actors[0]).not.toBe(b.actors[0])
+      if (main === '砾') expect(a.score).not.toBeCloseTo(b.score)
+    } finally { compile.mockRestore() }
   })
 
   it('honors the supplied finite window and delayed warmup rather than using maximum skill output', () => {

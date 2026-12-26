@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
 import { compileOperatorInventory, fullCatalogIdleInventory } from '../domain/operatorInventory'
 import type { RosterWorkspace } from '../domain/roster'
 import type { CalculationReport } from '../domain/types'
@@ -71,6 +72,23 @@ describe('high-quality search', () => {
     expect(input.baseline).toEqual(anchor)
   })
 
+  it.each([true, false])('tries the reported delayed group before speculation with one trial (ranking %s)', enabled => {
+    const input = setup()
+    const { room_1_1 } = input.baseline.workspace.mainPlan.facilities
+    room_1_1.slots[0]!.replacements = ['斑点']
+    room_1_1.slots[1]!.replacements = ['红云']
+    const hints = { deferred: [['阿罗玛', '砾']], fatigued: ['砾'], unverifiedPepe: false }
+    const run = highQualitySearchSteps({ ...input, maxSimulations: 1, enableNeuralRanking: enabled,
+      evidence: { ...summary(150, false), recoveryHints: hints } })
+    const first = run.next()
+    if (first.done) throw new Error('Missing recovery proposal')
+    expect(first.value.jobs).toHaveLength(1)
+    expect(order(first.value.jobs[0]!.workspace)).toEqual(['砾', '阿罗玛'].map(id).join('/'))
+    const end = run.next([summary(120)])
+    expect(end.value).toMatchObject({ evidence: { simScore: 120 }, summary: { qualityRepaired: true,
+      simulations: 1, neuralPicks: 0, candidates: [{ family: 'repair', eligible: true }] } })
+  })
+
   it('reports only completed orders when the soft deadline stops a second batch', () => {
     noMoves()
     const input = setup()
@@ -107,6 +125,9 @@ describe('high-quality search', () => {
     expect(progress).toHaveLength(0)
     step.value.onComplete(summary(100), 2)
     expect(progress.slice(-1)[0]?.evidence.simScore).toBe(100)
+    expect(progress.slice(-1)[0]?.summary).toMatchObject({ simulations: 2, dispatched: 4, accepted: 1,
+      termination: 'interrupted', chargeOrders: { completed: 3, eligible: 1 } })
+    expect(progress.slice(-1)[0]?.summary.candidates).toHaveLength(2)
     progress.slice(-1)[0]!.workspace.name = 'external'
     progress.slice(-1)[0]!.evidence.simScore = 5000
     const end = run.throw(new Error('worker disconnected'))
@@ -135,6 +156,8 @@ describe('high-quality search', () => {
     const breakConstraint: ((workspace: RosterWorkspace) => void)[] = [
       w => { w.mainPlan.facilities.room_1_1.slots[0]!.replacements.push('斑点') },
       w => { w.mainPlan.facilities.room_1_1.slots[1]!.replacements.push('不存在') },
+      w => { w.mainPlan.facilities.central.slots[0]!.occupant = { kind: 'operator', operatorId: '可露希尔' } },
+      w => { w.mainPlan.facilities.room_1_1.slots[1]!.replacements.push('佩佩') },
       w => { w.mainPlan.facilities.room_1_1.level = 1 },
       w => { w.mainPlan.facilities.room_1_1.product = 'exp' },
       w => { w.mainPlan.conf.workaholic.push('槐琥') },

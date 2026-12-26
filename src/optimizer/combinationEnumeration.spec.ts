@@ -13,6 +13,13 @@ import type { MowerSlot, RosterWorkspace } from '../domain/roster'
 const inventory = (names: string[]) => compileOperatorInventory(fullCatalogIdleInventory().filter(o => names.some(name => id(name) === o.operator)))
 
 describe('complete core and optional enumeration', () => {
+  it('does not admit E0 Pepe as the optional physical filler for Penguin Logistics', () => {
+    const owned = compileOperatorInventory(['德克萨斯', '拉普兰德', '佩佩', '空爆'].map(operator => ({ operator, elitePhase: 0, level: 1 })))
+    const variants = enumerateCombinationVariants(createDefaultWorkspace(), owned).filter(v => v.definitionId === 'penguin_logistics')
+    expect(variants.length).toBeGreaterThan(0)
+    expect(variants.some(v => v.optionalOperatorIds.includes(id('佩佩')))).toBe(false)
+  })
+
   it('enumerates only pure perception even when all former fireworks cores are owned', () => {
     const variants = enumerateCombinationVariants(createDefaultWorkspace(), inventory(['迷迭香', '絮雨', '黑键', '乌有', '夕', '令']))
     expect(variants.some(v => v.definitionId === 'perception_fireworks')).toBe(false)

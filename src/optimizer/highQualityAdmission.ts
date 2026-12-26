@@ -1,5 +1,5 @@
 import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
-import { isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
+import { addsPhysicalMowerRunner, isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
 import type { OperatorInventory } from '../domain/operatorInventory'
 import type { RosterWorkspace } from '../domain/roster'
 import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
@@ -63,7 +63,7 @@ export function createHighQualityAdmission(anchor: RosterWorkspace, constraints:
           after.slots.length !== room.slots.length) return false
       for (const [index, slot] of room.slots.entries()) {
         const actual = after.slots[index]
-        if (!actual) return false
+        if (!actual || addsPhysicalMowerRunner(slot, actual, room.type)) return false
         if (lockedPositions.has(`${room.roomId}:${index}`) || slot.occupant.kind === 'operator' ||
             actual.occupant.kind === 'operator' && locked.has(id(actual.occupant.operatorId))) {
           if (!equal(slot, actual)) return false

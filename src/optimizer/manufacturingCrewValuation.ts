@@ -327,8 +327,27 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       requireValue(row.ids.every(id => !domain.fixedOperatorIds.has(id) && !domain.lockedOperators.has(id)), 'CREW_FIXED_ACTOR', '队伍列借用了固定或锁定干员。')
       if (row.role === 'backup') requireValue(row.ids.every(id => !isWarmupOperatorInFacility(id, baseline.mainPlan.facilities[row.roomId].type, domain.inventory)), 'CREW_WARMUP_BACKUP', '普通替班会被主班召回，不能保证暖机成员按耗尽休息。')
     }
-    function mainProfile(row: ManufacturingCrewColumn): ManufacturingCrewMainProfile {
-      result.stats.mainEvaluations++; const workspace = cloneWorkspace(background(row, 'main')), room = workspace.mainPlan.facilities[row.roomId]
+    // The reference plan empties every movable manufacturing room. Moving
+    // the same ordered crew and support group between plain, equal-level
+    // rooms preserves operator policies (including same-room mood limits).
+    // Depletion, clocks, recovery and output still use each destination.
+    const interchangeable = new Set(empty.compatibility.backupPlans.length ? [] : domain.rooms.filter(key => {
+      const room = empty.mainPlan.facilities[key]
+      return room.type === 'manufacture' && room.level === room.slots.length &&
+        (room.product === 'gold' || room.product === 'exp') &&
+        room.slots.every(s => !s.groupBindings?.length && !s.metadata && s.dormitoryResident === undefined)
+    }))
+    const crewRules = new Map<string, { actors: Actor[]; policy: Policy; exhaustMargin: number }>()
+    function prepareActors(row: ManufacturingCrewColumn) {
+      const cell = empty.mainPlan.facilities[row.roomId]
+      const key = interchangeable.size > 1 && interchangeable.has(row.roomId) && row.seatOperatorIds.length === cell.level
+        ? JSON.stringify([row.groupOrigin, row.seatOperatorIds]) : undefined
+      const previous = key && crewRules.get(key)
+      if (previous) {
+        tick() // Preserve runtime preparation cost in the work budget.
+        return options.includeDetails ? { ...previous, actors: previous.actors.map(actor => ({ ...actor })) } : previous
+      }
+      const workspace = cloneWorkspace(background(row, 'main')), room = workspace.mainPlan.facilities[row.roomId]
       row.seatOperatorIds.forEach((id, index) => {
         const slot = room.slots[index]
         requireValue(slot, 'CREW_COLUMN_SEATS', '物理工位不足。')
@@ -342,6 +361,16 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       const groupPeers = Object.values(data.operators).filter(actor => actor.group === row.groupId && !actor.room.startsWith('dorm'))
       requireValue(groupPeers.every(actor => !actor.exhaustRequire || actors.some(member => member.id === actor.name)), 'CREW_FIXED_EXHAUST_ANCHOR', '固定且不随组休息的耗尽锚点不在此孤立周期模型内。')
       const exhaustMargin = groupPeers.some(actor => actor.restInFull) ? 10 : 30
+      const prepared = { actors, policy, exhaustMargin }
+      if (key) {
+        if (crewRules.size >= 4096) crewRules.clear()
+        crewRules.set(key, prepared)
+      }
+      return prepared
+    }
+    function mainProfile(row: ManufacturingCrewColumn): ManufacturingCrewMainProfile {
+      result.stats.mainEvaluations++
+      const { actors, policy, exhaustMargin } = prepareActors(row)
       const recovery = recoveryRates(row, actors), moods = Object.fromEntries(actors.map(actor => [actor.id, actor.upperLimit])), phases: (WorkPhase | RestPhase)[] = []
       const end = window.warmupHours + window.sampleHours
       const rateCache = new Map<string, Record<string, number>>()

@@ -5,6 +5,7 @@ import type { SpecialOperatorSimData } from './smartRoster'
 import { summarizeIncome, type IncomeCase } from './incomeComparison'
 import type { CalculationReport } from '../domain/types'
 import { simulationReportToCalculationReport } from '../workbench/calculationBridge'
+import type { RecoveryHints } from './highQualityRecovery'
 import { recoveryGroupCapacityIssues } from './recoveryGroupCapacity'
 import type { ScheduleSimulationProgress } from '../simulator/scheduleSimulation'
 import type { GeneratedBackupDescriptor } from './generatedBackupTypes'
@@ -21,6 +22,7 @@ export interface CandidateSimulationJob {
   generatedBackup?: GeneratedBackupDescriptor
   /** Exact original user plans for high-quality comparisons. Never mix these with generated rules. */
   retainedBackupPlans?: readonly unknown[]
+  collectRecoveryHints?: boolean
 }
 
 // Candidate ranking needs a summary, not the full event/production trace.
@@ -36,6 +38,8 @@ export interface CandidateSimulationResult {
   /** Same-run integrity/duty evidence. Main optimization requires eligible=true;
    * legacy completed retains its existing execution/comparison semantics. */
   quality?: MainRosterDutyQuality
+  /** Incomplete group rests and ordinary exhaustion only, no event trace. */
+  recoveryHints?: RecoveryHints
 }
 
 /** Extra policy searches share one same-run qualification rule. Legacy completed
@@ -214,7 +218,15 @@ export function simulateCandidateWithProgress(job: CandidateSimulationJob, onPro
     return { completed: false, simScore: 0, diagnostics, ...(quality ? { quality } : {}) }
   }
   const hasCompletedSample = Boolean(report.production.sample.completed && report.observedHours > 0)
+  const recoveryHints: RecoveryHints | undefined = job.collectRecoveryHints && !job.retainedBackupPlans &&
+    hasCompletedSample && duty?.windowCompleted && !duty.eligible ? {
+      deferred: (report.shiftDeferrals ?? []).filter(episode => episode.resolvedAt === undefined).map(episode => episode.operatorIds),
+      fatigued: duty.operators.filter(op => !op.permanentExhaustionExempt && (op.exhaustedHours ?? 0) > 1e-7)
+        .sort((a, b) => b.exhaustedHours! - a.exhaustedHours!).map(op => op.operatorId),
+      unverifiedPepe: report.diagnostics.some(issue => issue.code === 'PEPE_DRONE_UNVERIFIED'),
+    } : undefined
   return {
+    ...(recoveryHints ? { recoveryHints } : {}),
     completed: hasCompletedSample,
     simScore: hasCompletedSample
       ? duty?.incomeCase?.output?.daily.total ?? scoreSimulationProduction(report).total : 0,

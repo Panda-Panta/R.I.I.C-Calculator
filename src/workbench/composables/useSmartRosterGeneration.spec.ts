@@ -185,6 +185,45 @@ it('uses independent high-quality budgets and reports the exact-clock result and
   expect(session.calculationStatus.value).not.toContain('高速粗排')
 })
 
+it.each([false, true])('shows a scored draft with concrete unresolved reasons instead of success (high quality=%j)', enableHighQualitySearch => {
+  api.handleConfirmSmartRosterConfig({ ...config, enableHighQualitySearch })
+  const worker = workers[0]!
+  const report = completed(worker.postMessage.mock.calls[0]![0].base)
+  if (enableHighQualitySearch) {
+    report.phases.highQuality = { simulations: 3, dispatched: 3, budget: 3, rounds: 1, uniqueCandidates: 3,
+      cacheHits: 0, accepted: 0, gain: null, qualityRepaired: false, globalOptimumProven: false,
+      neuralRanked: 0, neuralPicks: 0, backupSimulations: 0, termination: 'simulation-budget', candidates: [] }
+    report.diagnostics.push({ code: 'HIGH_QUALITY_RESULT', message: '高优搜索额外仿真 3/3 次，0 份候选合格。未找到合格方案，当前草案的工休质量待确认。' })
+  }
+  report.diagnostics.push({ code: 'MAIN_ROSTER_QUALITY_UNCONFIRMED',
+    message: '排班已完成演算，工休及收益质量仍待确认：group-blocked：A: insufficient available candidates or beds; original occupants retained；存在疲劳占岗；存在普通干员疲劳占岗；存在期末尚未确认恢复的换班延后。' })
+  deliver(worker.onmessage!, report)
+  const message = session.replaceStatusMessage.value
+  expect(message).toContain('排班草案')
+  expect(message).toContain('100.0 分/日')
+  expect(message).toContain('工休及收益质量待确认')
+  expect(message).toContain('替补或床位不足')
+  expect(message?.match(/疲劳占岗/g)).toHaveLength(1)
+  expect(message).toContain('换班延后')
+  expect(message).not.toMatch(/成功|确认的排班|合格|group-blocked/)
+  if (enableHighQualitySearch) expect(message).toContain('高优搜索额外仿真 3/3 次')
+  expect(session.calculationStatus.value).toContain('质量待确认')
+  expect(session.calculationStatus.value).not.toContain('验证产出')
+  expect(session.calculationReport.value).toBe(report.calculationReport)
+})
+
+it('preserves an assumption-only draft reason and excludes it from verified snapshots', () => {
+  api.handleConfirmSmartRosterConfig(config)
+  const worker = workers[0]!
+  const report = completed(worker.postMessage.mock.calls[0]![0].base)
+  report.diagnostics.push({ code: 'MAIN_ROSTER_QUALITY_UNCONFIRMED', message: '生产假设仍待核实' })
+  deliverIncumbent(worker.onmessage!, report)
+  expect(api.hasVerifiedIncumbent.value).toBe(false)
+  deliver(worker.onmessage!, report)
+  expect(session.replaceStatusMessage.value).toContain('生产假设仍待核实')
+  expect(session.replaceStatusMessage.value).not.toMatch(/成功|疲劳|换班延后/)
+})
+
 it('does not send saved neural settings outside high-quality search', () => {
   api.handleConfirmSmartRosterConfig({ ...config, enableNeuralRanking: true, highQualityMaxSimulations: 96 })
   const { options } = workers[0]!.postMessage.mock.calls[0]![0]

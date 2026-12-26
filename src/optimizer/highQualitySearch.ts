@@ -8,6 +8,7 @@ import { selectJointBackupTriggers } from './jointBackupObservers'
 import { enumerateChargeOrders } from './chargeOrderSearch'
 import { createHighQualityAdmission } from './highQualityAdmission'
 import { generateHighQualityProposals } from './highQualityProposals'
+import { generateHighQualityRecovery } from './highQualityRecovery'
 import { mainPlanOnly } from './mainPlanOnly'
 import { createRosterFeatures } from './rosterRankerFeatures'
 import { neuralPriority } from './neuralRosterRanker'
@@ -107,8 +108,7 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
   if (input.enableNeuralRanking) {
     try { features = createRosterFeatures(seed, inventory) } catch { /* Ordinary proposal order remains available. */ }
   }
-  const recordOrder = (key: string, id: string, result: CandidateSimulationResult) => {
-    const range = stats.chargeOrders
+  const recordOrder = (key: string, id: string, result: CandidateSimulationResult, range = stats.chargeOrders) => {
     if (!range || !exact.has(key) || !result.completed || !Number.isFinite(result.simScore)) return
     range.completed++
     if (!isQualifiedCandidateSimulation(result)) return
@@ -119,23 +119,29 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
     }
   }
 
-  const accept = (row: Pending, result: CandidateSimulationResult, cached: boolean, neuralPick: boolean) => {
+  const record = (target: HighQualitySummary, row: Pending, result: CandidateSimulationResult, cached: boolean, neuralPick: boolean) => {
     const { key, id, family, job } = row
     if (cache.key(job) !== key) {
-      stats.candidates.push({ id, family, cached, neuralPick, eligible: false, score: null, diagnostics: ['仿真期间候选输入已改变'] })
-      return
+      target.candidates.push({ id, family, cached, neuralPick, eligible: false, score: null, diagnostics: ['仿真期间候选输入已改变'] })
+      return undefined
     }
     const eligible = isQualifiedCandidateSimulation(result)
-    stats.candidates.push({ id, family, cached, neuralPick, eligible,
+    target.candidates.push({ id, family, cached, neuralPick, eligible,
       diagnostics: [...result.diagnostics, ...result.quality?.issues ?? []],
       score: result.completed && Number.isFinite(result.simScore) ? result.simScore : null })
-    recordOrder(key, id, result)
+    recordOrder(key, id, result, target.chargeOrders)
+    if (eligible) target.accepted++
+    return eligible
+  }
+  const accept = (row: Pending, result: CandidateSimulationResult, cached: boolean, neuralPick: boolean) => {
+    const { key, id, job } = row
+    const eligible = record(stats, row, result, cached, neuralPick)
+    if (eligible === undefined) return
     if (!cached) cache.remember(key, result)
     if (result.completed && Number.isFinite(result.simScore) && !job.generatedBackup && !exact.has(key)) {
       frontier.push({ key, workspace: mainPlanOnly(job.workspace), evidence: result })
     }
     if (!eligible) return
-    stats.accepted++
     if (isQualifiedCandidateSimulation(best.evidence) && !candidateScoreImproves(result.simScore, best.evidence.simScore)) return
     best.workspace = job.workspace
     best.generatedBackup = job.generatedBackup
@@ -164,7 +170,7 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
       accept(row, cached, true, false)
       return
     }
-    if (features && !generatedBackup && family !== 'charge') {
+    if (features && !generatedBackup && family !== 'charge' && family !== 'repair') {
       try {
         row.priority = neuralPriority(features(job.workspace))
         if (row.priority !== undefined) stats.neuralRanked++
@@ -177,6 +183,13 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
     stats.rounds++
     const { candidates } = generateHighQualityProposals(parent.workspace, inventory, { ...input, maxCandidates: 28 })
     const prefix = 'r' + stats.rounds + ':'
+    const hints = parent.evidence.recoveryHints
+    if (hints && !baseline.retainedBackupPlans && !isQualifiedCandidateSimulation(best.evidence)) {
+      for (const candidate of generateHighQualityRecovery(parent.workspace, inventory, input, hints)) {
+        if (expired()) return
+        offer({ ...candidate, id: prefix + candidate.id, family: 'repair' })
+      }
+    }
     for (const candidate of candidates) {
       if (expired()) return
       offer({ ...candidate, id: prefix + candidate.id })
@@ -204,7 +217,8 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
     const orderCount = (stats.chargeOrders?.total ?? 1) - 1
     const ordersWanted = orderCount <= limit / 2 ? orderCount : Number(limit >= 12)
     const chargeDue = ordersWanted > 0 && chargePicks < Math.floor(ordinal * ordersWanted / limit)
-    let index = chargeDue ? queue.findIndex(row => row.family === 'charge') : -1
+    let index = !isQualifiedCandidateSimulation(best.evidence) ? queue.findIndex(row => row.family === 'repair') : -1
+    if (index < 0 && chargeDue) index = queue.findIndex(row => row.family === 'charge')
     if (index < 0 && stats.backupSimulations < Math.floor((ordinal + 2) / 4)) {
       index = queue.findIndex(row => row.family === 'backup')
     }
@@ -275,6 +289,20 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
       stats.dispatched += batch.length
       stats.simulations += batch.length
       let preview = isQualifiedCandidateSimulation(best.evidence) ? best.evidence.simScore : undefined
+      // An interrupted snapshot reports only returned jobs. Keep the dispatch
+      // count separately so a partially completed batch is never called complete.
+      const accountPartial = (target: HighQualitySummary, commit: boolean) => {
+        for (const [i, { row, neuralPick }] of batch.entries()) {
+          const value = completed.get(i)
+          if (!value) {
+            target.simulations--
+            if (neuralPick) target.neuralPicks--
+            if (row.family === 'backup') target.backupSimulations--
+          } else if (commit) accept(row, value, false, neuralPick)
+          else record(target, row, value, false, neuralPick)
+        }
+        target.termination = 'interrupted'
+      }
       let results: CandidateSimulationResult[]
       try {
         results = yield {
@@ -287,25 +315,20 @@ export function* highQualitySearchSteps(input: SearchInput): Generator<Candidate
             if (isQualifiedCandidateSimulation(summary) && cache.key(row.job) === row.key &&
                 (preview === undefined || candidateScoreImproves(summary.simScore, preview))) {
               preview = summary.simScore
-              input.onIncumbent?.(structuredClone({ workspace: row.job.workspace, generatedBackup: row.job.generatedBackup,
-                evidence: summary, summary: { ...stats, selectedId: row.id, accepted: stats.accepted + 1,
-                  qualityRepaired: !startQualified, gain: startQualified ? summary.simScore - evidence.simScore : null } }))
+              if (input.onIncumbent) {
+                const partial = { ...stats, selectedId: row.id, candidates: stats.candidates.slice(),
+                  chargeOrders: stats.chargeOrders && { ...stats.chargeOrders },
+                  qualityRepaired: !startQualified, gain: startQualified ? summary.simScore - evidence.simScore : null }
+                accountPartial(partial, false)
+                input.onIncumbent(structuredClone({ workspace: row.job.workspace, generatedBackup: row.job.generatedBackup,
+                  evidence: summary, summary: partial }))
+              }
             }
             input.onProgress?.(stats.simulations - size + completed.size, limit, preview)
           },
         }
       } catch {
-        // Retain completed jobs even if another worker in the batch failed.
-        for (const [i, { row, neuralPick }] of batch.entries()) {
-          const summary = completed.get(i)
-          if (summary) accept(row, summary, false, neuralPick)
-          else {
-            stats.simulations--
-            if (neuralPick) stats.neuralPicks--
-            if (row.family === 'backup') stats.backupSimulations--
-          }
-        }
-        stats.termination = 'interrupted'
+        accountPartial(stats, true)
         return snapshot()
       }
       // A parallel batch may finish in any order. Stable input order breaks ties.

@@ -39,7 +39,11 @@ Windows 程序与发布信息见 [v1.1.3 发布页](https://github.com/Panda-Pan
 - 「神经网络辅助排序（实验）」默认关闭。小型全连接网络由 20 个输入、8 个双曲正切隐层单元和 1 个排序输出组成。对照同一起点，输入涵盖主替产出差、初始心情耗速、床位、充能优先级、全站联动等。预测只影响一部分主班提案的验证先后，保留规则探索、顺序枚举与副表机会。投影或网络评分不可用时仍可按原顺序比较。推理不联网，用户数据不进入训练集。
 - 只采纳同次仿真报告与日均得分一致、工休及收益合格的改进。无合格起点时允许改用分数更低的合格结果，单独记录为质量修复。预算内无合格结果时保留质量提示。结束优化可以保留已验证方案。任务进行中若修改排班、权重或有效库存，旧任务及快照失效。
 
-对于起点中由系统生成、未锁定且没有跨表依赖的单个菲亚槽，若含 2–4 个不同的有效工作目标，会在预算允许时比较固定名单的所有顺序。仅在每种顺序都已完成仿真时报告该集合内的最高合格分。改变成员、其他工位、种子或采样长度都会改变比较范围。整体搜索仍是有预算的启发式搜索，`phases.highQuality.globalOptimumProven` 始终为 `false`。
+若初始主表未通过工休检查，高优搜索会先尝试修复。它会根据仿真末期推迟休息的组员和普通疲劳名单，调整自动生成的菲亚目标，保留组内参与轮休的加工站与训练室干员。当报告不能确认佩佩跑单的无人机收益时，也会尝试从自动跑单名单中撤下佩佩。修复与提分共用次数预算，既有锁定、用户无人机目标和质量检查依然生效。已有副表时不套用这类纯主表修复。
+
+自动构造主班和普通替补时，按 Mower 的专岗名单排除但书、龙舌兰、佩佩与可露希尔，避免把跑单专岗计为普通替补。计算器的额外理想跑单人选 U-Official 只在贸易站适用。用户导入、手工设置和维护期间的原生行为另行处理。
+
+对于起点中由系统生成、未锁定且没有跨表依赖的单个菲亚槽，若含 2–4 个不同的有效工作目标，会在预算允许时比较固定名单的所有顺序。仅在每种顺序都已完成仿真时报告该集合内的最高合格分。三个目标有 6 种顺序，四个目标有 24 种。搜索还要尝试其他工位，默认 24 次预算并不保证比较完四人名单，可将额外预算提高到 48 次并留足时间。改变成员、其他工位、种子或采样长度都会改变比较范围。整体搜索仍是有预算的启发式搜索，`phases.highQuality.globalOptimumProven` 始终为 `false`。
 
 ### 复现排序实验
 
@@ -48,8 +52,11 @@ Windows 程序与发布信息见 [v1.1.3 发布页](https://github.com/Panda-Pan
 ```powershell
 node --import tsx scripts/collect-roster-ranker.ts artifacts/ranker-training 100 96
 node --import tsx scripts/train-roster-ranker.ts artifacts/ranker-training artifacts/roster-ranker-new.json
-node --import tsx scripts/evaluate-roster-ranker.ts artifacts/ranker-holdout 300 24 6
+node --import tsx scripts/evaluate-roster-ranker.ts artifacts/ranker-holdout-6 400 24 6
+node --import tsx scripts/evaluate-roster-ranker.ts artifacts/ranker-holdout-24 400 24 24
 ```
+
+内置模型使用编号 100–195 的 96 组样本，共 1,834 份候选，其中 1,460 份合格，构成 14,181 对训练偏好。上面的验证使用编号 400–423 的另外 24 组样本。合成样本的覆盖有限，启用排序可能错过原顺序下的高分解。
 
 [训练脚本](../scripts/train-roster-ranker.ts) 只写新文件。[对照脚本](../scripts/evaluate-roster-ranker.ts) 直接运行源码中已装入的权重，拒绝与该模型训练编号重叠的请求。用相同的额外次数预算交错执行开关模型的正式搜索，两边均合格才计入产出胜负。仅一侧合格和两侧均不合格分别报告。多线程墙钟时间另用下文的基准工具验证。
 

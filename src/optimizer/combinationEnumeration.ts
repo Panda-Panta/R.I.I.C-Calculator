@@ -5,7 +5,7 @@ import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifier
 import { ATOMIC_UNITS, type AtomicMember, type AtomicUnit } from './riicAtomicUnits'
 import { availableCoreVariants, availableOptionalMembers, facilityCapacity, physicalBackupOperatorIds, type CombinationPlacement, type CombinationVariant } from './combinationModel'
 import { isProductionSingletonCandidate } from './productionSingletons'
-import { isShiftRunOperator } from '../scheduler/scheduleAdapter'
+import { isMowerRunOrderOperator } from '../domain/shiftRunPolicy'
 import { createPresencePlacementPlanner, type PresencePlacementStats } from './presencePlacementPlanner'
 
 function subsets<T>(items: readonly T[], maximum = items.length): T[][] {
@@ -274,7 +274,7 @@ export function enumerateCombinationVariants(base: RosterWorkspace, inventory: O
               fillers = []
               for (let i = 0; i < ops.length; i++) {
                 const operator = ops[i]!
-                if (operator.name === '空' || isShiftRunOperator(operator.charId)) continue
+                if (operator.name === '空' || isMowerRunOrderOperator(operator.charId)) continue
                 if (isProductionSingletonCandidate(base, target.roomId, operator.skills)) {
                   fillers.push({ name: operator.name, roomType: atom.preferredFacilityType })
                 }

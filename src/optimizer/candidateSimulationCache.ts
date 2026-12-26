@@ -10,7 +10,7 @@ export class CandidateSimulationCache {
     // Only the outer, named job envelope is normalized here.
     return JSON.stringify([job.workspace, job.options, job.assumptions, Boolean(job.incomeComparison),
       job.generatedBackup === undefined ? null : { generatedBackup: job.generatedBackup },
-      job.retainedBackupPlans ?? null])
+      job.retainedBackupPlans ?? null, Boolean(job.collectRecoveryHints)])
   }
 
   remember(key: string, result: CandidateSimulationResult): void {

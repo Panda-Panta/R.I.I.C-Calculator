@@ -472,6 +472,7 @@ function* smartRosterSteps(
     workspace,
     ...(generatedBackup ? { generatedBackup } : {}),
     ...(retained ? { retainedBackupPlans: retained } : {}),
+    ...(high && !retained && !generatedBackup ? { collectRecoveryHints: true } : {}),
     options: {
       warmupHours: options.simulationWarmupHours ?? 24,
       sampleHours: options.simulationSampleHours ?? 72,

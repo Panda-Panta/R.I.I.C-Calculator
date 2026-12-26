@@ -9,10 +9,29 @@ import type { useRosterWorkbenchStore } from '../store'
 
 type VerifiedRosterSnapshot = SmartRosterResult & { score: number }
 const INVENTORY_STORAGE_KEY = 'arcinc-operator-inventory-v1'
+const UNCONFIRMED_QUALITY = 'MAIN_ROSTER_QUALITY_UNCONFIRMED'
+
+function draftQualityWarning(report: SmartRosterResult): string | null {
+  const warnings = report.diagnostics.filter(d => d.code === UNCONFIRMED_QUALITY)
+  if (!warnings.length) return null
+  const reasons = new Set<string>()
+  for (const warning of warnings) {
+    const details = warning.message.replace(/^排班已完成演算，工休及收益质量仍待确认：/, '')
+    for (const phrase of details.split('；')) {
+      const reason = phrase.trim().replace(/。$/, '')
+      if (reason.includes('insufficient available candidates or beds')) reasons.add('可用替补或床位不足')
+      else if (reason) reasons.add(reason)
+    }
+  }
+  if (reasons.has('存在普通干员疲劳占岗')) reasons.delete('存在疲劳占岗')
+  const summary = [...reasons].slice(0, 3).join('、') || '缺少同次仿真的质量证据'
+  return `工休及收益质量待确认，${summary}${reasons.size > 3 ? '等' : ''}。`
+}
 
 function isVerifiedIncumbent(report: SmartRosterResult | null | undefined): report is VerifiedRosterSnapshot {
   return report?.status === 'draft' && !!report.workspace && typeof report.score === 'number' && Number.isFinite(report.score) &&
-    !!report.calculationReport?.summary && Number.isFinite(report.calculationReport.summary.totalScore82)
+    !!report.calculationReport?.summary && Number.isFinite(report.calculationReport.summary.totalScore82) &&
+    !report.diagnostics.some(d => d.code === UNCONFIRMED_QUALITY)
 }
 
 /** Owns generation options, worker fallback, progress and adoption of verified rosters. */
@@ -227,9 +246,25 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
         } else if (comparison && comparison.termination !== 'invalid-budget') {
           comparisonNote = jointBackup ? '本次联合主副表比较未发现更高产出。' : '本次额外比较未发现更高产出。'
         }
-        replaceStatusMessage.value = comparisonWarning
-          ? `${comparisonWarning} 当前保留排班${scoreStr}。`
-          : `一键排班成功！已保留当前建筑与已配置干员，并采用完整仿真确认的排班${scoreStr}。${optimizationNote}${comparisonNote}`
+        const qualityWarning = draftQualityWarning(report)
+        if (qualityWarning) {
+          const high = report.phases.highQuality
+          let searchNote = ''
+          if (high) {
+            searchNote = `高优搜索额外仿真 ${high.simulations}/${high.budget} 次`
+            if (high.neuralPicks) searchNote += `，神经网络优先安排 ${high.neuralPicks} 次`
+            if (high.backupSimulations) searchNote += `，含 ${high.backupSimulations} 次条件副表比较`
+            if (high.termination === 'interrupted') searchNote += '，比较中断'
+            if (high.termination === 'time-budget') searchNote += '，已到时间预算'
+            if (high.termination === 'invalid-budget') searchNote += '，预算无效'
+            searchNote += '。'
+          }
+          replaceStatusMessage.value = `已保留排班草案${scoreStr}。${qualityWarning}${searchNote}`
+        } else {
+          replaceStatusMessage.value = comparisonWarning
+            ? `${comparisonWarning} 当前保留排班${scoreStr}。`
+            : `一键排班成功！已保留当前建筑与已配置干员，并采用完整仿真确认的排班${scoreStr}。${optimizationNote}${comparisonNote}`
+        }
         simSettings.value.droneTarget = runOptions.droneTarget
         simSettings.value.droneRoomId = runOptions.droneRoomId
         simSettings.value.droneTradingRoomId = runOptions.droneTarget === 'trading' ? runOptions.droneRoomId : ''
@@ -239,10 +274,11 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
         simulationReport.value = null
         timelineData.value = null
         calculationError.value = null
+        const outputLabel = qualityWarning ? '当前显示排班草案的仿真产出，质量待确认' : '当前显示本次排班验证产出'
         calculationStatus.value = report.calculationReport
           ? runOptions.fastScreening
-            ? `当前显示本次排班验证产出（高速粗排筛选，预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按精确时钟完整仿真计算并生成时间轴。`
-            : `当前显示本次排班验证产出（预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按收益设置独立计算并生成时间轴。`
+            ? `${outputLabel}（高速粗排筛选，预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按精确时钟完整仿真计算并生成时间轴。`
+            : `${outputLabel}（预热 ${runOptions.simulationWarmupHours} 小时，采样 ${runOptions.simulationSampleHours} 小时）。点击「计算产出」可按收益设置独立计算并生成时间轴。`
           : '排班已生成。点击「计算产出」可按收益设置计算产出并生成时间轴。'
       } else {
         const msgs = report.diagnostics.map(d => d.message).join('；')

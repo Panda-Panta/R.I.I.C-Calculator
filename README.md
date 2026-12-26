@@ -6,6 +6,8 @@
 
 这两个选项默认关闭。中途可选择「结束优化并保留当前方案」。搜索不保证全局最优，适用范围和复现方法见[高优搜索说明](docs/automatic-roster-search.md#高优搜索与本地神经网络排序)。
 
+上述功能需使用包含本次更新的源码或对应的 [Windows 预发布包](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases)。旧版 v1.1.3 尚无这两个开关。
+
 ## v1.1.3：高产主班与快速自动排班
 
 Windows 下载：[v1.1.3 发布页](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases/tag/v1.1.3)。下载并解压便携包后运行包内桌面程序；源码运行方式见下文。发布资产、源码合并与安装状态以发布页及[当前计划](UPDATE_PLAN.md)记录为准。

@@ -4,7 +4,8 @@ import { configureRunOrder } from './configureRunOrder'
 import { MOWER_ROOM_IDS, type MowerCompatibilityEnvelope, type MowerFacility, type MowerMainConf, type MowerRoomId, type MowerSlot, type RosterWorkspace } from '../domain/roster'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
 import { compileOperatorInventory, type OperatorInventory, type OwnedOperatorInput } from '../domain/operatorInventory'
-import { isOrdinaryReplacementCandidate, isShiftRunOperator } from '../scheduler/scheduleAdapter'
+import { isMowerRunOrderOperator } from '../domain/shiftRunPolicy'
+import { isOrdinaryReplacementCandidate } from '../scheduler/scheduleAdapter'
 import { ATOMIC_UNITS, type AtomicMember, type AtomicUnit, type AtomicUnitConfPolicy } from './riicAtomicUnits'
 import { assignBackups, operatorsForSkillRoom, validatePhysicalRoster } from './rosterDraft'
 import { applySmartDormitoryPolicy } from '../scheduler/smartDormitoryPolicy'
@@ -350,12 +351,10 @@ function finishSkeleton(
     const room = facilities[roomId]
     const skillType = skillTypes[room.type]
     const sourceOps = skillType ? operatorsForSkillRoom(inventory, skillType) : []
-    const isTrading = room.type === 'trading'
     const out: string[] = []
     for (let i = 0; i < sourceOps.length; i++) {
       const o = sourceOps[i]!
-      if (reservedSet.has(o.charId) || isShiftRunOperator(o.charId) || o.name === '菲亚梅塔') continue
-      if (isTrading && o.name === '佩佩') continue
+      if (reservedSet.has(o.charId) || isMowerRunOrderOperator(o.charId) || o.name === '菲亚梅塔') continue
       out.push(o.charId)
     }
     return out
