@@ -11,7 +11,6 @@ import {MowerShiftPreviewError} from './mowerNativeErrors'
 import {preserveMowerBackupReplacements} from './mowerBackupReplacements'
 import {completeMowerDepartedRecovery,MowerBackupRecoveryBlocked} from './mowerBackupDepartureRecovery'
 import {mowerDormTaskReservations} from './mowerAlphaCandidates'
-import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {captureMowerBackupRefreshRules,inheritMowerBackupRefreshRules} from './mowerBackupRefresh'
 import { effectiveMowerDormOrder } from '../domain/mowerDormOrder'
 import {mowerPlanEntries} from './mowerPlanOrder'
@@ -345,7 +344,7 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
       const pending=pendingTasks??getMowerSourceRuntime(state).queue.tasks.filter(task=>task!==getMowerSourceRuntime(state).activeTask)
       const departing=new Set(plans.flatMap((p,i)=>original[i]||!conditions[i]?[]:Object.entries(p.task).flatMap(([room,row])=>room.startsWith('dorm')?[]:row.flatMap((name,index)=>{
         const owner=next.operators[next.plan[room]?.[index]??'']
-        return owner&&!protectedTraining.has(owner.name)&&!isTradeRunOrderOperator(name)&&next.replacementCandidates(owner).includes(name)&&transition[room]?.[index]===name?[owner.name]:[]
+        return owner&&!protectedTraining.has(owner.name)&&!next.isRunOrderReplacement(name)&&next.replacementCandidates(owner).includes(name)&&transition[room]?.[index]===name?[owner.name]:[]
       }))))
       // Native admission checks the transition alone, before the caller's intent
       // can appear to free a future bed and before replacement preservation.

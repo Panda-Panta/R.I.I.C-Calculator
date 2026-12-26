@@ -63,7 +63,9 @@ export class CandidateSimulationPool {
       onComplete?.(result, index)
       return result
     })
-    if (this.serialOnly || count === 1 || (!options.createWorker && typeof Worker === 'undefined')) return serial()
+    // A single follow-up can reuse an initialized engine. A lone first job
+    // still runs here without paying for another worker.
+    if (this.serialOnly || (count === 1 && !this.workers.length) || (!options.createWorker && typeof Worker === 'undefined')) return serial()
     try {
       // Construct the entire pool before dispatch so startup fallback runs each job only once.
       for (let i = this.workers.length; i < count; i++) this.workers.push(options.createWorker

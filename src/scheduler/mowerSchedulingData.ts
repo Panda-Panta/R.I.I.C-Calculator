@@ -2,7 +2,7 @@ import type {BackupGroupState} from './backupGroups'
 import {mowerNormalRestGroups} from '../domain/mowerRosterRules'
 import {mowerDormCandidateMood} from './mowerDormMood'
 import type {MowerBackupGroupTask} from '../domain/mowerBackupGroupTasks'
-import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
+import {isMowerRunOrderOperator,isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {mowerRestingBindingGroups,mowerSharedReplacements,mowerSameGroupPrimaryReplacement} from './mowerSharedGroups'
 // Decision state for the pinned Mower port. Reservations do not imply physical occupancy.
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88 (MIT, Copyright 2021 Nano).
@@ -880,6 +880,12 @@ export class MowerSchedulingData implements MowerOperatorOwner {
  }
  restMoodComplete(name:string):boolean {const op=this.operators[name],mood=mowerDormCandidateMood(this,name);return !!op&&op.restMoodLimit&&mood!==undefined&&(mood>=op.upperLimit||this.alpha&&!op.currentRoom&&op.restMoodReleaseLimit===op.upperLimit)}
  freeRoomExcluded(name:string):boolean {const op=this.operators[name];return this.alpha&&this.isFreeRoomExcludedName(name)&&!!op&&!op.workaholic&&!this.isFreeBlacklisted(name)&&!this.restMoodComplete(name)}
+ // The four Mower runners never count toward ordinary relief. An observed
+ // U-Official counts unless reserved by the effective trade plan.
+ isRunOrderReplacement(name:string):boolean {
+  const op=this.operators[name],native=op?.nativeName??name
+  return isTradeRunOrderOperator(native)&&(!op||this.excludedCandidates.has(name)||isMowerRunOrderOperator(native))
+ }
  replacementExhausted(name:string,owner?:MowerOperatorState):boolean{
   const op=this.operators[name]
   if(op?.workaholic||owner?.room.startsWith('dorm'))return false
@@ -888,7 +894,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    let ordinaryCount=0,firstOrdinary=''
    for(let i=0;i<candidates.length;i++){
     const c=candidates[i]!
-    if(c!=='Free'&&!isTradeRunOrderOperator(c)){
+    if(c!=='Free'&&!this.isRunOrderReplacement(c)){
      if(ordinaryCount===0){firstOrdinary=c;ordinaryCount=1}
      else if(c!==firstOrdinary){ordinaryCount=2;break}
     }

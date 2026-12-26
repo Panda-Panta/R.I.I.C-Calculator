@@ -1,4 +1,3 @@
-import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {MowerShiftPreviewError} from './mowerNativeErrors'
 import {mowerDormCandidateMood,mowerDormTaskReservations} from './mowerAlphaCandidates'
 import {alphaPosition} from './mowerAlphaDorm'
@@ -43,7 +42,7 @@ const replacements=(data:MowerSchedulingData,op:MowerOperatorState)=>op.multiGro
 export function mowerCoveredRecoveryPending(data:MowerSchedulingData,op:MowerOperatorState):boolean {
  if(!data.alpha||!op.isHigh()||op.workaholic||op.room.startsWith('dorm')||op.currentRoom&&!op.isResting()||!op.group||!data.groupIsResting(op.group)||hasRestingMood(op,data.nowMicros)&&restingMood(op,data.nowMicros)>=op.upperLimit||data.restMoodComplete(op.name))return false
  const cover=data.currentOperator(op.room,op.index)
- return !!cover&&!isTradeRunOrderOperator(cover.name)&&replacements(data,op).includes(cover.name)&&!data.excludedCandidates.has(cover.name)&&data.backupExplicitTasks.some(plan=>plan[op.room]?.[op.index]===cover.name&&!Object.entries(plan).some(([room,row])=>!room.startsWith('dorm')&&row.includes(op.name)))
+ return !!cover&&!data.isRunOrderReplacement(cover.name)&&replacements(data,op).includes(cover.name)&&!data.excludedCandidates.has(cover.name)&&data.backupExplicitTasks.some(plan=>plan[op.room]?.[op.index]===cover.name&&!Object.entries(plan).some(([room,row])=>!room.startsWith('dorm')&&row.includes(op.name)))
 }
 
 /** Complete only concrete primary-to-cover departures; transfers and untouched group members retain their own intent. */
@@ -54,7 +53,7 @@ export function completeMowerBackupDepartureRecovery(data:MowerSchedulingData,pl
   const [room,indexText]=slot.split('\0'),index=Number(indexText)
   if(!room||room.startsWith('dorm'))continue
   const primary=data.operators[data.plan[room]?.[index]??''],target=plan[room]?.[index],next=primary&&projected.operators[primary.name]
-  if(!primary||!primary.isHigh()||primary.workaholic||primary.room!==room||primary.index!==index||!target||isTradeRunOrderOperator(target)||!replacements(projected,next??primary).includes(target)||!next||next.currentRoom||projected.restMoodComplete(primary.name))continue
+  if(!primary||!primary.isHigh()||primary.workaholic||primary.room!==room||primary.index!==index||!target||data.isRunOrderReplacement(target)||!replacements(projected,next??primary).includes(target)||!next||next.currentRoom||projected.restMoodComplete(primary.name))continue
   if(primary.currentRoom===room&&primary.currentIndex===index||mowerCoveredRecoveryPending(data,primary))required.add(primary.name)
  }
  if(repairIdle)for(const op of Object.values(data.operators))if(!op.currentRoom&&mowerCoveredRecoveryPending(data,op)&&!projected.operators[op.name]!.currentRoom)required.add(op.name)

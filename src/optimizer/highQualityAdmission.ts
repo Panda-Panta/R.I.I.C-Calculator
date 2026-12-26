@@ -1,4 +1,5 @@
 import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
+import { facilityCapacity } from '../domain/facilities'
 import { addsPhysicalMowerRunner, isTradeRunOrderOperator } from '../domain/shiftRunPolicy'
 import type { OperatorInventory } from '../domain/operatorInventory'
 import type { RosterWorkspace } from '../domain/roster'
@@ -26,10 +27,17 @@ export function highQualityLockBase(userBase: RosterWorkspace, anchor: RosterWor
   const result = structuredClone(userBase)
   const regular = (names: string[]) => names.filter(name => !isTradeRunOrderOperator(name))
   for (const room of Object.values(result.mainPlan.facilities)) {
+    const generated = anchor.mainPlan.facilities[room.roomId]
+    // Imported plans may omit trailing seats. Synthesis fills them up to the
+    // physical capacity, but its generated occupants must remain searchable.
+    const capacity = facilityCapacity(room.type, room.level)
+    if (generated?.slots.length === capacity) {
+      while (room.slots.length < capacity) room.slots.push({ occupant: { kind: 'empty' }, groupId: null, replacements: [] })
+    }
     if (room.type !== 'trading' || room.product !== 'money' || room.level === 0) continue
     for (const [index, slot] of room.slots.entries()) {
-      if (slot.occupant.kind !== 'operator') continue
-      const actual = anchor.mainPlan.facilities[room.roomId]?.slots[index]
+      if (slot.occupant.kind !== 'operator' && !slot.replacements.length) continue
+      const actual = generated?.slots[index]
       if (actual && equal(regular(slot.replacements), regular(actual.replacements))) {
         slot.replacements = [...actual.replacements]
       }

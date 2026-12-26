@@ -1,5 +1,4 @@
 // Mower alpha ab0a4e5 resting_correction.preserve_backup_replacements (MIT).
-import {isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {mowerMatchReplacements} from './mowerAlphaDorm'
 import {mowerRestingBindingGroups, mowerSameGroupPrimaryReplacement, mowerSharedReplacements} from './mowerSharedGroups'
 import type {MowerSchedulingData, MowerDormState} from './mowerSchedulingData'
@@ -37,7 +36,7 @@ export function preserveMowerBackupReplacements(data: MowerSchedulingData, plan:
       const cover = data.operators[candidate]
       if (!cover) continue
       if (cover.currentRoom === position[0] && cover.currentIndex === position[1] && !assigned.has(candidate)) { options[name]!.push(candidate); continue }
-      if (reserved.has(candidate) || owners.has(candidate) || isTradeRunOrderOperator(candidate) || data.excludedCandidates.has(candidate) || data.busyRestingNames.has(candidate)
+      if (reserved.has(candidate) || owners.has(candidate) || data.isRunOrderReplacement(candidate) || data.excludedCandidates.has(candidate) || data.busyRestingNames.has(candidate)
         || cover.isHigh() && (!mowerSameGroupPrimaryReplacement(data, owner, candidate) || cover.currentRoom === cover.room && cover.currentIndex === cover.index)
         || data.replacementExhausted(candidate,owner) || cover.restInFull && cover.isResting() && cover.currentMood(data.nowMicros) < cover.upperLimit) continue
       if (!movable.has(key(cover.currentRoom, cover.currentIndex)) && (data.dormReplacementForSlot(candidate, cover.currentRoom, cover.currentIndex) || cover.currentRoom && !cover.isResting())) continue

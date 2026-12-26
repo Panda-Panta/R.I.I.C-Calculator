@@ -141,6 +141,20 @@ function workspaceFingerprint(w: RosterWorkspace): string {
   return JSON.stringify(w)
 }
 
+/** Mower exports only the rooms recorded on import. Include newly staffed
+ * rooms before candidate deduplication, simulation and snapshot publication. */
+function includeNewlyStaffedRooms(base: RosterWorkspace, candidate: RosterWorkspace): void {
+  const present = candidate.compatibility.importedPresentRooms
+  if (!present) return
+  for (const room of Object.values(candidate.mainPlan.facilities)) {
+    if (room.level <= 0 || present.includes(room.roomId)) continue
+    const original = base.mainPlan.facilities[room.roomId]
+    if (room.slots.some((slot, index) => slot.occupant.kind === 'operator' && original.slots[index]?.occupant.kind !== 'operator')) {
+      present.push(room.roomId)
+    }
+  }
+}
+
 export function runSmartRoster(
   base: RosterWorkspace,
   entries: readonly OwnedOperatorInput[],
@@ -196,8 +210,10 @@ export async function runSmartRosterParallel(
   options: SmartRosterOptions,
   execute: CandidateBatchExecutor,
   onProgress?: (p: SmartRosterProgress) => void,
+  workerCapacity = 4,
 ): Promise<SmartRosterResult> {
-  const run = smartRosterSteps(base, entries, options, onProgress)
+  const width = Number.isFinite(workerCapacity) ? Math.max(1, Math.min(4, Math.floor(workerCapacity))) : 1
+  const run = smartRosterSteps(base, entries, options, onProgress, width)
   let step = run.next()
   while (!step.done) {
     const { jobs, onComplete, onProgress: onSimulationProgress } = step.value
@@ -223,6 +239,7 @@ function* smartRosterSteps(
   entries: readonly OwnedOperatorInput[],
   options: SmartRosterOptions = {},
   onProgress?: (p: SmartRosterProgress) => void,
+  batchSize = 1,
 ): Generator<CandidateSimulationBatch, SmartRosterResult, CandidateSimulationResult[]> {
   const high = options.enableHighQualitySearch ? options : undefined
   const retained = high && base.compatibility.backupPlans.length ? structuredClone(base.compatibility.backupPlans) : undefined
@@ -337,6 +354,7 @@ function* smartRosterSteps(
   for (let bIdx = 0; bIdx < molecularBranches.length; bIdx++) {
     const source = molecularBranches[bIdx]!
     const branch = { ...source, workspace: cloneWorkspace(source.workspace) }
+    includeNewlyStaffedRooms(base, branch.workspace)
     if (branch.workspace.compatibility.backupPlans.length) { result.diagnostics.push({ code: 'AUTOMATIC_BACKUP_PLANS_FORBIDDEN', message: '自动生成候选禁止携带副表' }); continue }
     const warmupPolicy = applyGeneratedWarmupPolicy(branch.workspace, inventory)
     if (!warmupPolicy.valid) {
@@ -774,7 +792,7 @@ function* smartRosterSteps(
     const joint = yield* jointBackupSearchSteps({
       primaryCandidates: [{ id: 'verified-plain', workspace: finalWorkspace }, ...uniqueCandidates],
       entries, inventory, baseline: { workspace: finalWorkspace, score: finalScore, summary: cache.get(simulationJob(cloneWorkspace(finalWorkspace))) },
-      lockedPositions, lockedOperators, cache, makeJob: simulationJob, maxCandidates: 4,
+      lockedPositions, lockedOperators, cache, makeJob: simulationJob, maxCandidates: 4, batchSize,
       maxSimulations: options.optimizationMaxSimulations, timeBudgetMs: options.optimizationTimeBudgetMs,
       onProgress: (completed, total, bestScore) => onProgress?.({ phase: 'searching', phaseProgress: completed / Math.max(1, total),
         currentTrial: completed, totalTrials: total, bestScore, label: `条件副表联合比较：已完成 ${completed}/${total}，按实际工休与产出保留完整方案…` }),
@@ -795,7 +813,7 @@ function* smartRosterSteps(
           phases: { ...structuredClone(result.phases), jointBackup: phase(incumbent) },
         }
         onProgress({ phase: 'searching', phaseProgress: 0, bestScore: snapshot.score ?? undefined,
-          label: '完整排班已就绪，正在预算内逐份比较条件副表。', incumbent: snapshot })
+          label: '完整排班已就绪，正在预算内比较条件副表。', incumbent: snapshot })
       },
     })
     finalWorkspace = joint.workspace; finalScore = joint.score; finalGeneratedBackup = joint.generatedBackup

@@ -5,7 +5,7 @@ import type { CalculationReport } from '../domain/types'
 import { CandidateSimulationCache } from './candidateSimulationCache'
 import * as generator from './jointBackupGenerator'
 import * as observers from './jointBackupObservers'
-import { jointBackupSearchSteps } from './jointBackupSearch'
+import { jointBackupSearchSteps, type JointBackupSearchResult } from './jointBackupSearch'
 import type { CandidateSimulationJob, CandidateSimulationResult } from './candidateSimulation'
 import type { GeneratedBackupDescriptor } from './generatedBackupTypes'
 
@@ -47,6 +47,12 @@ function setup() {
 }
 
 type Request = Parameters<typeof jointBackupSearchSteps>[0]
+function startBatch(request: Request) {
+  const run = jointBackupSearchSteps({ batchSize: 4, ...request })
+  const step = run.next()
+  if (step.done) throw new Error('expected a simulation batch')
+  return { run, batch: step.value }
+}
 function drain(request: Request, evaluate: (job: CandidateSimulationJob, index: number) => CandidateSimulationResult = () => summary(90)) {
   const run = jointBackupSearchSteps(request), jobs: CandidateSimulationJob[] = []
   let step = run.next()
@@ -137,6 +143,102 @@ describe('joint backup search quality boundary', () => {
   })
 })
 
+describe('joint backup parallel batches', () => {
+  it('publishes a verified result immediately and resolves reverse-order ties in proposal order', () => {
+    const fixture = setup(), snapshots: string[] = [], progress: number[] = []
+    const { run, batch } = startBatch({ ...fixture.request,
+      onIncumbent: value => snapshots.push(value.selectedCandidateId ?? 'plain'),
+      onProgress: completed => progress.push(completed),
+    })
+    expect(batch.jobs.map(job => job.workspace.name)).toEqual(['joint-0', 'joint-1', 'joint-2'])
+    const results = [summary(120), summary(110), summary(120)]
+    batch.onComplete(results[2]!, 2)
+    expect(snapshots).toEqual(['plain', 'joint-2'])
+    expect(fixture.cache.get(batch.jobs[2]!)?.simScore).toBe(120)
+    batch.onComplete(results[1]!, 1)
+    batch.onComplete(results[0]!, 0)
+    const done = run.next(results)
+    if (!done.done) throw new Error('unexpected second batch')
+    expect(done.value).toMatchObject({ selectedCandidateId: 'joint-0', score: 120, simulations: 3, evaluatedCandidates: 3, acceptedCandidates: 3 })
+    expect(done.value.candidates.map(c => c.id)).toEqual(['joint-0', 'joint-1', 'joint-2'])
+    expect(snapshots.at(-1)).toBe('joint-0')
+    expect(progress).toEqual([1, 2, 3])
+  })
+
+  it.each(['throw', 'short'])('retains indexed completions on a %s batch without replaying or guessing missing slots', failure => {
+    const fixture = setup()
+    const { run, batch } = startBatch(fixture.request)
+    batch.onComplete(summary(130), 2)
+    batch.onComplete(summary(9999, { completed: false }), 1)
+    const done = failure === 'throw' ? run.throw(new Error('worker stopped')) : run.next([summary(130)])
+    if (!done.done) throw new Error('unexpected retry')
+    expect(done.value).toMatchObject({ score: 130, selectedCandidateId: 'joint-2', simulations: 3, evaluatedCandidates: 2, acceptedCandidates: 1 })
+    expect(done.value.candidates.map(c => c.score)).toEqual([null, null, 130])
+    expect(done.value.diagnostics.some(issue => issue.code === 'JOINT_BACKUP_EVALUATION_FAILED')).toBe(true)
+    batch.onComplete(summary(200), 0)
+    expect(fixture.cache.get(batch.jobs[0]!)).toBeUndefined()
+    expect(fixture.cache.get(batch.jobs[1]!)).toBeUndefined()
+    expect(fixture.cache.get(batch.jobs[2]!)?.simScore).toBe(130)
+  })
+
+  it('uses remaining budget for uncached jobs and preserves mixed rejection and cache order', () => {
+    const fixture = setup(), cached = fixture.makeJob(fixture.candidates[1]!.workspace, fixture.descriptor)
+    fixture.cache.remember(fixture.cache.key(cached), summary(120))
+    const { run, batch } = startBatch({ ...fixture.request, maxSimulations: 1 })
+    expect(batch.jobs.map(job => job.workspace.name)).toEqual(['joint-0'])
+    const done = run.next([summary(120)])
+    if (!done.done) throw new Error('unexpected second batch')
+    expect(done.value).toMatchObject({ selectedCandidateId: 'joint-0', simulations: 1, cacheHits: 1, evaluatedCandidates: 2, termination: 'simulation-budget' })
+    expect(done.value.candidates.map(c => [c.id, c.fromCache, c.score])).toEqual([
+      ['joint-0', false, 120], ['joint-1', true, 120], ['joint-2', false, null],
+    ])
+  })
+
+  it('finishes a dispatched batch past the deadline but never dispatches its successor', () => {
+    let now = 0
+    const { run, batch } = startBatch({ ...setup().request, batchSize: 2, now: () => now, timeBudgetMs: 5 })
+    expect(batch.jobs).toHaveLength(2)
+    now = 6
+    const done = run.next([summary(110), summary(130)])
+    if (!done.done) throw new Error('unexpected second batch')
+    expect(done.value).toMatchObject({ score: 130, simulations: 2, evaluatedCandidates: 2, termination: 'time-budget' })
+  })
+
+  it('does not charge a reserved job if time expires during batch preparation', () => {
+    const fixture = setup()
+    let elapsed = 0
+    const { result, jobs } = drain({ ...fixture.request, batchSize: 4, maxSimulations: 1, timeBudgetMs: 5, now: () => elapsed,
+      makeJob: (workspace, descriptor) => { elapsed = 6; return fixture.makeJob(workspace, descriptor) },
+    })
+    expect(jobs).toHaveLength(0)
+    expect(result).toMatchObject({ termination: 'time-budget', simulations: 0, evaluatedCandidates: 0 })
+  })
+
+  it('retains the last complete UI snapshot on cancellation and ignores late callbacks', () => {
+    const fixture = setup(), snapshots: JointBackupSearchResult[] = []
+    const { run, batch } = startBatch({ ...fixture.request, onIncumbent: value => snapshots.push(value) })
+    batch.onComplete(summary(130), 1)
+    const saved = snapshots.at(-1)!
+    run.return(saved)
+    batch.onComplete(summary(150), 0)
+    expect(snapshots.at(-1)).toBe(saved)
+    expect(saved).toMatchObject({ selectedCandidateId: 'joint-1', simulations: 3, evaluatedCandidates: 1, score: 130 })
+    expect(fixture.cache.get(batch.jobs[0]!)).toBeUndefined()
+  })
+
+  it('excludes duplicates and mutated jobs while keeping other indexed results', () => {
+    const fixture = setup()
+    fixture.candidates[1]!.workspace = structuredClone(fixture.candidates[0]!.workspace)
+    const { run, batch } = startBatch(fixture.request)
+    expect(batch.jobs.map(job => job.workspace.name)).toEqual(['joint-0', 'joint-2'])
+    batch.jobs[0]!.workspace.name = 'mutated'
+    const done = run.next([summary(9999), summary(110)])
+    if (!done.done) throw new Error('unexpected second batch')
+    expect(done.value).toMatchObject({ selectedCandidateId: 'joint-2', simulations: 2, evaluatedCandidates: 1 })
+    expect(done.value.candidates.map(c => c.score)).toEqual([null, null, 110])
+  })
+})
+
 describe('joint backup search budgets and snapshots', () => {
   it('honors a zero proposal budget without generating or evaluating a proposal', () => {
     const fixture = setup(), { result, jobs } = drain({ ...fixture.request, maxCandidates: 0 })
@@ -147,6 +249,7 @@ describe('joint backup search budgets and snapshots', () => {
 
   it.each([
     { maxSimulations: Number.NaN }, { maxSimulations: -1 }, { timeBudgetMs: Number.POSITIVE_INFINITY }, { timeBudgetMs: -1 },
+    { batchSize: 0 }, { batchSize: 1.5 }, { batchSize: 5 },
   ])('rejects invalid budgets without running F: %j', budget => {
     const fixture = setup(), { result, jobs } = drain({ ...fixture.request, ...budget })
     expect(jobs).toEqual([])

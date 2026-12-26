@@ -3151,17 +3151,6 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        if(dormSigMode<1)dormSigMode=1
       }
      }
-     if(
-      !isTemporalRoom&&
-      (depMask&EVAL_DEP_CROSS)===0&&
-      slot.lastResult!==undefined&&
-      slot.controlKey===controlKey&&
-      ((depMask&EVAL_DEP_SCALAR)===0||slot.scalarKey===globalScalarKey)&&
-      ((depMask&EVAL_DEP_TOTTER)===0||slot.moodEffCode===moodEffCode)
-     ){
-      evaluations[room.id]=slot.lastResult
-      continue
-     }
      ownKey=slot.ownKey
     }else{
      ownKey=`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
@@ -3181,11 +3170,26 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       slot={roomRef:room,activeBits,sessRev:sessionRevision,ownKey,depMask,isTemporalRoom,hasJaye,controlKey:'',scalarKey:'',moodEffCode:-1,lastResult:undefined}
       roomFastEvalSlots[i]=slot
      }else{
+      // Another room may have started a new shift. Recheck this room's
+      // temporal membership and dependencies above before retaining its result.
+      if(slot.roomRef!==room||slot.activeBits!==activeBits||slot.ownKey!==ownKey||
+       slot.depMask!==depMask||slot.isTemporalRoom||isTemporalRoom||slot.hasJaye!==hasJaye)slot.lastResult=undefined
       slot.roomRef=room;slot.activeBits=activeBits;slot.sessRev=sessionRevision;slot.ownKey=ownKey
-      slot.depMask=depMask;slot.isTemporalRoom=isTemporalRoom;slot.hasJaye=hasJaye;slot.lastResult=undefined
+      slot.depMask=depMask;slot.isTemporalRoom=isTemporalRoom;slot.hasJaye=hasJaye
      }
     }
     const canCache=(depMask&EVAL_DEP_CROSS)===0
+    if(
+     !isTemporalRoom&&
+     canCache&&
+     slot.lastResult!==undefined&&
+     slot.controlKey===controlKey&&
+     ((depMask&EVAL_DEP_SCALAR)===0||slot.scalarKey===globalScalarKey)&&
+     ((depMask&EVAL_DEP_TOTTER)===0||slot.moodEffCode===moodEffCode)
+    ){
+     evaluations[room.id]=slot.lastResult
+     continue
+    }
     let roomCache:Map<string,RoomEvalCacheEntry>|undefined
     let cacheKey=''
     let prev:RoomEvalCacheEntry|undefined

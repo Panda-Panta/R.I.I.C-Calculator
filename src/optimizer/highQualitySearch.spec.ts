@@ -4,9 +4,10 @@ import { compileOperatorInventory, fullCatalogIdleInventory } from '../domain/op
 import type { RosterWorkspace } from '../domain/roster'
 import type { CalculationReport } from '../domain/types'
 import { createDefaultWorkspace } from '../workbench/defaults'
+import { exportMowerJson, importMowerJson } from '../workbench/compat/mowerJson'
 import { type CandidateSimulationJob, type CandidateSimulationResult, simulateCandidate } from './candidateSimulation'
 import { CandidateSimulationCache } from './candidateSimulationCache'
-import { createHighQualityAdmission } from './highQualityAdmission'
+import { createHighQualityAdmission, highQualityLockBase } from './highQualityAdmission'
 import * as proposals from './highQualityProposals'
 import { highQualitySearchSteps, highQualityMessage, type HighQualityResult } from './highQualitySearch'
 import { enumerateChargeOrders } from './chargeOrderSearch'
@@ -148,6 +149,41 @@ describe('high-quality search', () => {
     expect(end.value).toMatchObject({ evidence: input.evidence, summary: { accepted: 0, gain: 0 } })
   })
 
+  it('pads only missing trailing positions at the physical capacity without importing generated locks', () => {
+    const { userBase, baseline: { workspace } } = setup()
+    const original = userBase.mainPlan.facilities.meeting
+    original.slots.length = 1
+    original.slots[0]!.occupant = { kind: 'operator', operatorId: '芬' }
+    const generated = workspace.mainPlan.facilities.meeting
+    generated.slots[1]!.occupant = { kind: 'operator', operatorId: '香草' }
+    const adjusted = highQualityLockBase(userBase, workspace).mainPlan.facilities.meeting
+    expect(adjusted.slots).toEqual([original.slots[0], { occupant: { kind: 'empty' }, groupId: null, replacements: [] }])
+    expect(original.slots).toHaveLength(1)
+    generated.slots.push(structuredClone(generated.slots[1]!))
+    expect(highQualityLockBase(userBase, workspace).mainPlan.facilities.meeting.slots).toEqual(original.slots)
+    generated.slots.length = 2
+    original.slots.push(...structuredClone(generated.slots))
+    expect(highQualityLockBase(userBase, workspace).mainPlan.facilities.meeting.slots).toEqual(original.slots)
+  })
+
+  it('keeps ordered regular relief on an imported trade slot even before its primary is assigned', () => {
+    const input = setup(), anchor = input.baseline.workspace
+    const original = input.userBase.mainPlan.facilities.room_3_1.slots[0]!
+    original.replacements = ['香草', '翎羽']
+    const assigned = anchor.mainPlan.facilities.room_3_1.slots[0]!
+    assigned.occupant = { kind: 'operator', operatorId: '芬' }
+    assigned.replacements = ['可露希尔', ...original.replacements]
+    const normalized = highQualityLockBase(input.userBase, anchor)
+    expect(normalized.mainPlan.facilities.room_3_1.slots[0]!.occupant.kind).toBe('empty')
+    expect(createHighQualityAdmission(anchor, { ...input, userBase: normalized })(input.baseline)).toBe(true)
+    for (const replacements of [['可露希尔', '翎羽', '香草'], ['可露希尔', '翎羽']]) {
+      assigned.replacements = replacements
+      const locks = highQualityLockBase(input.userBase, anchor)
+      expect(locks.mainPlan.facilities.room_3_1.slots[0]!.replacements).toEqual(original.replacements)
+      expect(createHighQualityAdmission(anchor, { ...input, userBase: locks })(input.baseline)).toBe(false)
+    }
+  })
+
   it('keeps locks, inventory, building layout, policy and weights independent of ranking', () => {
     const input = setup(), original = input.baseline.workspace
     input.userBase.mainPlan.facilities.room_1_1.slots[0] = structuredClone(original.mainPlan.facilities.room_1_1.slots[0]!)
@@ -203,6 +239,41 @@ describe('local candidate ranking', () => {
     expect(report.phases.highQuality?.simulations).toBe(4)
     expect(report.phases.highQuality?.termination).toBe('simulation-budget')
     expect(slot.replacements).toEqual(['佩佩', '香草'])
+  }, 120000)
+
+  it('searches partial imports and exports newly staffed rooms from jobs, snapshots and the final draft', async () => {
+    const document = JSON.parse(exportMowerJson(createDefaultWorkspace()))
+    const plan = document[document.default]
+    delete plan.meeting
+    plan.room_3_1.plans[0].replacement = ['香草']
+    const base = importMowerJson(JSON.stringify(document))
+    const untouched = structuredClone(base)
+    expect(base.mainPlan.facilities.meeting.slots).toEqual([])
+    const jobs: RosterWorkspace[] = [], snapshots: RosterWorkspace[] = []
+    const result = await runSmartRosterParallel(base, entries, {
+      enableHighQualitySearch: true, enableNeuralRanking: true, highQualityMaxSimulations: 4,
+      simulationWarmupHours: 6, simulationSampleHours: 24, droneTarget: 'none', seed: 42,
+    }, async (batch, send) => batch.map((job, index) => {
+      jobs.push(structuredClone(job.workspace))
+      const done = summary(500 + jobs.length)
+      send(done, index)
+      return done
+    }), progress => {
+      if (progress.incumbent?.workspace) snapshots.push(progress.incumbent.workspace)
+    })
+    expect(result.status).toBe('draft')
+    expect(result.phases.highQuality?.simulations).toBe(4)
+    expect(snapshots.length).toBeGreaterThan(1)
+    for (const workspace of [...jobs, ...snapshots, result.workspace!]) {
+      const output = JSON.parse(exportMowerJson(workspace))
+      const native = output[output.default]
+      expect(native.room_3_1.plans[0].replacement).toEqual(['可露希尔', '香草'])
+      expect(native.meeting.plans).toHaveLength(2)
+      expect(importMowerJson(JSON.stringify(output)).mainPlan.facilities.meeting.slots).toEqual(workspace.mainPlan.facilities.meeting.slots)
+      expect(native.recycle).toBeUndefined()
+    }
+    expect(base).toEqual(untouched)
+    expect(JSON.parse(exportMowerJson(base))[document.default].meeting).toBeUndefined()
   }, 120000)
 
   it('recovers a completed first-stage result if its sibling fails before the next phase', async () => {

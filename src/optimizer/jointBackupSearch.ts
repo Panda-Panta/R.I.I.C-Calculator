@@ -17,7 +17,7 @@ export interface JointBackupSearchResult {
   generatedCandidates: number
   /** Completed comparisons, including exact cache hits and ineligible summaries. */
   evaluatedCandidates: number
-  /** Actual new full simulations; cache hits never spend this budget. */
+  /** New windows dispatched, including failed jobs. Cache hits never spend this budget. */
   simulations: number
   cacheHits: number
   acceptedCandidates: number
@@ -37,6 +37,8 @@ interface SearchRequest {
   cache: CandidateSimulationCache
   makeJob: (workspace: RosterWorkspace, generatedBackup?: GeneratedBackupDescriptor) => CandidateSimulationJob
   maxCandidates?: number
+  /** Maximum independent windows dispatched together. Defaults to serial. */
+  batchSize?: number
   maxSimulations?: number
   timeBudgetMs?: number
   onProgress?: (completed: number, total: number, bestScore: number) => void
@@ -46,8 +48,8 @@ interface SearchRequest {
 }
 
 /** G proposes; complete same-window F and duty integrity select.
- * Dispatch one full window at a time so a deadline never truncates an active F
- * and a later failure cannot erase an already published qualified incumbent.
+ * Deadlines apply before dispatch. Completed windows remain usable if a
+ * sibling fails, and the original candidate order still breaks ties.
  */
 export function* jointBackupSearchSteps(request: SearchRequest): Generator<CandidateSimulationBatch, JointBackupSearchResult, CandidateSimulationResult[]> {
   const result: JointBackupSearchResult = { workspace: structuredClone(request.baseline.workspace), score: request.baseline.score,
@@ -61,7 +63,9 @@ export function* jointBackupSearchSteps(request: SearchRequest): Generator<Candi
   const diagnostic = (code: string, message: string) => {
     if (!result.diagnostics.some(issue => issue.code === code && issue.message === message)) result.diagnostics.push({ code, message })
   }
+  const rows: JointBackupSearchResult['candidates'] = []
   const snapshot = (): JointBackupSearchResult => {
+    result.candidates = rows.filter(Boolean)
     result.improved = result.selectedCandidateId !== undefined && candidateScoreImproves(result.score, request.baseline.score)
     result.qualityRepaired = !initialAccepted && acceptedBest
     return structuredClone(result)
@@ -77,6 +81,12 @@ export function* jointBackupSearchSteps(request: SearchRequest): Generator<Candi
   }
   if (acceptedBest) publish()
   const proposals = request.maxCandidates ?? 4, count = request.maxSimulations ?? 4, duration = request.timeBudgetMs ?? 30_000
+  const batchSize = request.batchSize ?? 1
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 4) {
+    result.termination = 'invalid-budget'
+    diagnostic('JOINT_BACKUP_INVALID_BUDGET', '副表并行批量须为 1 到 4 的整数，保留原方案。')
+    return finish()
+  }
   if (![proposals, count, duration].every(value => Number.isFinite(value) && value >= 0)) {
     result.termination = 'invalid-budget'
     diagnostic('JOINT_BACKUP_INVALID_BUDGET', '副表候选、完整仿真和时间预算必须为非负有限数，保留原方案。')
@@ -106,72 +116,112 @@ export function* jointBackupSearchSteps(request: SearchRequest): Generator<Candi
   const terminate = (reason: JointBackupSearchResult['termination']) => {
     if (result.termination === 'complete') result.termination = reason
   }
-  for (const candidate of candidates) {
-    const reject = (message: string, fromCache = false) => result.candidates.push({
-      id: candidate.id, mainId: candidate.mainId, overlayId: candidate.overlayId, score: null,
-      eligible: false, fromCache, diagnostics: [message],
-    })
-    let job: CandidateSimulationJob, key: string, evaluated: CandidateSimulationResult | undefined, fromCache = false
-    try {
-      job = request.makeJob(structuredClone(candidate.workspace), structuredClone(candidate.generatedBackup))
-      key = request.cache.key(job)
-      if (seen.has(key)) { reject('与已比较候选输入完全相同，未重复仿真'); continue }
-      seen.add(key)
-      evaluated = request.cache.get(job)
-      fromCache = evaluated !== undefined
-      if (fromCache) result.cacheHits++
-    } catch (error) {
-      reject(error instanceof Error ? error.message : String(error))
-      continue
-    }
-    if (!evaluated) {
-      if (result.simulations >= simulations) {
-        terminate('simulation-budget')
-        reject('额外完整仿真预算已到，未执行该候选')
-        continue
-      }
-      if (now() - started >= milliseconds) {
-        terminate('time-budget')
-        reject('副表搜索时间预算已到，未派发下一次完整仿真')
-        continue
-      }
-      result.simulations++
-      try {
-        const summaries = yield { jobs: [job], onComplete: () => undefined }
-        if (summaries.length !== 1 || !summaries[0]) throw new Error('联合副表仿真返回数量不完整')
-        if (request.cache.key(job) !== key) {
-          diagnostic('JOINT_BACKUP_INPUT_CHANGED', '副表仿真输入在执行期间变化，未缓存或采用该结果。')
-          reject('副表仿真输入在执行期间变化')
-          continue
-        }
-        evaluated = summaries[0]
-        request.cache.remember(key, evaluated)
-      } catch (error) {
-        const message = `条件副表比较未完成，保留已验证方案：${error instanceof Error ? error.message : String(error)}`
-        diagnostic('JOINT_BACKUP_EVALUATION_FAILED', message)
-        reject(message)
-        continue
-      }
-    }
+  type Pending = { index: number; job: CandidateSimulationJob; key: string }
+  const identity = (index: number) => {
+    const { id, mainId, overlayId } = candidates[index]!
+    return { id, mainId, overlayId }
+  }
+  const reject = (index: number, message: string) => {
+    rows[index] = { ...identity(index), score: null, eligible: false, fromCache: false, diagnostics: [message] }
+  }
+  const fail = (index: number, error: unknown) => {
+    const message = `条件副表比较未完成，保留已验证方案：${error instanceof Error ? error.message : String(error)}`
+    diagnostic('JOINT_BACKUP_EVALUATION_FAILED', message)
+    reject(index, message)
+  }
+  const qualified: { index: number; score: number; workspace: RosterWorkspace; generatedBackup?: GeneratedBackupDescriptor }[] = []
+  let selected: number | undefined
+  const accept = ({ index, job }: Pending, evaluated: CandidateSimulationResult, fromCache: boolean) => {
     const eligible = isQualifiedCandidateSimulation(evaluated)
-    result.evaluatedCandidates++
     const issues = [...evaluated.diagnostics, ...evaluated.quality?.issues ?? []]
     if (!eligible && !issues.length) issues.push('缺少合格的同次完整工休与显示收益证据')
-    result.candidates.push({ id: candidate.id, mainId: candidate.mainId, overlayId: candidate.overlayId,
-      score: evaluated.completed && Number.isFinite(evaluated.simScore) ? evaluated.simScore : null,
-      eligible, fromCache, diagnostics: issues })
+    rows[index] = { ...identity(index), score: evaluated.completed && Number.isFinite(evaluated.simScore) ? evaluated.simScore : null,
+      eligible, fromCache, diagnostics: issues }
+    result.evaluatedCandidates++
+    if (fromCache) result.cacheHits++
     if (eligible) {
       result.acceptedCandidates++
-      if (!acceptedBest || candidateScoreImproves(evaluated.simScore, result.score)) {
+      qualified[index] = { index, score: evaluated.simScore, workspace: structuredClone(job.workspace),
+        generatedBackup: structuredClone(job.generatedBackup) }
+      // Replay at most four comparisons in proposal order. The score tolerance
+      // is pairwise, so comparing only with the last worker to finish can drift.
+      let best: typeof qualified[number] | undefined
+      for (const row of qualified) {
+        if (row && ((!best && !initialAccepted) || candidateScoreImproves(row.score, best?.score ?? request.baseline.score))) best = row
+      }
+      if (best && best.index !== selected) {
         acceptedBest = true
-        result.workspace = structuredClone(job.workspace)
-        result.score = evaluated.simScore
-        result.generatedBackup = structuredClone(job.generatedBackup)
-        result.selectedCandidateId = candidate.id
+        selected = best.index
+        result.workspace = best.workspace
+        result.score = best.score
+        result.generatedBackup = best.generatedBackup
+        result.selectedCandidateId = candidates[selected]!.id
         publish()
       }
     }
     progress()
+  }
+  let cursor = 0
+  while (cursor < candidates.length) {
+    const batch: Pending[] = []
+    while (cursor < candidates.length && batch.length < batchSize) {
+      const index = cursor++, candidate = candidates[index]!
+      try {
+        const job = request.makeJob(structuredClone(candidate.workspace), structuredClone(candidate.generatedBackup))
+        const key = request.cache.key(job)
+        if (seen.has(key)) { reject(index, '与已比较候选输入完全相同，未重复仿真'); continue }
+        seen.add(key)
+        const cached = request.cache.get(job)
+        const item = { index, job, key }
+        if (cached) accept(item, cached, true)
+        else if (result.simulations >= simulations) {
+          terminate('simulation-budget')
+          reject(index, '额外完整仿真预算已到，未执行该候选')
+        } else {
+          batch.push(item)
+          if (result.simulations + batch.length === simulations) break
+        }
+      } catch (error) {
+        reject(index, error instanceof Error ? error.message : String(error))
+      }
+    }
+    if (!batch.length) continue
+    if (now() - started >= milliseconds) {
+      terminate('time-budget')
+      for (const item of batch) reject(item.index, '副表搜索时间预算已到，未派发下一次完整仿真')
+      continue
+    }
+    result.simulations += batch.length
+    const complete = (summary: CandidateSimulationResult, offset: number) => {
+      const item = batch[offset]
+      if (!item || rows[item.index]) return
+      try {
+        if (request.cache.key(item.job) !== item.key) {
+          diagnostic('JOINT_BACKUP_INPUT_CHANGED', '副表仿真输入在执行期间变化，未缓存或采用该结果。')
+          reject(item.index, '副表仿真输入在执行期间变化')
+          return
+        }
+        request.cache.remember(item.key, summary)
+        accept(item, summary, false)
+      } catch (error) { fail(item.index, error) }
+    }
+    let summaries: CandidateSimulationResult[] = []
+    let failure: unknown = '联合副表仿真返回数量不完整'
+    let receiving = true
+    try {
+      summaries = yield { jobs: batch.map(item => item.job), onComplete: (summary, offset) => {
+        if (receiving) complete(summary, offset)
+      } }
+    } catch (error) { failure = error }
+    finally { receiving = false }
+    // A short array cannot identify the missing worker. Only callbacks and
+    // full-length, indexed arrays establish which input a summary belongs to.
+    for (const [offset, item] of batch.entries()) {
+      if (rows[item.index]) continue
+      const summary = summaries.length === batch.length && summaries[offset]
+      if (summary) complete(summary, offset)
+      else fail(item.index, failure)
+    }
   }
   return finish()
 }

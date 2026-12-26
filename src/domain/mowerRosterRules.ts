@@ -1,5 +1,5 @@
 import {resolveOperatorCharId as resolve} from './operatorIdentifiers'
-import {isTradeRunOrderOperator} from './shiftRunPolicy'
+import {isMowerRunOrderOperator,isTradeRunOrderOperator} from './shiftRunPolicy'
 import {OPERATOR_MAP} from './operators'
 import type {MowerRoomId, MowerSlot, RosterWorkspace} from './roster'
 
@@ -49,6 +49,12 @@ export function validateMowerRosterRules(workspace: RosterWorkspace): MowerRoste
   const hasCurrent = entries.some(entry => entry.slot.occupant.kind === 'current')
   const groups = new Map<string, string[]>()
   const shiftGroups = new Map<string, string>()
+  // The adapter reserves trade markers across all facilities. U-Official can
+  // otherwise be an ordinary substitute outside trade.
+  const reservedRunners = new Set<string>()
+  for (const {trading,slot} of entries) if (trading) {
+    for (const ref of slot.replacements) if (isTradeRunOrderOperator(ref)) reservedRunners.add(resolve(ref))
+  }
   const add = (entry: typeof entries[number], message: string, code: MowerRosterRuleIssue['code'] = 'INVALID_CONFIG') => issues.push({code, severity: 'critical', roomId: entry.roomId, slotIndex: entry.slotIndex, message})
   const isStandby = (name: string) => standby.has(name) && !workaholic.has(name) && !exhaust.has(name) && !restFull.has(name) && !['年', '司霆惊蛰', '九色鹿'].includes(OPERATOR_MAP.get(name)?.name ?? name)
   for (const entry of entries) if (entry.slot.occupant.kind === 'free') {
@@ -101,7 +107,8 @@ export function validateMowerRosterRules(workspace: RosterWorkspace): MowerRoste
     if (needsAnchor && !anchored) add(primaries.get(members[0]!)!, `${group} 缺少决定上下班的工作主班。主班须在本组正常下班，且不能是宿管、零心情工作者或候补。`)
     const zeroMood = members.every(name => workaholic.has(name)) && members.every(name => !primaries.get(name)!.dorm)
     const options = Object.fromEntries(members.flatMap(name => {
-      const entry = primaries.get(name)!, candidates = bindings(entry.slot).find(binding => binding.groupId === group)!.replacements.map(resolve).filter(candidate => !isTradeRunOrderOperator(candidate))
+      const entry = primaries.get(name)!, candidates = bindings(entry.slot).find(binding => binding.groupId === group)!.replacements.map(resolve)
+        .filter(candidate => !reservedRunners.has(candidate) && !(entry.trading ? isTradeRunOrderOperator(candidate) : isMowerRunOrderOperator(candidate)))
       if (entry.dorm && candidates.includes('Free') || zeroMood && !candidates.length) return []
       return [[name, candidates]]
     }))
