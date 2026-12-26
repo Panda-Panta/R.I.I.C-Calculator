@@ -1,4 +1,26 @@
-# 2026-12-25 仿真与自动排班性能优化第二波（两轮完成并全量验证，待审阅/PR/同步）
+# 2026-12-25 ~ 2026-12-26 仿真与自动排班性能优化第三波（完成并全量验证，待审阅/PR/同步）
+
+- 目标：在第二波（`2e425c3`）基础上，针对第三波 V8 CPU 剖析暴露的四类未覆盖热点继续深挖——重点消除 `342`/`252` 失败任务保留与换班协调开销、压低 `updateRates`/`frameAt`/`arrangeRoom`/`planMowerAlphaMetadata`/`evaluateDormitoryRecovery` 占比并加速阶段 1 构表，保持 100% Mower 精确语义与全部既有测试通过。
+- 并行实施汇总（4 个路径完全互斥子代理 WP12-A ~ WP12-D，主 agent 负责集成、类型修复、基准对拍与全仓回归）：
+  - **WP12-A（`mowerTaskFailure.ts`, `mowerReplacementCoordination.ts`, `mowerDormOrder.ts`, `mowerDormCapacity.ts`）**：`FailureCheckCache` 零分配快照快检（跳过无变化 `JSON.stringify` 与全站扫描）；`mowerReplacementDependencyNames` 缓存静态依赖图 + 精确双最小堆遍历（100% 保序）；`orderMowerAlphaDormIndices` 32 位掩码缓存 + `Int32Array` 排序；`mowerDormCapacityAllows` O(1) `hasReferencedReplacement('Free')` 快退与复用 `scratchBed`。
+  - **WP12-B（`mowerAlphaExhaustSupport.ts`, `mowerOrdinaryPlanning.ts`, `mowerGroupConfirmation.ts`, `mowerAlphaMetadata.ts`）**：移除循环中 `new MowerOperatorState(op)` 与重复 `projectMowerArrangements` 投影（`alphaGetRestingPlan` -82.6%、`validateMowerCoordinationSupport` -92.2%、`planMowerOrdinary` -53.5%）；`enforceMowerGroupTargets`/`prepareMowerGroupExecutionTargets` 零分配快检（`expectedPlan` -100%）；解锁 `pendingGroupTransitions` 与无害保留任务下的 `AlphaMetadataCache` 命中并去重群组恢复截止查询（4 组场景 SHA-256 100% 逐位一致）。
+  - **WP12-C（`dormitoryRecovery.ts`, `scheduleSimulation.ts`, `mowerSourceRuntime.ts`）**：预编译 `DormOpMeta` 与模块级暂存缓冲（`evaluateDormitoryRecovery` -42.2%）；拆分 `updateRates`/`frameAt` 快慢路径、按 `occMapRevision` 缓存零心情与控制宿舍键、宿舍换房跳过无关 `currentMoraleRates` 与 `buildRiicGlobalContext`、快速 `forecastRates` 与 `roomFastEvalSlots`；`makeMowerSchedulingData` 模板缓存（-47.9%）、`coordinationRates` 复用缓存、`FailedResumeCache` 与 `planMutEpoch` 精准失效（`observeRoom` -40.9%、`arrangeRoom` -28.8%）。
+  - **WP12-D（`staffingQuality.ts`, `combinationEvaluation.ts`, `combinationEnumeration.ts`, `molecularSynthesis.ts`, `operatorInventory.ts`）**：阶段 1 构表相对第二波再提速 **1.47×**（相对第 3 轮 **8.80×**），输出候选与构表结果 100% 逐字节一致。
+- 实测性能与等价性（Node v24.15.0，24h 预热 + 72h 采样，seed42，441 人合成库，无无人机，详见 `artifacts/perf-optimization-20261225/wave3-summary.json`）：
+  - **4 布局同进程对比第二波 `2e425c3`（全部 `w3ExactMatchesW2 = true`、`w3FastMatchesW2 = true`、`parMatchesSerial = true`）**：
+    - `243`：精确 `2,579 → 1,616 ms`（**1.60×**），构表 `193.6 → 132.1 ms`（**1.47×**）；
+    - `252-3赤金`：精确 `3,411 → 2,404 ms`（**1.42×**），`fastScreening` `2,397 → 1,940 ms`（**1.24×**）；
+    - `252-4赤金`：精确 `2,926 → 1,313 ms`（**2.23×**），`fastScreening` `2,265 → 1,322 ms`（**1.71×**）；
+    - `342`：精确 `3,788 → 2,009 ms`（**1.89×**），`fastScreening` `1,420 → 999 ms`（**1.42×**，串行破 1 秒）。
+  - **243 三轮交错中位数（归一化对照原始 `8fb2e6d` `57,782 ms` 基线）**：
+    - 默认 100% 精确模式：**42.3× 串行 / 58.6× 四线程并行**（`wsExactMatch: true`、`opDiffs = 0`、事件 `256`、样本产出 `{ exp: 109000, gold: 285, orderLmd: 170400 }`、`scoreDiff = 1.455e-11`）；
+    - 显式可选 `fastScreening: true`：**85.1× 串行 / 97.3×（最优 119.4×）四线程并行**（节流最优 `955 ms` / 满频约 ~485 ms，`wsFastMatch: true`、`scoreDiff = 8.9e-6`）；
+    - 阶段 1 构表：中位数 `126.8 ms`（相对第 3 轮 **8.80×**、相对基线 **~51×～65×+**）。
+- 全量验证与结构核对：
+  - `node node_modules/vue-tsc/bin/vue-tsc.js -b` 退出 0，`node scripts/update-project-structure.mjs --check` 通过（无新增/移动/删除源码文件），隔离生产构建 `vite build --outDir artifacts/perf-optimization-20261225/dist` 成功（3,124 模块，33.33s）。
+  - 全量 `vitest run`：**424 / 424 测试文件通过，6,123 / 6,123 用例通过**（1 项可选外部 Excel 审计默认跳过；`engine-protection.spec.ts` 与 `architecture.spec.ts` 全部通过）。
+
+# 2026-12-25 仿真与自动排班性能优化第二波（提交 `2e425c3`，两轮完成并全量验证）
 
 - 目标：在 PR #49（`cb499e1`）已合并主线的基础上继续深挖剩余热点，同步加速 **100% 精确默认模式**（单次 96h 仿真与 `simulationReportToCalculationReport` 桥接报告）、**`fastScreening` 高速粗排模式**（将热态 96h 仿真进一步压低并接入 UI 显式可选开关）以及多候选深度搜索（`enableDeepSearch` / `enableMainOptimization` / `enableBackupGeneration`），保持 100% Mower 精确语义与全部既有测试通过。
 - 基线与隔离：从最新 `main`（`cb499e1`）创建本地工作分支 `codex/perf-optimization-20261225`；`main`、`test` 及 `D:\Tools\R.I.I.C-Calculator` 保持不动（未推送远程、未合并、未同步安装目录）。修改前完整源码归档备份至 `artifacts/perf-optimization-20261225/backup/source-cb499e1.zip`，SHA-256 为 `7D89B39282B29C57F1B49D901E5C243251B60B522702C703A370DE2DC8C96719`。

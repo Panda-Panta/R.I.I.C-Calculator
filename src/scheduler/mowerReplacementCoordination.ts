@@ -4,7 +4,7 @@ import {mowerUrgentRecallBlocked} from './mowerUrgentRecovery'
 import {mowerForcedGroupCovers} from './mowerBackupGroupTasks'
 import {alphaPosition,mowerMatchReplacements} from './mowerAlphaDorm'
 import {mowerGroupRecoveryDeadline,mowerRecoveryReady} from './mowerGroupRecovery'
-import {hasObservedFullMood,rescueMoodThreshold,MowerOperatorState} from './mowerOperatorState'
+import {hasObservedFullMood,rescueMoodThreshold,MowerOperatorState,type MowerGroupBinding} from './mowerOperatorState'
 import {projectMowerArrangements} from './mowerObservations'
 import type {MowerRestingOptions} from './mowerOrdinaryPlanning'
 import type {MowerSchedulingData} from './mowerSchedulingData'
@@ -13,6 +13,8 @@ import {toMowerMicros,type MowerTask,type MowerTaskPlan} from './mowerTaskQueue'
 
 export interface MowerCoordinationRates {work:Readonly<Record<string,number>>;recovery:Readonly<Record<string,number>>}
 const EMPTY_OPTIONS:MowerRestingOptions={}
+const EMPTY_STRINGS:readonly string[]=[]
+const EMPTY_RESERVATION_OPTIONS:{ignoreForcedCovers?:boolean;ownForcedSlot?:string}={}
 function hasOwnKeys(obj:Record<string,unknown>|undefined):boolean {
  if(!obj)return false
  for(const _ in obj)return true
@@ -121,51 +123,228 @@ export function planMowerPreferredReplacementRestore(data:MowerSchedulingData,pr
  }
  return plan
 }
-/** A cover/bed conflict connects all group peers and all owners sharing any candidate. */
-export function mowerReplacementDependencyNames(data:MowerSchedulingData,seeds:Iterable<string>):Set<string>{
- const names=new Set(seeds)
- if(!names.size)return names
+
+interface MultiOpBindingSnapshot {
+ op:MowerOperatorState
+ bindingsRef:readonly MowerGroupBinding[]
+ bindingsLen:number
+ groups:string[]
+ repRefs:(readonly string[])[]
+ repLens:number[]
+ resting:boolean[]
+}
+interface DependencyGraph {
+ version:number
+ opsRef:readonly MowerOperatorState[]
+ len:number
+ opGroups:string[]
+ opRepRefs:(readonly string[])[]
+ opRepLens:number[]
+ hasMultiGroup:boolean
+ multiSnapshots:MultiOpBindingSnapshot[]
+ triggersByName:Map<string,number[]>
+ outNames:string[][]
+ visitedStamp:Uint32Array
+ stamp:number
+ curHeap:number[]
+ nextHeap:number[]
+}
+let nextDepGraphVersion=1
+const depGraphCache=new WeakMap<MowerSchedulingData,DependencyGraph>()
+
+function getDependencyGraph(data:MowerSchedulingData):DependencyGraph {
  const ops=data.operatorList(),len=ops.length
- // This closure changes only names; rebuild membership on every call after live group changes.
+ const cached=depGraphCache.get(data)
+ if(cached&&cached.opsRef===ops&&cached.len===len){
+  let valid=true
+  const opGroups=cached.opGroups,opRepRefs=cached.opRepRefs,opRepLens=cached.opRepLens
+  const hadMulti=cached.hasMultiGroup
+  let multiCount=0
+  for(let i=0;i<len;i++){
+   const op=ops[i]!
+   if(op.group!==opGroups[i]||op.replacement!==opRepRefs[i]||op.replacement.length!==opRepLens[i]){valid=false;break}
+   if(op.multiGroup){
+    if(!hadMulti){valid=false;break}
+    multiCount++
+   }
+  }
+  if(valid&&hadMulti){
+   const snaps=cached.multiSnapshots
+   if(multiCount!==snaps.length){
+    valid=false
+   }else{
+    for(let i=0;i<snaps.length;i++){
+     const s=snaps[i]!,bindings=s.op.groupBindings
+     if(bindings!==s.bindingsRef||bindings.length!==s.bindingsLen){valid=false;break}
+     for(let j=0;j<bindings.length;j++){
+      const b=bindings[j]!
+      if(b.group!==s.groups[j]||b.replacement!==s.repRefs[j]||b.replacement.length!==s.repLens[j]){valid=false;break}
+      if(b.group&&data.groupIsResting(b.group)!==s.resting[j]){valid=false;break}
+     }
+     if(!valid)break
+    }
+   }
+  }
+  if(valid)return cached
+ }
  const membersByGroup=new Map<string,string[]>()
  const opCovers=new Array<string[]>(len)
+ const opGroups=new Array<string>(len)
+ const opRepRefs=new Array<readonly string[]>(len)
+ const opRepLens=new Array<number>(len)
+ const multiSnapshots:MultiOpBindingSnapshot[]=[]
  for(let i=0;i<len;i++){
   const op=ops[i]!
+  opGroups[i]=op.group
+  opRepRefs[i]=op.replacement
+  opRepLens[i]=op.replacement.length
   opCovers[i]=replacements(data,op)
   if(op.multiGroup){
-   const bindings=op.groupBindings
-   for(let j=0;j<bindings.length;j++){
-    const group=bindings[j]!.group
+   const bindings=op.groupBindings,bLen=bindings.length
+   const groups=new Array<string>(bLen),repRefs=new Array<readonly string[]>(bLen),repLens=new Array<number>(bLen),resting=new Array<boolean>(bLen)
+   for(let j=0;j<bLen;j++){
+    const b=bindings[j]!,group=b.group
+    groups[j]=group;repRefs[j]=b.replacement;repLens[j]=b.replacement.length
+    resting[j]=group?data.groupIsResting(group):false
     if(!group)continue
     let members=membersByGroup.get(group)
     if(!members){members=[op.name];membersByGroup.set(group,members)}
     else if(!members.includes(op.name))members.push(op.name)
    }
+   multiSnapshots.push({op,bindingsRef:bindings,bindingsLen:bLen,groups,repRefs,repLens,resting})
   }else if(op.group){
    let members=membersByGroup.get(op.group)
    if(members)members.push(op.name);else membersByGroup.set(op.group,[op.name])
   }
  }
- const done=new Uint8Array(len)
- let changed=true
- while(changed){
-  changed=false
-  for(let i=0;i<len;i++){
-   if(done[i])continue
-   const op=ops[i]!,covers=opCovers[i]!,peers=op.group?membersByGroup.get(op.group):undefined
-   let matched=names.has(op.name)
-   if(!matched){
-    for(let j=0;j<covers.length;j++){if(names.has(covers[j]!)){matched=true;break}}
-   }
-   if(!matched&&peers){
-    for(let j=0;j<peers.length;j++){if(names.has(peers[j]!)){matched=true;break}}
-   }
-   if(!matched)continue
-   done[i]=1
-   if(op.name&&!names.has(op.name)){names.add(op.name);changed=true}
-   for(let j=0;j<covers.length;j++){const c=covers[j]!;if(c&&c!=='Free'&&!names.has(c)){names.add(c);changed=true}}
-   if(peers)for(let j=0;j<peers.length;j++){const p=peers[j]!;if(p&&!names.has(p)){names.add(p);changed=true}}
+ const triggersByName=new Map<string,number[]>()
+ const outNames=new Array<string[]>(len)
+ const addTrigger=(name:string,idx:number)=>{
+  let list=triggersByName.get(name)
+  if(!list){triggersByName.set(name,[idx]);return}
+  if(list[list.length-1]!==idx)list.push(idx)
+ }
+ for(let i=0;i<len;i++){
+  const op=ops[i]!,covers=opCovers[i]!,peers=op.group?membersByGroup.get(op.group):undefined
+  const out:string[]=[]
+  const addOut=(n:string)=>{if(n&&!out.includes(n))out.push(n)}
+  addTrigger(op.name,i)
+  addOut(op.name)
+  for(let j=0;j<covers.length;j++){
+   const c=covers[j]!
+   addTrigger(c,i)
+   if(c&&c!=='Free')addOut(c)
   }
+  if(peers){
+   for(let j=0;j<peers.length;j++){
+    const p=peers[j]!
+    addTrigger(p,i)
+    addOut(p)
+   }
+  }
+  outNames[i]=out
+ }
+ const graph:DependencyGraph={
+  version:nextDepGraphVersion++,
+  opsRef:ops,
+  len,
+  opGroups,
+  opRepRefs,
+  opRepLens,
+  hasMultiGroup:multiSnapshots.length>0,
+  multiSnapshots,
+  triggersByName,
+  outNames,
+  visitedStamp:new Uint32Array(len),
+  stamp:0,
+  curHeap:[],
+  nextHeap:[],
+ }
+ depGraphCache.set(data,graph)
+ return graph
+}
+
+/** @internal Monotonic version for cached replacement dependency graph invalidation. */
+export function mowerDependencyGraphVersion(data:MowerSchedulingData):number {
+ return getDependencyGraph(data).version
+}
+
+function heapPush(heap:number[],val:number):void {
+ let i=heap.length
+ heap.push(val)
+ while(i>0){
+  const parent=(i-1)>>1
+  const pv=heap[parent]!
+  if(pv<=val)break
+  heap[i]=pv
+  i=parent
+ }
+ heap[i]=val
+}
+function heapPop(heap:number[]):number {
+ const top=heap[0]!
+ const last=heap.pop()!
+ const len=heap.length
+ if(len>0){
+  let i=0
+  while(true){
+   const left=(i<<1)+1
+   if(left>=len)break
+   let smallest=left
+   const right=left+1
+   if(right<len&&heap[right]!<heap[left]!)smallest=right
+   if(last<=heap[smallest]!)break
+   heap[i]=heap[smallest]!
+   i=smallest
+  }
+  heap[i]=last
+ }
+ return top
+}
+
+/** A cover/bed conflict connects all group peers and all owners sharing any candidate. */
+export function mowerReplacementDependencyNames(data:MowerSchedulingData,seeds:Iterable<string>):Set<string>{
+ const names=new Set(seeds)
+ if(!names.size)return names
+ const graph=getDependencyGraph(data)
+ const {triggersByName,outNames,visitedStamp}=graph
+ let stamp=graph.stamp+1
+ if(stamp===0xffffffff){visitedStamp.fill(0);stamp=1}
+ graph.stamp=stamp
+ let curHeap=graph.curHeap
+ let nextHeap=graph.nextHeap
+ curHeap.length=0
+ nextHeap.length=0
+ for(const s of names){
+  const triggered=triggersByName.get(s)
+  if(!triggered)continue
+  for(let k=0;k<triggered.length;k++){
+   const idx=triggered[k]!
+   if(visitedStamp[idx]!==stamp){visitedStamp[idx]=stamp;heapPush(curHeap,idx)}
+  }
+ }
+ while(curHeap.length>0){
+  while(curHeap.length>0){
+   const idx=heapPop(curHeap)
+   const out=outNames[idx]!
+   for(let j=0;j<out.length;j++){
+    const next=out[j]!
+    if(!names.has(next)){
+     names.add(next)
+     const triggered=triggersByName.get(next)
+     if(!triggered)continue
+     for(let k=0;k<triggered.length;k++){
+      const tIdx=triggered[k]!
+      if(visitedStamp[tIdx]!==stamp){
+       visitedStamp[tIdx]=stamp
+       if(tIdx>idx)heapPush(curHeap,tIdx)
+       else heapPush(nextHeap,tIdx)
+      }
+     }
+    }
+   }
+  }
+  if(nextHeap.length>0){const tmp=curHeap;curHeap=nextHeap;nextHeap=tmp}
  }
  return names
 }
@@ -276,33 +455,40 @@ export function mowerRecallCanSustain(original:MowerSchedulingData,admitted:Mowe
 
 /** Active explicit arrangements and product reservations take precedence over coordination. */
 export function mowerReplacementReservations(
- data:MowerSchedulingData,tasks:readonly MowerTask[],ownRecovery:readonly string[]=[],
- options:{ignoreForcedCovers?:boolean;ownForcedSlot?:string}={},
+ data:MowerSchedulingData,tasks:readonly MowerTask[],ownRecovery:readonly string[]=EMPTY_STRINGS,
+ options:{ignoreForcedCovers?:boolean;ownForcedSlot?:string}=EMPTY_RESERVATION_OPTIONS,
 ):{reservedNames:Set<string>;reservedSlots:Set<string>}{
- const retained=mowerRetainedTaskReservations(data,tasks,undefined,[],ownRecovery)
+ const retained=mowerRetainedTaskReservations(data,tasks,undefined,EMPTY_STRINGS,ownRecovery)
  const reservedNames=retained.names,reservedSlots=retained.slots
- for(const n of data.busyRestingNames)reservedNames.add(n)
- for(const n of data.reservedProductReplacements)reservedNames.add(n)
- for(const s of data.reservedProductBeds.keys())reservedSlots.add(s)
- if(!options.ignoreForcedCovers){
+ if(data.busyRestingNames.size)for(const n of data.busyRestingNames)reservedNames.add(n)
+ if(data.reservedProductReplacements.size)for(const n of data.reservedProductReplacements)reservedNames.add(n)
+ if(data.reservedProductBeds.size)for(const s of data.reservedProductBeds.keys())reservedSlots.add(s)
+ if(!options.ignoreForcedCovers&&data.backupGroupTasks.length){
   const forced=mowerForcedGroupCovers(data,options.ownForcedSlot)
-  for(const name of forced.names)reservedNames.add(name)
-  for(const slot of forced.slots)reservedSlots.add(slot)
+  if(forced.names.size)for(const name of forced.names)reservedNames.add(name)
+  if(forced.slots.size)for(const slot of forced.slots)reservedSlots.add(slot)
  }
  const ops=data.operators,ownLen=ownRecovery.length
  for(let i=0;i<tasks.length;i++){
   const task=tasks[i]!
   const expected=task.groupShiftExpected
   if(expected)for(const slot in expected){reservedSlots.add(slot);reservedNames.add(expected[slot]!)}
-  if(task.urgentRecoveryReservedNames.length||task.urgentRecoveryReservedSlots.length){
-   if(!ownLen||task.urgentRecoveryRequestNames.length!==ownLen||!task.urgentRecoveryRequestNames.every(name=>ownRecovery.includes(name))){
-    for(let j=0;j<task.urgentRecoveryReservedNames.length;j++)reservedNames.add(task.urgentRecoveryReservedNames[j]!)
-    for(let j=0;j<task.urgentRecoveryReservedSlots.length;j++)reservedSlots.add(task.urgentRecoveryReservedSlots[j]!)
+  const reqResNames=task.urgentRecoveryReservedNames,reqResSlots=task.urgentRecoveryReservedSlots
+  if(reqResNames.length||reqResSlots.length){
+   let sameOwn=false
+   if(ownLen&&task.urgentRecoveryRequestNames.length===ownLen){
+    sameOwn=true
+    const reqList=task.urgentRecoveryRequestNames
+    for(let j=0;j<ownLen;j++){if(!ownRecovery.includes(reqList[j]!)){sameOwn=false;break}}
+   }
+   if(!sameOwn){
+    for(let j=0;j<reqResNames.length;j++)reservedNames.add(reqResNames[j]!)
+    for(let j=0;j<reqResSlots.length;j++)reservedSlots.add(reqResSlots[j]!)
    }
   }
   if(task.productShiftLocked){
-   for(const name of task.productLockNames)reservedNames.add(name)
-   for(const slot of task.productLockSlots)reservedSlots.add(slot)
+   if(task.productLockNames.size)for(const name of task.productLockNames)reservedNames.add(name)
+   if(task.productLockSlots.size)for(const slot of task.productLockSlots)reservedSlots.add(slot)
   }
   if(task.backupShiftActive||task.dormRecoveryRestore.length){
    for(let j=0;j<task.dormRecoveryRestore.length;j++)reservedNames.add(task.dormRecoveryRestore[j]!)
@@ -329,7 +515,31 @@ export function mowerReplacementReservations(
 
 /** Another committed shift can satisfy a retained request before its own task resumes. */
 export function mowerCoordinationRequestFulfilled(data:MowerSchedulingData,names:readonly string[]):boolean {
- const requested=[...new Set(names.flatMap(name=>{const op=data.operators[name];return op?.group?data.shiftGroupMembers(op.group):op?[name]:[]}))]
- const anchors=requested.map(name=>data.operators[name]!).filter(op=>op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&(!op.multiGroup||op.independentRest))
- return anchors.length>0&&anchors.every(op=>op.isResting()||data.isStandby(op.name)||!op.currentRoom&&hasObservedFullMood(op))
+ const ops=data.operators
+ const seen=new Set<string>()
+ let anchorCount=0
+ for(let i=0;i<names.length;i++){
+  const name=names[i]!,op=ops[name]
+  if(!op)continue
+  if(op.group){
+   const members=data.shiftGroupMembersReadonly(op.group)
+   for(let j=0;j<members.length;j++){
+    const m=members[j]!
+    if(seen.has(m))continue
+    seen.add(m)
+    const mop=ops[m]!
+    if(mop.isHigh()&&!mop.room.startsWith('dorm')&&!mop.workaholic&&(!mop.multiGroup||mop.independentRest)){
+     anchorCount++
+     if(!(mop.isResting()||data.isStandby(mop.name)||!mop.currentRoom&&hasObservedFullMood(mop)))return false
+    }
+   }
+  }else if(!seen.has(name)){
+   seen.add(name)
+   if(op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&(!op.multiGroup||op.independentRest)){
+    anchorCount++
+    if(!(op.isResting()||data.isStandby(op.name)||!op.currentRoom&&hasObservedFullMood(op)))return false
+   }
+  }
+ }
+ return anchorCount>0
 }

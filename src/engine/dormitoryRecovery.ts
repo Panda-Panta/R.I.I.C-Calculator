@@ -170,12 +170,126 @@ function getParsedDormSkill(skill: OperatorSkill): ParsedDormSkill {
   return cached
 }
 
-function hasBuff(op: OperatorRecord, buffId: string): boolean {
+interface CompiledDormSkillEntry {
+  skill: OperatorSkill
+  parsed: ParsedDormSkill
+}
+
+interface DormOpMeta {
+  hasControlDorm: boolean
+  controlAllMax: number
+  controlEliteMax: number
+  unquantifiedControlSkills: readonly OperatorSkill[] | null
+  hasDormExcludeOther: boolean
+  hasDormToOne: boolean
+  isElite: boolean
+  isLaios: boolean
+  isGlasgow: boolean
+  isMonsterOrBubbleHunter: boolean
+  isSami: boolean
+  isLaterano: boolean
+  isSiege: boolean
+  dormSkills: readonly CompiledDormSkillEntry[]
+}
+
+const EMPTY_DORM_SKILLS: readonly CompiledDormSkillEntry[] = []
+const dormOpMetaCache = new WeakMap<OperatorRecord, DormOpMeta>()
+
+function getDormOpMeta(op: OperatorRecord): DormOpMeta {
+  let cached = dormOpMetaCache.get(op)
+  if (cached !== undefined) return cached
+
+  let hasControlDorm = false
+  let controlAllMax = 0
+  let controlEliteMax = 0
+  let unquantifiedControlSkills: OperatorSkill[] | null = null
+  let hasDormExcludeOther = false
+  let hasDormToOne = false
+  let dormSkills: CompiledDormSkillEntry[] | null = null
+
   const skills = op.skills
   for (let i = 0; i < skills.length; i++) {
-    if (skills[i]!.buffId === buffId) return true
+    const skill = skills[i]!
+    const buffId = skill.buffId
+    if (buffId === 'dorm_recExcludeOther[000]') hasDormExcludeOther = true
+    else if (buffId === 'dorm_rec_toone[000]') hasDormToOne = true
+
+    if (skill.roomType === 'CONTROL') {
+      const kind = getControlDormSkillKind(skill)
+      if (kind === 1) {
+        hasControlDorm = true
+        if (0.05 > controlAllMax) controlAllMax = 0.05
+        if (0.05 > controlEliteMax) controlEliteMax = 0.05
+      } else if (kind === 2) {
+        hasControlDorm = true
+        if (0.1 > controlEliteMax) controlEliteMax = 0.1
+      } else if (kind === 3) {
+        hasControlDorm = true
+        if (unquantifiedControlSkills === null) unquantifiedControlSkills = [skill]
+        else unquantifiedControlSkills.push(skill)
+      }
+    } else if (skill.roomType === 'DORMITORY') {
+      const parsed = getParsedDormSkill(skill)
+      if (parsed.kind !== 'skip') {
+        if (dormSkills === null) dormSkills = [{ skill, parsed }]
+        else dormSkills.push({ skill, parsed })
+      }
+    }
   }
-  return false
+
+  cached = {
+    hasControlDorm,
+    controlAllMax,
+    controlEliteMax,
+    unquantifiedControlSkills,
+    hasDormExcludeOther,
+    hasDormToOne,
+    isElite: matchesRiicIdentity(op, 'groupId', 'elite'),
+    isLaios: isLaiosSquad(op),
+    isGlasgow: matchesRiicIdentity(op, 'groupId', 'glasgow'),
+    isMonsterOrBubbleHunter: hasRiicTag(op, 'monsterHunter') || hasRiicTag(op, 'bubbleHunter'),
+    isSami: matchesRiicIdentity(op, 'nationId', 'sami'),
+    isLaterano: matchesRiicIdentity(op, 'nationId', 'laterano'),
+    isSiege: op.name === '推进之王',
+    dormSkills: dormSkills ?? EMPTY_DORM_SKILLS,
+  }
+  dormOpMetaCache.set(op, cached)
+  return cached
+}
+
+// Synchronous non-recursive scratch buffers to avoid per-call array allocations.
+const scratchOperators: OperatorRecord[] = []
+const scratchMetas: DormOpMeta[] = []
+const scratchOpIds: string[] = []
+const scratchOpSlotIndex: number[] = []
+const scratchAllVals: number[] = []
+const scratchSingleVals: number[] = []
+const scratchSelfVals: number[] = []
+const scratchFatigueVals: number[] = []
+const scratchTargets: number[] = []
+
+function readDormMood(
+  id: string,
+  moraleValues: ReadonlyMap<string, number>,
+  hasMoraleValues: boolean,
+  operatorMorale: Readonly<Record<string, number>>,
+): number {
+  const value = (hasMoraleValues ? moraleValues.get(id) : undefined) ?? operatorMorale[id] ?? 24
+  return value <= 24 && value >= 24 - 1e-8 ? 24 : value
+}
+
+function recordDormDetail(
+  details: Map<string, string[]>,
+  id: string,
+  value: number,
+  kind: 'all' | 'single' | 'self' | 'fatigue',
+  provider: OperatorRecord,
+  skill: OperatorSkill,
+): void {
+  const entry = `${provider.name}·${skill.name}：${kind} ${value}/h`
+  const list = details.get(id)
+  if (list === undefined) details.set(id, [entry])
+  else list.push(entry)
 }
 
 /** Actual-room rates; unspecified atmosphere is diagnosed. Valid policy targets are retained; invalid targets fall back to eligible residents. */
@@ -205,42 +319,42 @@ export function evaluateDormitoryRecovery(
   const base = 1.5 + level * 0.1 + Math.min(level * 1000, Math.max(0, atmosphere ?? 0)) * 0.0004
   const records = config.operatorRecords
 
-  const operators: OperatorRecord[] = []
-  const opIds: string[] = []
-  const opSlotIndex: number[] = []
-  const allVals: number[] = []
-  const singleVals: number[] = []
-  const selfVals: number[] = []
-  const fatigueVals: number[] = []
-
+  let opCount = 0
   for (let i = 0; i < dormIds.length; i++) {
     const id = dormIds[i]!
     const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
     if (op !== undefined) {
       const charId = op.charId
-      const existingSlot = opIds.indexOf(charId)
-      operators.push(op)
-      opIds.push(charId)
-      opSlotIndex.push(existingSlot === -1 ? operators.length - 1 : existingSlot)
-      allVals.push(0)
-      singleVals.push(0)
-      selfVals.push(0)
-      fatigueVals.push(0)
+      let existingSlot = -1
+      for (let k = 0; k < opCount; k++) {
+        if (scratchOpIds[k] === charId) {
+          existingSlot = k
+          break
+        }
+      }
+      scratchOperators[opCount] = op
+      scratchMetas[opCount] = getDormOpMeta(op)
+      scratchOpIds[opCount] = charId
+      scratchOpSlotIndex[opCount] = existingSlot === -1 ? opCount : existingSlot
+      scratchAllVals[opCount] = 0
+      scratchSingleVals[opCount] = 0
+      scratchSelfVals[opCount] = 0
+      scratchFatigueVals[opCount] = 0
+      opCount++
     }
   }
+  scratchOperators.length = opCount
 
-  const opCount = operators.length
-  if (opCount === 0) return { rates, details, unquantified }
-
-  const operatorMorale = config.operatorMorale
-  // Match runtime endpoint tolerance without moving directional skill thresholds (18/20).
-  const mood = (id: string) => {
-    const value = moraleValues.get(id) ?? operatorMorale[id] ?? 24
-    return value <= 24 && value >= 24 - 1e-8 ? 24 : value
+  if (opCount === 0) {
+    scratchMetas.length = 0
+    scratchOpIds.length = 0
+    return { rates, details, unquantified }
   }
 
+  const operatorMorale = config.operatorMorale
+  const hasMoraleValues = moraleValues.size > 0
+
   let global: RiicGlobalContext | undefined = preparedGlobal
-  const getGlobal = (): RiicGlobalContext => (global ??= buildRiicGlobalContext(config, undefined, moraleValues))
 
   let centralAllMax = 0
   let centralEliteMax = 0
@@ -250,151 +364,205 @@ export function evaluateDormitoryRecovery(
   for (let i = 0; i < controlIds.length; i++) {
     const id = controlIds[i]!
     const provider = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+    if (provider === undefined) continue
+    const cMeta = getDormOpMeta(provider)
+    if (!cMeta.hasControlDorm) continue
+    if (conservative && cMeta.unquantifiedControlSkills === null) continue
     if (
-      provider === undefined ||
-      (moraleValues.get(id) ?? operatorMorale[id] ?? 24) <= 0 ||
+      ((hasMoraleValues ? moraleValues.get(id) : undefined) ?? operatorMorale[id] ?? 24) <= 0 ||
       (hasZeroIds && zeroIds.includes(id))
     ) continue
-    const skills = provider.skills
-    for (let j = 0; j < skills.length; j++) {
-      const skill = skills[j]!
-      if (skill.roomType !== 'CONTROL') continue
-      const kind = getControlDormSkillKind(skill)
-      if (kind === 1) {
-        if (0.05 > centralAllMax) centralAllMax = 0.05
-        if (0.05 > centralEliteMax) centralEliteMax = 0.05
-      } else if (kind === 2) {
-        if (0.1 > centralEliteMax) centralEliteMax = 0.1
-      } else if (kind === 3) {
+    if (cMeta.controlAllMax > centralAllMax) centralAllMax = cMeta.controlAllMax
+    if (cMeta.controlEliteMax > centralEliteMax) centralEliteMax = cMeta.controlEliteMax
+    const uq = cMeta.unquantifiedControlSkills
+    if (uq !== null) {
+      for (let j = 0; j < uq.length; j++) {
+        const skill = uq[j]!
         unquantified.push(`${provider.name}·${skill.name} (${skill.buffId})：中枢宿舍恢复未解析`)
       }
     }
   }
 
-  const record = (
-    slot: number,
-    id: string,
-    value: number,
-    kind: 'all' | 'single' | 'self' | 'fatigue',
-    provider: OperatorRecord,
-    skill: OperatorSkill,
-  ) => {
-    if (conservative && value > 0) return
-    if (kind === 'all') {
-      if (value > allVals[slot]!) allVals[slot] = value
-    } else if (kind === 'single') {
-      if (value > singleVals[slot]!) singleVals[slot] = value
-    } else if (kind === 'fatigue') {
-      if (value > fatigueVals[slot]!) fatigueVals[slot] = value
-    } else {
-      selfVals[slot]! += value
-    }
-    if (includeDetails) {
-      const entry = `${provider.name}·${skill.name}：${kind} ${value}/h`
-      const list = details.get(id)
-      if (list === undefined) details.set(id, [entry])
-      else list.push(entry)
-    }
-  }
+  const skipPositiveSkills = conservative && !includeDetails
+  let lazyMoodFn: ((id: string) => number) | undefined
 
   for (let i = 0; i < opCount; i++) {
-    const provider = operators[i]!
-    const providerId = opIds[i]!
-    const providerSlot = opSlotIndex[i]!
-    const skills = provider.skills
-    for (let j = 0; j < skills.length; j++) {
-      const skill = skills[j]!
-      if (skill.roomType !== 'DORMITORY') continue
-      const parsed = getParsedDormSkill(skill)
+    const meta = scratchMetas[i]!
+    const dormSkills = meta.dormSkills
+    if (dormSkills.length === 0) continue
+    const provider = scratchOperators[i]!
+    const providerId = scratchOpIds[i]!
+    const providerSlot = scratchOpSlotIndex[i]!
+    for (let j = 0; j < dormSkills.length; j++) {
+      const entry = dormSkills[j]!
+      const skill = entry.skill
+      const parsed = entry.parsed
       switch (parsed.kind) {
-        case 'skip':
-          continue
         case 'allAndSingle': {
-          const targets: number[] = []
+          if (skipPositiveSkills) continue
+          let tLen = 0
           for (let k = 0; k < opCount; k++) {
-            if (mood(opIds[k]!) < 24) targets.push(k)
+            if (readDormMood(scratchOpIds[k]!, moraleValues, hasMoraleValues, operatorMorale) < 24) {
+              scratchTargets[tLen++] = k
+            }
           }
-          const tLen = targets.length
           if (tLen > 0) {
             const val = 0.8 / tLen
-            const kind = tLen === 1 ? 'single' : 'all'
+            const isSingle = tLen === 1
             for (let k = 0; k < tLen; k++) {
-              const ti = targets[k]!
-              if (tLen === 1 && opIds[ti] === providerId) continue
-              record(opSlotIndex[ti]!, opIds[ti]!, val, kind, provider, skill)
+              const ti = scratchTargets[k]!
+              const tid = scratchOpIds[ti]!
+              if (isSingle && tid === providerId) continue
+              if (!conservative) {
+                const tslot = scratchOpSlotIndex[ti]!
+                if (isSingle) {
+                  if (val > scratchSingleVals[tslot]!) scratchSingleVals[tslot] = val
+                } else if (val > scratchAllVals[tslot]!) {
+                  scratchAllVals[tslot] = val
+                }
+                if (includeDetails) recordDormDetail(details, tid, val, isSingle ? 'single' : 'all', provider, skill)
+              }
             }
           }
           continue
         }
         case 'allAndTag': {
-          for (let k = 0; k < opCount; k++) {
-            const target = operators[k]!
-            record(opSlotIndex[k]!, opIds[k]!, 0.15 + (isLaiosSquad(target) ? 0.15 : 0), 'all', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            for (let k = 0; k < opCount; k++) {
+              const val = 0.15 + (scratchMetas[k]!.isLaios ? 0.15 : 0)
+              const tslot = scratchOpSlotIndex[k]!
+              if (val > scratchAllVals[tslot]!) scratchAllVals[tslot] = val
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, val, 'all', provider, skill)
+            }
           }
           continue
         }
         case 'dynProfession': {
-          const present = getGlobal().presentOperators
+          if (skipPositiveSkills) continue
+          const present = (global ??= buildRiicGlobalContext(config, undefined, moraleValues)).presentOperators
           let count = 0
           for (let k = 0; k < present.length && count < 4; k++) {
             if (isWanderingMedic(present[k]!)) count++
           }
           const dynamicAll = 0.06 * count
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
+          if (!conservative || dynamicAll <= 0) {
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
+          }
           continue
         }
         case 'dynPower': {
-          // User confirmed in-game on 2026-09-12: virtual stations also count for Lumen.
-          const dynamicAll = parsed.baseVal + 0.05 * getGlobal().effectivePowerStations.count
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            // User confirmed in-game on 2026-09-12: virtual stations also count for Lumen.
+            const dynamicAll = parsed.baseVal + 0.05 * (global ??= buildRiicGlobalContext(config, undefined, moraleValues)).effectivePowerStations.count
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
+          }
           continue
         }
         case 'dynHire': {
-          const dynamicAll = parsed.baseVal + parsed.stepVal * Math.max(0, config.facilities.office - 1)
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            const dynamicAll = parsed.baseVal + parsed.stepVal * Math.max(0, config.facilities.office - 1)
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
+          }
           continue
         }
         case 'dynUnfull': {
-          let unfullCount = 0
-          for (let k = 0; k < opCount; k++) {
-            if (mood(opIds[k]!) < 24) unfullCount++
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            let unfullCount = 0
+            for (let k = 0; k < opCount; k++) {
+              if (readDormMood(scratchOpIds[k]!, moraleValues, hasMoraleValues, operatorMorale) < 24) unfullCount++
+            }
+            const dynamicAll = parsed.baseVal + 0.01 * unfullCount
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
           }
-          const dynamicAll = parsed.baseVal + 0.01 * unfullCount
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
           continue
         }
         case 'dynLv': {
-          const dynamicAll = 0.15 + 0.02 * level
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            const dynamicAll = 0.15 + 0.02 * level
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
+          }
           continue
         }
         case 'dynBd': {
-          const dynamicAll = 0.2 + 0.01 * Math.floor(getGlobal().silentResonance.effective / 5)
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            const dynamicAll = 0.2 + 0.01 * Math.floor((global ??= buildRiicGlobalContext(config, undefined, moraleValues)).silentResonance.effective / 5)
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
+          }
           continue
         }
         case 'dynGroup': {
-          const present = getGlobal().presentOperators
+          if (skipPositiveSkills) continue
+          const present = (global ??= buildRiicGlobalContext(config, undefined, moraleValues)).presentOperators
           let count = 0
           for (let k = 0; k < present.length && count < 4; k++) {
             if (matchesRiicFaction(present[k]!, 'sui')) count++
           }
           const dynamicAll = 0.06 * count
-          for (let k = 0; k < opCount; k++) record(opSlotIndex[k]!, opIds[k]!, dynamicAll, 'all', provider, skill)
+          if (!conservative || dynamicAll <= 0) {
+            for (let k = 0; k < opCount; k++) {
+              const tslot = scratchOpSlotIndex[k]!
+              if (dynamicAll > scratchAllVals[tslot]!) scratchAllVals[tslot] = dynamicAll
+              if (includeDetails) recordDormDetail(details, scratchOpIds[k]!, dynamicAll, 'all', provider, skill)
+            }
+          }
           continue
         }
         case 'oneself2': {
-          record(providerSlot, providerId, 0.7 + 0.05 * Math.max(0, opCount - 1), 'self', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            const val = 0.7 + 0.05 * Math.max(0, opCount - 1)
+            scratchSelfVals[providerSlot]! += val
+            if (includeDetails) recordDormDetail(details, providerId, val, 'self', provider, skill)
+          }
           continue
         }
         case 'tired': {
-          const threshold = parsed.threshold
-          const hasAll = parsed.hasAll
-          for (let k = 0; k < opCount; k++) {
-            const tid = opIds[k]!
-            const tslot = opSlotIndex[k]!
-            if (hasAll) record(tslot, tid, 0.15, 'all', provider, skill)
-            if (mood(tid) <= threshold) record(tslot, tid, 0.1, 'fatigue', provider, skill)
+          if (skipPositiveSkills) continue
+          if (!conservative) {
+            const threshold = parsed.threshold
+            const hasAll = parsed.hasAll
+            for (let k = 0; k < opCount; k++) {
+              const tid = scratchOpIds[k]!
+              const tslot = scratchOpSlotIndex[k]!
+              if (hasAll) {
+                if (0.15 > scratchAllVals[tslot]!) scratchAllVals[tslot] = 0.15
+                if (includeDetails) recordDormDetail(details, tid, 0.15, 'all', provider, skill)
+              }
+              if (readDormMood(tid, moraleValues, hasMoraleValues, operatorMorale) <= threshold) {
+                if (0.1 > scratchFatigueVals[tslot]!) scratchFatigueVals[tslot] = 0.1
+                if (includeDetails) recordDormDetail(details, tid, 0.1, 'fatigue', provider, skill)
+              }
+            }
           }
           continue
         }
@@ -404,30 +572,39 @@ export function evaluateDormitoryRecovery(
         }
         case 'fixed': {
           if (parsed.selfValue !== null) {
-            record(providerSlot, providerId, parsed.selfValue, 'self', provider, skill)
+            const val = parsed.selfValue
+            if (!conservative || val <= 0) {
+              scratchSelfVals[providerSlot]! += val
+              if (includeDetails) recordDormDetail(details, providerId, val, 'self', provider, skill)
+            }
           }
-          if (parsed.allValue !== null) {
+          if (parsed.allValue !== null && !skipPositiveSkills) {
             let morganActive = false
-            if (provider.name === '推进之王') {
+            if (meta.isSiege) {
               for (let k = 0; k < opCount; k++) {
-                if (hasBuff(operators[k]!, 'dorm_rec_toone[000]')) {
+                if (scratchMetas[k]!.hasDormToOne) {
                   morganActive = true
                   break
                 }
               }
             }
             for (let k = 0; k < opCount; k++) {
-              const tid = opIds[k]!
+              const tid = scratchOpIds[k]!
               if (parsed.allExcludesSelf && tid === providerId) continue
-              const morganExtra = morganActive && matchesRiicIdentity(operators[k]!, 'groupId', 'glasgow') ? 0.3 : 0
-              record(opSlotIndex[k]!, tid, parsed.allValue + morganExtra, 'all', provider, skill)
+              const val = parsed.allValue + (morganActive && scratchMetas[k]!.isGlasgow ? 0.3 : 0)
+              if (!conservative || val <= 0) {
+                const tslot = scratchOpSlotIndex[k]!
+                if (val > scratchAllVals[tslot]!) scratchAllVals[tslot] = val
+                if (includeDetails) recordDormDetail(details, tid, val, 'all', provider, skill)
+              }
             }
           }
           if (parsed.singleValue !== null) {
             // The simulator may explicitly model an ineligible/absent target. That local
             // assumption wastes this bonus rather than assigning it to another resident.
             if (suppressedSingleProviders?.has(providerId)) continue
-            const candidates = eligibleSingleRecoveryTargets(operators, providerId, mood)
+            lazyMoodFn ??= (id: string) => readDormMood(id, moraleValues, hasMoraleValues, operatorMorale)
+            const candidates = eligibleSingleRecoveryTargets(scratchOperators, providerId, lazyMoodFn)
             const requested = targetByProvider?.get(providerId)
             let target: OperatorRecord | undefined
             if (requested) {
@@ -439,10 +616,10 @@ export function evaluateDormitoryRecovery(
               }
               if (target === undefined && candidates.length > 0) {
                 let best = candidates[0]!
-                let bestMood = mood(best.charId)
+                let bestMood = readDormMood(best.charId, moraleValues, hasMoraleValues, operatorMorale)
                 for (let k = 1; k < candidates.length; k++) {
                   const c = candidates[k]!
-                  const cm = mood(c.charId)
+                  const cm = readDormMood(c.charId, moraleValues, hasMoraleValues, operatorMorale)
                   if (cm < bestMood) {
                     best = c
                     bestMood = cm
@@ -454,19 +631,31 @@ export function evaluateDormitoryRecovery(
               target = candidates[0]!
             }
             if (target !== undefined) {
+              const tid = target.charId
+              let tIdx = 0
+              for (let k = 0; k < opCount; k++) {
+                if (scratchOpIds[k] === tid) {
+                  tIdx = k
+                  break
+                }
+              }
+              const tMeta = scratchMetas[tIdx]!
               let extra = false
               if (parsed.singleExtraKind === 'mhTag') {
-                extra = hasRiicTag(target, 'monsterHunter') || hasRiicTag(target, 'bubbleHunter')
+                extra = tMeta.isMonsterOrBubbleHunter
               } else if (parsed.singleExtraKind === 'named') {
                 extra = target.name === parsed.singleNamedTarget
               } else if (parsed.singleExtraKind === 'sami') {
-                extra = matchesRiicIdentity(target, 'nationId', 'sami')
+                extra = tMeta.isSami
               } else if (parsed.singleExtraKind === 'laterano') {
-                extra = matchesRiicIdentity(target, 'nationId', 'laterano')
+                extra = tMeta.isLaterano
               }
-              const tid = target.charId
-              const tIdx = opIds.indexOf(tid)
-              record(opSlotIndex[tIdx]!, tid, parsed.singleValue + (extra ? 0.45 : 0), 'single', provider, skill)
+              const val = parsed.singleValue + (extra ? 0.45 : 0)
+              if (!conservative || val <= 0) {
+                const tslot = scratchOpSlotIndex[tIdx]!
+                if (val > scratchSingleVals[tslot]!) scratchSingleVals[tslot] = val
+                if (includeDetails) recordDormDetail(details, tid, val, 'single', provider, skill)
+              }
             } else if (candidates.length > 0) {
               unquantified.push(`${provider.name}·${skill.name} (${skill.buffId})：${requested ? '指定单体目标不满足条件' : '未指定单体恢复目标'}`)
             }
@@ -481,19 +670,19 @@ export function evaluateDormitoryRecovery(
   }
 
   for (let i = 0; i < opCount; i++) {
-    const op = operators[i]!
-    const id = opIds[i]!
-    const slot = opSlotIndex[i]!
-    const fixed = hasBuff(op, 'dorm_recExcludeOther[000]')
+    const id = scratchOpIds[i]!
+    const slot = scratchOpSlotIndex[i]!
+    const meta = scratchMetas[i]!
+    const fixed = meta.hasDormExcludeOther
     let central = 0
     if (!fixed && !conservative && centralEliteMax > 0) {
-      central = centralEliteMax > centralAllMax && matchesRiicIdentity(op, 'groupId', 'elite')
+      central = centralEliteMax > centralAllMax && meta.isElite
         ? centralEliteMax
         : centralAllMax
     }
     const rate = fixed
       ? 2
-      : base + central + allVals[slot]! + singleVals[slot]! + selfVals[slot]! + fatigueVals[slot]!
+      : base + central + scratchAllVals[slot]! + scratchSingleVals[slot]! + scratchSelfVals[slot]! + scratchFatigueVals[slot]!
     rates.set(id, rate)
     if (includeDetails) {
       if (fixed) {
@@ -513,5 +702,8 @@ export function evaluateDormitoryRecovery(
     }
   }
 
+  scratchOperators.length = 0
+  scratchMetas.length = 0
+  scratchOpIds.length = 0
   return { rates, details, unquantified }
 }

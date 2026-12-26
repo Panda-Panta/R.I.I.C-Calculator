@@ -22,7 +22,7 @@ import {
 } from './controlImpact'
 import { productionRoomId, singletonChangesGlobalContext } from './productionSingletons'
 import { cachedInventoryOperatorRecords } from './staffingQuality'
-import { applyCombinationVariant, facilityCapacity, shiftSnapshot, type CombinationPlacement, type CombinationPool, type CombinationValue, type CombinationVariant } from './combinationModel'
+import { applyCombinationVariant, facilityCapacity, shiftSnapshot, type CombinationPool, type CombinationValue, type CombinationVariant } from './combinationModel'
 import { enumerateCombinationVariants } from './combinationEnumeration'
 import { ATOMIC_UNITS } from './riicAtomicUnits'
 
@@ -60,6 +60,48 @@ const DORMITORY_ROOM_INDEX: Partial<Record<MowerRoomId, number>> = {
 const NO_DETAILS = { includeDetails: false } as const
 const EMPTY_STRING_ARR: readonly string[] = []
 const ID_COLLATOR = new Intl.Collator()
+
+// Build an exact ASCII primary collation rank table from ID_COLLATOR at module load.
+// Every character in variant.id (lowercase a-z, 0-9, and ASCII punctuation) has a unique primary weight.
+const ASCII_PRIMARY_RANK = new Int8Array(128)
+const COLLATOR_ASCII_TABLE_SAFE = (() => {
+  const sample = '0123456789abcdefghijklmnopqrstuvwxyz._:=|/-'
+  const sorted = [...sample].sort((a, b) => ID_COLLATOR.compare(a, b))
+  for (let i = 1; i < sorted.length; i++) {
+    if (!(ID_COLLATOR.compare(sorted[i - 1]!, sorted[i]!) < 0)) return false
+  }
+  if (
+    !(ID_COLLATOR.compare('ch', 'd') < 0) ||
+    !(ID_COLLATOR.compare('ll', 'm') < 0) ||
+    !(ID_COLLATOR.compare('ij', 'j') < 0)
+  ) {
+    return false
+  }
+  for (let i = 0; i < sorted.length; i++) {
+    ASCII_PRIMARY_RANK[sorted[i]!.charCodeAt(0)] = i + 1
+  }
+  return true
+})()
+
+function compareVariantIds(a: string, b: string): number {
+  if (a === b) return 0
+  const aLen = a.length
+  const bLen = b.length
+  const minLen = aLen < bLen ? aLen : bLen
+  let i = 0
+  while (i < minLen && a.charCodeAt(i) === b.charCodeAt(i)) i++
+  if (i === minLen) return aLen - bLen
+  if (COLLATOR_ASCII_TABLE_SAFE) {
+    const ca = a.charCodeAt(i)
+    const cb = b.charCodeAt(i)
+    if (ca < 128 && cb < 128) {
+      const ra = ASCII_PRIMARY_RANK[ca]!
+      const rb = ASCII_PRIMARY_RANK[cb]!
+      if (ra > 0 && rb > 0) return ra - rb
+    }
+  }
+  return ID_COLLATOR.compare(a, b)
+}
 
 const GK_RHINE = 1 << 0
 const GK_BLACKSTEEL = 1 << 1
@@ -144,6 +186,13 @@ interface CachedRoomEval {
   bonus: number
 }
 
+interface CachedGlobalContext {
+  id: number
+  context: RiicGlobalContext
+  emptyDailies: (ControlDailyValue | undefined)[]
+  roomCaches: (Map<string, CachedRoomEval> | undefined)[]
+}
+
 interface BaseEvalContext {
   base: RosterWorkspace
   config: AppConfig
@@ -166,6 +215,7 @@ interface BaseEvalContext {
   baseRoomsDaily: ControlDailyValue[]
   baseRoomsDiagnostics: (readonly string[])[]
   baseContext: RiicGlobalContext
+  baseContextEntry: CachedGlobalContext
   basePresent: Set<string>
   baseActive: Set<string>
   baseMorale: Map<string, number>
@@ -173,19 +223,32 @@ interface BaseEvalContext {
   baseControlIds: readonly string[]
   baseControlHasSakiko: boolean
   baseNoMoraleOverrides: boolean
+  baseIsEmpty: boolean
   baseUnknownPresentDiags: string[]
-  globalContextCache: Map<string, { id: number; context: RiicGlobalContext }>
+  globalContextCache: Map<string, CachedGlobalContext>
   nextContextId: number
-  roomEvalCache: Map<string, CachedRoomEval>
+  scratchOutputIds: string[][]
+}
+
+function createCachedGlobalContext(id: number, context: RiicGlobalContext, roomCount: number): CachedGlobalContext {
+  return {
+    id,
+    context,
+    emptyDailies: new Array<ControlDailyValue | undefined>(roomCount),
+    roomCaches: new Array<Map<string, CachedRoomEval> | undefined>(roomCount),
+  }
 }
 
 function buildBaseEvalContext(base: RosterWorkspace, config: AppConfig, baseProj: InternalProjectionResult): BaseEvalContext {
   const outputRoomIdxById = new Map<string, number>()
-  const roomShapePrefix: string[] = new Array(config.rooms.length)
-  for (let i = 0; i < config.rooms.length; i++) {
+  const roomCount = config.rooms.length
+  const roomShapePrefix: string[] = new Array(roomCount)
+  const scratchOutputIds: string[][] = new Array(roomCount)
+  for (let i = 0; i < roomCount; i++) {
     const r = config.rooms[i]!
     outputRoomIdxById.set(r.id, i)
     roomShapePrefix[i] = `${r.type[0]}${r.level}${r.product[0]}${r.strategy[0]}${r.quality[0]}${r.specialOrder}${r.skillBonus}`
+    scratchOutputIds[i] = []
   }
 
   const outputIdxByMowerId = new Map<MowerRoomId, number>()
@@ -273,11 +336,30 @@ function buildBaseEvalContext(base: RosterWorkspace, config: AppConfig, baseProj
   if (baseNoMoraleOverrides) {
     for (const _ in config.operatorMorale) { baseNoMoraleOverrides = false; break }
   }
+  let baseIsEmpty = baseControlIds.length === 0 && config.dormitoryOccupantCount === 0
+  if (baseIsEmpty) {
+    for (let i = 0; i < roomCount; i++) {
+      if (config.rooms[i]!.operatorIds.length > 0) { baseIsEmpty = false; break }
+    }
+  }
+  if (baseIsEmpty) {
+    const fo = config.facilityOperatorIds
+    if (
+      fo.office.length > 0 ||
+      fo.reception.length > 0 ||
+      fo.workshop.length > 0 ||
+      fo.training.length > 0 ||
+      (fo.recycle !== undefined && fo.recycle.length > 0)
+    ) {
+      baseIsEmpty = false
+    }
+  }
   const baseUnknownPresentDiags: string[] = []
   for (const id of baseProj.present) {
     if (!OPERATOR_MAP.has(id)) baseUnknownPresentDiags.push(`未知在场干员：${id}`)
   }
-  const globalContextCache = new Map<string, { id: number; context: RiicGlobalContext }>()
+  const baseContextEntry = createCachedGlobalContext(0, baseProj.context, roomCount)
+  const globalContextCache = new Map<string, CachedGlobalContext>()
   const baseEvalCtx: BaseEvalContext = {
     base,
     config,
@@ -300,6 +382,7 @@ function buildBaseEvalContext(base: RosterWorkspace, config: AppConfig, baseProj
     baseRoomsDaily,
     baseRoomsDiagnostics,
     baseContext: baseProj.context,
+    baseContextEntry,
     basePresent: baseProj.present,
     baseActive: baseProj.active,
     baseMorale: baseProj.morale,
@@ -307,13 +390,14 @@ function buildBaseEvalContext(base: RosterWorkspace, config: AppConfig, baseProj
     baseControlIds,
     baseControlHasSakiko,
     baseNoMoraleOverrides,
+    baseIsEmpty,
     baseUnknownPresentDiags,
     globalContextCache,
     nextContextId: 1,
-    roomEvalCache: new Map(),
+    scratchOutputIds,
   }
   if (baseNoMoraleOverrides && config.operatorRecords !== undefined) {
-    globalContextCache.set(buildMinimalContextKey(config, config.operatorRecords), { id: 0, context: baseProj.context })
+    globalContextCache.set(buildMinimalContextKey(config, config.operatorRecords), baseContextEntry)
   }
   return baseEvalCtx
 }
@@ -331,6 +415,7 @@ const sAddedPrevMorale: (number | undefined)[] = []
 // Scratch undo buffers (0=output, 1=central, 2=dorm, 3=reception, 4=workshop, 5=office, 6=training, 7=recycle)
 const sUndoKind: number[] = []
 const sUndoRoom: (OutputRoom | undefined)[] = []
+const sUndoOutIdx: number[] = []
 const sUndoDormIdx: number[] = []
 const sUndoPrevIds: (string[] | undefined)[] = []
 const sUndoPrevCount: number[] = []
@@ -564,6 +649,192 @@ function buildMinimalContextKey(
   return `${ctrlStr}|${flagsBits}|${packed1}|${packed2}${extraKey}`
 }
 
+function buildMinimalContextKeyEmptyBase(
+  config: AppConfig,
+  records: Readonly<Record<string, OperatorRecord>>,
+  undoLen: number,
+): string {
+  const controlIds = config.controlOperatorIds
+  let hasGlady = false
+  let suiRooms = 0
+  let eliteRooms = 0
+  let suiWorkOps = 0
+  let rhineCount = 0
+  let blacksteelCount = 0
+  let seesCount = 0
+  let durinCount = 0
+  let lateranoPowerCount = 0
+  let powerRobotsCount = 0
+  let manuAbyssalCount = 0
+  let flagsBits = 0
+
+  if (controlIds.length > 0) {
+    let cSui = false
+    let cElite = false
+    for (let i = 0; i < controlIds.length; i++) {
+      const id = controlIds[i]!
+      if (id === 'char_474_glady') hasGlady = true
+      const op = records[id] ?? OPERATOR_MAP.get(id)
+      if (op === undefined) return buildMinimalContextKey(config, records)
+      const fl = getGlobalKeyFlags(op)
+      if (fl & GK_SUI) { cSui = true; suiWorkOps++ }
+      if (fl & GK_ELITE) cElite = true
+      if (fl & GK_RHINE) rhineCount++
+      if (fl & GK_BLACKSTEEL) blacksteelCount++
+      if (fl & GK_SEES) seesCount++
+      if (fl & GK_DURIN) durinCount++
+      if (fl & GK_ULPIANUS) flagsBits |= 1 << 0
+      if (fl & GK_VIGIL) flagsBits |= 1 << 1
+      if (fl & GK_INES) flagsBits |= 1 << 2
+      if (fl & GK_W) flagsBits |= 1 << 3
+    }
+    if (cSui) suiRooms++
+    if (cElite) eliteRooms++
+  }
+
+  let greyy2RoomIdx = -1
+  let powerRobotRoomMask = 0
+  const fo = config.facilityOperatorIds
+
+  for (let u = 0; u < undoLen; u++) {
+    const kind = sUndoKind[u]!
+    if (kind === 1) continue
+    if (kind === 0) {
+      const room = sUndoRoom[u]!
+      const outIdx = sUndoOutIdx[u]!
+      const ids = room.operatorIds
+      const len = ids.length
+      if (len === 0) continue
+      let rSui = false
+      let rElite = false
+      const rt = room.type
+      for (let j = 0; j < len; j++) {
+        const id = ids[j]!
+        const op = records[id] ?? OPERATOR_MAP.get(id)
+        if (op === undefined) return buildMinimalContextKey(config, records)
+        const fl = getGlobalKeyFlags(op)
+        if (fl & GK_SUI) { rSui = true; suiWorkOps++ }
+        if (fl & GK_ELITE) rElite = true
+        if (fl & GK_RHINE) {
+          if (rt === 'power') return buildMinimalContextKey(config, records)
+          rhineCount++
+        }
+        if (fl & GK_BLACKSTEEL) blacksteelCount++
+        if (fl & GK_SEES) seesCount++
+        if (fl & GK_DURIN) durinCount++
+        if (fl & GK_ULPIANUS) flagsBits |= 1 << 0
+        if (fl & GK_VIGIL) flagsBits |= 1 << 1
+        if (fl & GK_INES) flagsBits |= 1 << 2
+        if (fl & GK_W) flagsBits |= 1 << 3
+        if (rt === 'manufacture') {
+          if (hasGlady && (fl & GK_ABYSSAL)) manuAbyssalCount++
+          if (fl & GK_MAKOTO) flagsBits |= 1 << 5
+          if (id === 'char_391_rosmon') flagsBits |= 1 << 7
+        } else if (rt === 'trading') {
+          if (fl & GK_GUMMY) flagsBits |= 1 << 4
+          if (fl & GK_BUBBLE_HUNTER) return buildMinimalContextKey(config, records)
+          if (id === 'char_4046_ebnhlz') flagsBits |= 1 << 8
+          else if (id === 'char_4055_bgsnow') flagsBits |= 1 << 9
+          else if (id === 'char_478_kirara') flagsBits |= 1 << 10
+          else if (id === 'char_455_nothin') flagsBits |= 1 << 11
+        } else {
+          if (fl & GK_LATERANO) lateranoPowerCount++
+          if (fl & GK_WORK_PLATFORM) {
+            powerRobotsCount++
+            powerRobotRoomMask |= 1 << outIdx
+          }
+          if (id === 'char_1027_greyy2') { flagsBits |= 1 << 12; greyy2RoomIdx = outIdx }
+          else if (id === 'char_285_medic2') flagsBits |= 1 << 14
+          else if (id === 'char_4000_jnight') flagsBits |= 1 << 15
+        }
+      }
+      if (rSui) suiRooms++
+      if (rElite) eliteRooms++
+    } else if (kind === 2) {
+      const ids = fo.dormitories[sUndoDormIdx[u]!]!
+      const len = ids.length
+      if (len === 0) continue
+      let dSui = false
+      let dElite = false
+      for (let j = 0; j < len; j++) {
+        const id = ids[j]!
+        const op = records[id] ?? OPERATOR_MAP.get(id)
+        if (op === undefined) return buildMinimalContextKey(config, records)
+        const fl = getGlobalKeyFlags(op)
+        if (fl & GK_SPECIAL_FAC) {
+          if (id === 'char_245_cello' || id === 'char_338_iris' || id === 'char_4047_pianst' || id === 'char_4143_sensi') {
+            return buildMinimalContextKey(config, records)
+          }
+        }
+        if (fl & GK_SUI) dSui = true
+        if (fl & GK_ELITE) dElite = true
+        if (fl & GK_RHINE) rhineCount++
+        if (fl & GK_BLACKSTEEL) blacksteelCount++
+        if (fl & GK_SEES) seesCount++
+        if (fl & GK_DURIN) durinCount++
+        if (fl & GK_ULPIANUS) flagsBits |= 1 << 0
+        if (fl & GK_VIGIL) flagsBits |= 1 << 1
+      }
+      if (dSui) suiRooms++
+      if (dElite) eliteRooms++
+    } else {
+      const ids = kind === 3 ? fo.reception : kind === 4 ? fo.workshop : kind === 5 ? fo.office : kind === 6 ? fo.training : fo.recycle
+      if (ids === undefined || ids.length === 0) continue
+      let aSui = false
+      let aElite = false
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]!
+        const op = records[id] ?? OPERATOR_MAP.get(id)
+        if (op === undefined) return buildMinimalContextKey(config, records)
+        const fl = getGlobalKeyFlags(op)
+        if (fl & GK_SUI) { aSui = true; suiWorkOps++ }
+        if (fl & GK_ELITE) aElite = true
+        if (fl & GK_RHINE) rhineCount++
+        if (fl & GK_BLACKSTEEL) blacksteelCount++
+        if (fl & GK_SEES) seesCount++
+        if (fl & GK_DURIN) durinCount++
+        if (fl & GK_ULPIANUS) flagsBits |= 1 << 0
+        if (fl & GK_VIGIL) flagsBits |= 1 << 1
+        if (fl & GK_INES) flagsBits |= 1 << 2
+        if (fl & GK_W) flagsBits |= 1 << 3
+        if (kind === 5) {
+          if (id === 'char_436_whispr') flagsBits |= 1 << 16
+          else if (id === 'char_4109_baslin') flagsBits |= 1 << 17
+          else if (id === 'char_473_mberry') flagsBits |= 1 << 18
+        } else if (kind === 6 && (fl & GK_LOGOS)) {
+          flagsBits |= 1 << 6
+        }
+      }
+      if (aSui) suiRooms++
+      if (aElite) eliteRooms++
+    }
+  }
+
+  if (greyy2RoomIdx >= 0 && (powerRobotRoomMask & ~(1 << greyy2RoomIdx)) !== 0) {
+    flagsBits |= 1 << 13
+  }
+
+  const cRhine = rhineCount > 6 ? 6 : rhineCount
+  const cBs = blacksteelCount > 3 ? 3 : blacksteelCount
+  const cSees = seesCount > 4 ? 4 : seesCount
+  const cDurin = durinCount > 4 ? 4 : durinCount
+  const cSuiOps = suiWorkOps > 5 ? 5 : suiWorkOps
+  const cLat = lateranoPowerCount > 2 ? 2 : lateranoPowerCount
+  const packed1 =
+    cRhine |
+    (cBs << 3) |
+    (cSees << 5) |
+    (cDurin << 8) |
+    (cSuiOps << 11) |
+    (cLat << 14) |
+    (powerRobotsCount << 16) |
+    (manuAbyssalCount << 20)
+  const packed2 = suiRooms | (eliteRooms << 4) | (config.dormitoryOccupantCount << 8)
+  const ctrlStr = controlIds.length === 0 ? '' : controlIds.join(',')
+
+  return `${ctrlStr}|${flagsBits}|${packed1}|${packed2}`
+}
+
 function evaluateMainFast(
   ctx: BaseEvalContext,
   variant: CombinationVariant,
@@ -639,6 +910,7 @@ function evaluateMainFast(
   let auxChanged = false
   let powerChanged = false
   let anyAddedChangesContext = false
+  let anyAddedUnknown = false
   let changedOutputMask = 0
   let addedCount = 0
   const prevDormCount = config.dormitoryOccupantCount
@@ -663,6 +935,7 @@ function evaluateMainFast(
       const trimmed = op !== undefined ? addedId : resolveId(addedId).trim()
       if (trimmed.length > 0) {
         sAddedIds[addedCount++] = trimmed
+        if (!OPERATOR_MAP.has(trimmed)) anyAddedUnknown = true
       }
       if (!anyAddedChangesContext) {
         if (op === undefined || !OPERATOR_MAP.has(addedId) || singletonChangesGlobalContext(op)) {
@@ -671,7 +944,9 @@ function evaluateMainFast(
       }
     }
 
-    const newIds: string[] = []
+    const outIdx = ctx.facOutputIdx[rIdx]!
+    const newIds: string[] = outIdx >= 0 ? ctx.scratchOutputIds[outIdx]! : []
+    if (outIdx >= 0) newIds.length = 0
     for (let idx = 0; idx <= maxSlot; idx++) {
       let found: string | undefined
       for (let j = i; j < changedEntries; j++) {
@@ -689,11 +964,11 @@ function evaluateMainFast(
       }
     }
 
-    const outIdx = ctx.facOutputIdx[rIdx]!
     if (outIdx >= 0) {
       const outputRoom = ctx.outputRoomByMowerIdx[rIdx]!
       sUndoKind[undoLen] = 0
       sUndoRoom[undoLen] = outputRoom
+      sUndoOutIdx[undoLen] = outIdx
       sUndoPrevIds[undoLen] = outputRoom.operatorIds
       sUndoPrevCount[undoLen] = outputRoom.operatorCount
       sUndoPrevPower[undoLen] = outputRoom.powerStaffed
@@ -764,10 +1039,28 @@ function evaluateMainFast(
   let earlyReturn = false
   let mutatedActiveMorale = false
 
+  const ensureActiveMoraleMutated = () => {
+    if (mutatedActiveMorale) return
+    const active = ctx.baseActive
+    const morale = ctx.baseMorale
+    const zeroMoraleSet = ctx.baseZeroMoraleSet
+    const opMorale = config.operatorMorale
+    for (let i = 0; i < addedCount; i++) {
+      const id = sAddedIds[i]!
+      sAddedPrevActive[i] = active.has(id)
+      sAddedPrevMorale[i] = morale.get(id)
+      const m = (zeroMoraleSet !== null && zeroMoraleSet.has(id)) ? 0 : (opMorale[id] ?? 24)
+      morale.set(id, m)
+      if (m > 0) active.add(id)
+    }
+    mutatedActiveMorale = true
+  }
+
   try {
     const configRooms = config.rooms
+    const configRoomsLen = configRooms.length
     let productionCount = 0
-    for (let i = 0; i < configRooms.length; i++) {
+    for (let i = 0; i < configRoomsLen; i++) {
       if ((targetRoomMask & (1 << i)) !== 0) {
         productionCount += configRooms[i]!.operatorIds.length
       }
@@ -788,14 +1081,11 @@ function evaluateMainFast(
         ctx.baseNoMoraleOverrides &&
         ctx.baseUnknownPresentDiags.length === 0
 
-      let active: Set<string> | undefined
-      let morale: Map<string, number> | undefined
-      let context: RiicGlobalContext
-      let contextId = 0
+      let contextEntry: CachedGlobalContext
       let projDiagnostics: string[] | null = null
 
       if (canReuseBaseContext) {
-        context = ctx.baseContext
+        contextEntry = ctx.baseContextEntry
       } else {
         if (centralChanged) {
           if (controlIds.length > 5) throw new Error('中枢名单超过五人或含重复干员')
@@ -810,37 +1100,30 @@ function evaluateMainFast(
         if (ctx.baseUnknownPresentDiags.length > 0) {
           projDiagnostics = [...ctx.baseUnknownPresentDiags]
         }
-        active = ctx.baseActive
-        morale = ctx.baseMorale
-        const zeroMoraleSet = ctx.baseZeroMoraleSet
-        const opMorale = config.operatorMorale
-        for (let i = 0; i < addedCount; i++) {
-          const id = sAddedIds[i]!
-          sAddedPrevActive[i] = active.has(id)
-          sAddedPrevMorale[i] = morale.get(id)
-          const m = (zeroMoraleSet !== null && zeroMoraleSet.has(id)) ? 0 : (opMorale[id] ?? 24)
-          morale.set(id, m)
-          if (m > 0) active.add(id)
-          if (!ctx.basePresent.has(id) && !OPERATOR_MAP.has(id)) {
-            (projDiagnostics ??= []).push(`未知在场干员：${id}`)
+        if (anyAddedUnknown) {
+          for (let i = 0; i < addedCount; i++) {
+            const id = sAddedIds[i]!
+            if (!ctx.basePresent.has(id) && !OPERATOR_MAP.has(id)) {
+              (projDiagnostics ??= []).push(`未知在场干员：${id}`)
+            }
           }
         }
-        mutatedActiveMorale = true
 
         const ctxKey = ctx.baseNoMoraleOverrides
-          ? buildMinimalContextKey(config, records)
+          ? (ctx.baseIsEmpty ? buildMinimalContextKeyEmptyBase(config, records, undoLen) : buildMinimalContextKey(config, records))
           : buildCanonicalContextKey(ctx, config)
         const cachedCtx = ctx.globalContextCache.get(ctxKey)
         if (cachedCtx !== undefined) {
-          context = cachedCtx.context
-          contextId = cachedCtx.id
+          contextEntry = cachedCtx
         } else {
-          context = buildRiicGlobalContext(config, active, morale)
-          contextId = ctx.nextContextId++
-          ctx.globalContextCache.set(ctxKey, { id: contextId, context })
+          ensureActiveMoraleMutated()
+          const built = buildRiicGlobalContext(config, ctx.baseActive, ctx.baseMorale)
+          contextEntry = createCachedGlobalContext(ctx.nextContextId++, built, configRoomsLen)
+          ctx.globalContextCache.set(ctxKey, contextEntry)
         }
       }
 
+      const context = contextEntry.context
       const centralManuSame =
         canReuseBaseContext ||
         (context.centralManufactureBonus === ctx.baseContext.centralManufactureBonus &&
@@ -861,15 +1144,18 @@ function evaluateMainFast(
       let virtualGoldValue = 0
       let fragments = 0
       let orundum = 0
-      const roomEvalCache = ctx.roomEvalCache
-      const roomShapePrefix = ctx.roomShapePrefix
-      for (let i = 0; i < configRooms.length; i++) {
+      const emptyDailies = contextEntry.emptyDailies
+      const roomCaches = contextEntry.roomCaches
+
+      for (let i = 0; i < configRoomsLen; i++) {
         const room = configRooms[i]!
         const bit = 1 << i
         const isTarget = (targetRoomMask & bit) !== 0
         const isChanged = (changedOutputMask & bit) !== 0
+        const rOpIds = room.operatorIds
+        const rOpLen = rOpIds.length
         let reusable = false
-        if (!isTarget && !isChanged && room.operatorIds.length === 0) {
+        if (!isTarget && !isChanged && rOpLen === 0) {
           if (room.type === 'power') reusable = true
           else if (room.type === 'trading') reusable = emptyTradeSame
           else if (room.type === 'manufacture') reusable = room.product === 'gold' ? emptyGoldManuSame : centralManuSame
@@ -880,18 +1166,34 @@ function evaluateMainFast(
         if (reusable) {
           rd = ctx.baseRoomsDaily[i]!
           roomIssues = ctx.baseRoomsDiagnostics[i]!
+        } else if (rOpLen === 0 && !isTarget) {
+          const cachedEmpty = emptyDailies[i]
+          if (cachedEmpty !== undefined) {
+            rd = cachedEmpty
+            roomIssues = EMPTY_STRING_ARR
+          } else {
+            const evalRes = canReuseBaseContext
+              ? evaluateOperators(room, config, undefined, undefined, context, undefined, NO_DETAILS)
+              : (ensureActiveMoraleMutated(), evaluateOperators(room, config, ctx.baseActive, ctx.baseMorale, context, undefined, NO_DETAILS))
+            const priced = priceEvaluatedRoom(room, evalRes, config, true)
+            rd = priced.daily
+            roomIssues = priced.diagnostics
+            if (evalRes.unquantifiedSkills.length === 0 && roomIssues.length === 0) {
+              emptyDailies[i] = rd
+            }
+          }
         } else {
-          const rOpIds = room.operatorIds
-          const rOpLen = rOpIds.length
-          const opKey = rOpLen === 0 ? '' : rOpLen === 1 ? rOpIds[0]! : rOpLen === 2 ? `${rOpIds[0]!},${rOpIds[1]!}` : rOpIds.join(',')
-          const roomCacheKey = `${contextId}|${roomShapePrefix[i]!}|${opKey}`
-          const cachedRoom = roomEvalCache.get(roomCacheKey)
+          const opKey = rOpLen === 0 ? '' : rOpLen === 1 ? rOpIds[0]! : rOpLen === 2 ? `${rOpIds[0]!},${rOpIds[1]!}` : rOpLen === 3 ? `${rOpIds[0]!},${rOpIds[1]!},${rOpIds[2]!}` : rOpIds.join(',')
+          let rCache = roomCaches[i]
+          const cachedRoom = rCache !== undefined ? rCache.get(opKey) : undefined
           if (cachedRoom !== undefined) {
             rd = cachedRoom.daily
             roomIssues = EMPTY_STRING_ARR
             if (isTarget) bonus += cachedRoom.bonus
           } else {
-            const evalRes = evaluateOperators(room, config, active, morale, context, undefined, NO_DETAILS)
+            const evalRes = canReuseBaseContext
+              ? evaluateOperators(room, config, undefined, undefined, context, undefined, NO_DETAILS)
+              : (ensureActiveMoraleMutated(), evaluateOperators(room, config, ctx.baseActive, ctx.baseMorale, context, undefined, NO_DETAILS))
             const roomBonus = evalRes.efficiencyPercent - 100 - evalRes.staffBonus
             if (isTarget) {
               if (evalRes.unquantifiedSkills.length > 0) result.diagnostics.push(...evalRes.unquantifiedSkills)
@@ -901,7 +1203,8 @@ function evaluateMainFast(
             rd = priced.daily
             roomIssues = priced.diagnostics
             if (evalRes.unquantifiedSkills.length === 0 && roomIssues.length === 0) {
-              roomEvalCache.set(roomCacheKey, { daily: rd, bonus: roomBonus })
+              if (rCache === undefined) { rCache = new Map(); roomCaches[i] = rCache }
+              rCache.set(opKey, { daily: rd, bonus: roomBonus })
             }
           }
         }
@@ -994,7 +1297,11 @@ export function evaluateCombinationVariant(base: RosterWorkspace, inventory: Ope
 
 function evaluateWithRecords(base: RosterWorkspace, inventory: OperatorInventory, variant: CombinationVariant, baselineDailyScore?: number,
   records?: ReturnType<typeof inventoryOperatorRecords>, baseCtx?: BaseEvalContext): CombinationValue {
-  const hasBackup = variant.placements.some((p: CombinationPlacement) => p.role === 'backup')
+  const placements = variant.placements
+  let hasBackup = false
+  for (let i = 0; i < placements.length; i++) {
+    if (placements[i]!.role === 'backup') { hasBackup = true; break }
+  }
   if (!hasBackup && baseCtx) {
     records ??= inventoryOperatorRecords(inventory)
     return evaluateMainFast(baseCtx, variant, baselineDailyScore, records)
@@ -1049,28 +1356,40 @@ export function buildCombinationPool(base: RosterWorkspace, inventory: OperatorI
   const vLen = variants.length
   const values: CombinationValue[] = new Array(vLen)
   for (let i = 0; i < vLen; i++) {
-    values[i] = evaluateWithRecords(base, inventory, variants[i]!, baselineScore, records, baseCtx)
+    values[i] = evaluateMainFast(baseCtx!, variants[i]!, baselineScore, records)
   }
 
-  // Precompute preference scores once per variant (O(N)) to avoid O(N log N) preference lookups during sort.
+  // Precompute sort keys once per variant (O(N)) to avoid repeated lookups during sort.
   if (vLen > 1) {
-    const items: { val: CombinationValue; prefScore: number }[] = new Array(vLen)
+    const items: {
+      val: CombinationValue
+      statusRank: number
+      prefScore: number
+      perCapita: number
+      totalGain: number
+      supportCount: number
+      id: string
+    }[] = new Array(vLen)
     for (let i = 0; i < vLen; i++) {
       const val = values[i]!
-      items[i] = { val, prefScore: variantPreferenceScore(val.variant) }
+      items[i] = {
+        val,
+        statusRank: val.status === 'evaluated' ? 0 : 1,
+        prefScore: variantPreferenceScore(val.variant),
+        perCapita: val.perCapita ?? -Infinity,
+        totalGain: val.totalGain ?? -Infinity,
+        supportCount: val.supportCount,
+        id: val.variant.id,
+      }
     }
-    items.sort((x, y) => {
-      const a = x.val
-      const b = y.val
-      return (
-        (a.status === 'evaluated' ? 0 : 1) - (b.status === 'evaluated' ? 0 : 1) ||
-        y.prefScore - x.prefScore ||
-        (b.perCapita ?? -Infinity) - (a.perCapita ?? -Infinity) ||
-        (b.totalGain ?? -Infinity) - (a.totalGain ?? -Infinity) ||
-        a.supportCount - b.supportCount ||
-        ID_COLLATOR.compare(a.variant.id, b.variant.id)
-      )
-    })
+    items.sort((a, b) =>
+      (a.statusRank - b.statusRank) ||
+      (b.prefScore - a.prefScore) ||
+      (b.perCapita - a.perCapita) ||
+      (b.totalGain - a.totalGain) ||
+      (a.supportCount - b.supportCount) ||
+      compareVariantIds(a.id, b.id),
+    )
     for (let i = 0; i < vLen; i++) values[i] = items[i]!.val
   }
 

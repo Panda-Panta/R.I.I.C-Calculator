@@ -1,7 +1,6 @@
 import { eligibleSingleRecoveryTargets, hasSingleRecoverySkill } from '../engine/singleRecoveryEligibility'
 import {createSimulationActivityMonitor, type SimulationActivity} from './simulationActivity'
 import {isDeferredShiftResolved} from './shiftDeferrals'
-import {mowerCoordinationRates} from './mowerCoordinationRates'
 import {resolveInventoryProduction} from './inventorySimulation'
 import { parseProduct, serializeProduct } from '../domain/mowerProducts'
 import {createMowerClueIO} from './mowerNativeClueIO'
@@ -15,6 +14,7 @@ import {createDefaultConfig,createRoom} from '../domain/defaults'
 import { isDroneCapacity, resolveDroneCapacity } from '../domain/droneCapacity'
 import {OPERATORS,OPERATOR_MAP,type OperatorRecord} from '../domain/operators'
 import {matchesRiicFaction,matchesRiicIdentity} from '../domain/riicIdentity'
+import {hasRiicTag} from '../domain/riicTags'
 import {isWanderingMedic} from '../engine/supportRecovery'
 import {compileOperatorInventory,type OwnedOperatorInput} from '../domain/operatorInventory'
 import {validateScheduleInventory} from '../scheduler/inventoryValidation'
@@ -148,6 +148,9 @@ const OP_FLAG_DORM_POWER=128
 const OP_FLAG_DORM_PROF=256
 const OP_FLAG_DORM_GROUP=512
 const OP_FLAG_DORM_BD=1024
+const OP_FLAG_ELITE=2048
+const OP_FLAG_DURIN=4096
+const OP_FLAG_LGD=8192
 const CONTROL_DORM_DESC_RE=/所有宿舍|宿舍内所有干员|宿舍内.*精英干员/
 const WORK_PLATFORM_IDS=new Set(['char_285_medic2','char_286_cast3','char_376_therex','char_4000_jnight','char_4093_frston','char_4136_phonor','char_4188_confes','char_4227_gallus'])
 const opFlagsCache=new WeakMap<OperatorRecord,number>()
@@ -158,6 +161,9 @@ function getOpFlags(op:OperatorRecord):number {
  if(isWanderingMedic(op))flags|=OP_FLAG_WANDERING
  if(matchesRiicFaction(op,'sui'))flags|=OP_FLAG_SUI
  if(matchesRiicIdentity(op,'groupId','abyssal'))flags|=OP_FLAG_ABYSSAL
+ if(matchesRiicIdentity(op,'groupId','elite'))flags|=OP_FLAG_ELITE
+ if(hasRiicTag(op,'durin'))flags|=OP_FLAG_DURIN
+ if(matchesRiicIdentity(op,'groupId','lgd'))flags|=OP_FLAG_LGD
  if(hasSingleRecoverySkill(op))flags|=OP_FLAG_SINGLE_REC
  const skills=op.skills
  for(let i=0;i<skills.length;i++){
@@ -181,7 +187,14 @@ function getOpFlags(op:OperatorRecord):number {
 const EVAL_DEP_SCALAR=1
 const EVAL_DEP_CROSS=2
 const EVAL_DEP_TOTTER=4
+const EVAL_DEP_PRESENT=8
 const FACILITY_COUNT_RE=/每个(?:发电站|贸易站)为当前制造站/
+const PRESENT_DEP_BUFFS=new Set([
+ 'manu_prod_spd&bd[000]','manu_formula_spd&cost_bd[100]','manu_formula_spd&cost_bd[000]',
+ 'trade_ord_spd_ext[020]','trade_ord_spd_ext[021]',
+ 'trade_ord_spd_ext[001]','trade_ord_spd_ext[000]','trade_ord_spd&limit_tag[000]',
+ 'power_rec_rhine[000]',
+])
 const SCALAR_DEP_BUFFS=new Set([
  'manu_prod_spd&limit&bd[000]','manu_prod_spd_bd[400]','manu_formula_spd&dorm&lv[000]',
  'manu_prod_spd_bd[300]','manu_prod_spd_train&lv[000]','manu_bd_to_bd[000]',
@@ -216,7 +229,7 @@ function getOperatorEvalDepMask(op:OperatorRecord):number {
   const s=skills[i]!,rt=s.roomType
   if(rt!=='MANUFACTURE'&&rt!=='TRADING'&&rt!=='POWER')continue
   const b=s.buffId
-  if(CROSS_DEP_BUFFS.has(b))mask|=EVAL_DEP_CROSS
+  if(CROSS_DEP_BUFFS.has(b)){mask|=EVAL_DEP_CROSS;if(PRESENT_DEP_BUFFS.has(b))mask|=EVAL_DEP_PRESENT}
   else if(SCALAR_DEP_BUFFS.has(b)||(rt==='MANUFACTURE'&&FACILITY_COUNT_RE.test(s.description)))mask|=EVAL_DEP_SCALAR
  }
  operatorEvalDepCache.set(op,mask)
@@ -521,12 +534,13 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    if(products===lastActualProducts)return
    lastActualProducts=products
    const signature=JSON.stringify(products)
-   if(signature!==actualProductSignature){actualProductSignature=signature;rateRevision++;occupancyRevision++}
+   if(signature!==actualProductSignature){actualProductSignature=signature;productRevision++;rateRevision++;occupancyRevision++}
   }
   const automaticRecoveryTargets=new Map<string,{room:string;target:string;providerPosition:string;targetPosition:string}>()
-  let rateRevision=0,workValidRev=-1,recoveryValidRev=-1,recoveryValidOrderVer=-1,occupancyRevision=0,occMapRevision=0,moraleWriteRevision=0,moraleKeysRevision=0
+  let rateRevision=0,workValidRev=-1,recoveryValidRev=-1,recoveryValidOrderVer=-1,occupancyRevision=0,occMapRevision=0,productRevision=0,moraleWriteRevision=0,moraleKeysRevision=0
   let cachedWork:Record<string,number>={},cachedRecovery:Record<string,number>={}
   let cachedBaseConfig:ReturnType<typeof projectScheduleState>|undefined,cachedBaseConfigRevision=-1
+  let prevProjectOccMapRev=-1,prevProjectProdRev=-1,prevProjectSchedRev=-1,hasNonDormBed=false
   interface OutputRoomTemplate {
    schedIdx:number
    roomId:string
@@ -641,23 +655,26 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   const projectBaseConfig=(actualProducts:Readonly<Record<string,string>>):AppConfig=>{
    ensureBaseTemplate()
    const tpl=baseTemplateConfig!
-   let roomsChanged=false
-   let nextOutputRooms:AppConfig['rooms']|undefined
-   for(let i=0;i<baseOutputSpecs.length;i++){
-    const spec=baseOutputSpecs[i]!,prevRoom=prevOutputRooms[i]!
-    const nextIds=roomOccupantsReuse(spec.schedIdx,prevRoom.operatorIds)
-    const rawActual=actualProducts[spec.roomId]
-    const parsed=rawActual!==undefined?parseProduct(rawActual):undefined
-    const product=parsed??spec.defaultProduct
-    const nextProduct=product==='gold'||product==='exp'||product==='fragment'?product:spec.templateRoom.product
-    const nextStrategy=product==='orundum'?'orundum':'gold'
-    const nextPowerStaffed=nextIds.length>0
-    if(nextIds!==prevRoom.operatorIds||nextProduct!==prevRoom.product||nextStrategy!==prevRoom.strategy||nextPowerStaffed!==prevRoom.powerStaffed){
-     if(!roomsChanged){roomsChanged=true;nextOutputRooms=prevOutputRooms.slice()}
-     nextOutputRooms![i]={...prevRoom,operatorIds:nextIds,operatorCount:nextIds.length,product:nextProduct,strategy:nextStrategy,powerStaffed:nextPowerStaffed}
+   const dormOnlyUpdate=prevProjectOccMapRev===occMapRevision&&prevProjectProdRev===productRevision&&prevProjectSchedRev===scheduleCacheRevision&&!hasNonDormBed
+   if(!dormOnlyUpdate){
+    let roomsChanged=false
+    let nextOutputRooms:AppConfig['rooms']|undefined
+    for(let i=0;i<baseOutputSpecs.length;i++){
+     const spec=baseOutputSpecs[i]!,prevRoom=prevOutputRooms[i]!
+     const nextIds=roomOccupantsReuse(spec.schedIdx,prevRoom.operatorIds)
+     const rawActual=actualProducts[spec.roomId]
+     const parsed=rawActual!==undefined?parseProduct(rawActual):undefined
+     const product=parsed??spec.defaultProduct
+     const nextProduct=product==='gold'||product==='exp'||product==='fragment'?product:spec.templateRoom.product
+     const nextStrategy=product==='orundum'?'orundum':'gold'
+     const nextPowerStaffed=nextIds.length>0
+     if(nextIds!==prevRoom.operatorIds||nextProduct!==prevRoom.product||nextStrategy!==prevRoom.strategy||nextPowerStaffed!==prevRoom.powerStaffed){
+      if(!roomsChanged){roomsChanged=true;nextOutputRooms=prevOutputRooms.slice()}
+      nextOutputRooms![i]={...prevRoom,operatorIds:nextIds,operatorCount:nextIds.length,product:nextProduct,strategy:nextStrategy,powerStaffed:nextPowerStaffed}
+     }
     }
+    if(roomsChanged)prevOutputRooms=nextOutputRooms!
    }
-   if(roomsChanged)prevOutputRooms=nextOutputRooms!
    let dormsChanged=false,dormOccupantCount=0
    let nextDormIds:string[][]|undefined
    for(let i=0;i<baseDormIndices.length;i++){
@@ -670,41 +687,57 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     }
    }
    if(dormsChanged)prevDormIds=nextDormIds!
-   if(baseCentralIndices.length===1){
-    prevControlIds=roomOccupantsReuse(baseCentralIndices[0]!,prevControlIds)
-   }else if(baseCentralIndices.length>1){
-    const occs=state.occupants,beds=state.bedOccupants
-    const ctrl:string[]=[]
-    for(let i=0;i<baseCentralIndices.length;i++){
-     const keys=cachedRoomSlotKeys[baseCentralIndices[i]!]!
-     for(let j=0;j<keys.length;j++){const k=keys[j]!,id=occs[k]??beds[k];if(id)ctrl.push(id)}
-    }
-    prevControlIds=ctrl
-   }
-   const nextReceptionIds=baseMeetingIdx!==-1?roomOccupantsReuse(baseMeetingIdx,prevReceptionIds):EMPTY_STRING_ARRAY
-   const nextOfficeIds=baseContactIdx!==-1?roomOccupantsReuse(baseContactIdx,prevOfficeIds):EMPTY_STRING_ARRAY
-   const nextTrainingIds=baseTrainIdx!==-1?roomOccupantsReuse(baseTrainIdx,prevTrainingIds):EMPTY_STRING_ARRAY
-   const nextWorkshopIds=baseFactoryIdx!==-1?roomOccupantsReuse(baseFactoryIdx,prevWorkshopIds):EMPTY_STRING_ARRAY
-   const nextRecycleIds=baseRecycleIdx!==-1?roomOccupantsReuse(baseRecycleIdx,prevRecycleIds):EMPTY_STRING_ARRAY
-   if(dormsChanged||nextReceptionIds!==prevReceptionIds||nextOfficeIds!==prevOfficeIds||nextTrainingIds!==prevTrainingIds||nextWorkshopIds!==prevWorkshopIds||nextRecycleIds!==prevRecycleIds){
-    prevReceptionIds=nextReceptionIds
-    prevOfficeIds=nextOfficeIds
-    prevWorkshopIds=nextWorkshopIds
-    prevRecycleIds=nextRecycleIds
-    if(nextTrainingIds!==prevTrainingIds){
-     prevTrainingIds=nextTrainingIds
-     if(!hasExplicitTrainingOverride){
-      prevEfficiencyResources={...prevEfficiencyResources!,trainingOperatorIds:nextTrainingIds}
+   if(dormOnlyUpdate){
+    if(dormsChanged){
+     prevFacilityOperatorIds={
+      dormitories:prevDormIds,
+      reception:prevReceptionIds,
+      office:prevOfficeIds,
+      training:prevTrainingIds,
+      workshop:prevWorkshopIds,
+      ...(baseRecycleIdx!==-1?{recycle:prevRecycleIds}:{}),
      }
     }
-    prevFacilityOperatorIds={
-     dormitories:prevDormIds,
-     reception:prevReceptionIds,
-     office:prevOfficeIds,
-     training:prevTrainingIds,
-     workshop:prevWorkshopIds,
-     ...(baseRecycleIdx!==-1?{recycle:prevRecycleIds}:{}),
+   }else{
+    if(baseCentralIndices.length===1){
+     prevControlIds=roomOccupantsReuse(baseCentralIndices[0]!,prevControlIds)
+    }else if(baseCentralIndices.length>1){
+     const occs=state.occupants,beds=state.bedOccupants
+     const ctrl:string[]=[]
+     for(let i=0;i<baseCentralIndices.length;i++){
+      const keys=cachedRoomSlotKeys[baseCentralIndices[i]!]!
+      for(let j=0;j<keys.length;j++){const k=keys[j]!,id=occs[k]??beds[k];if(id)ctrl.push(id)}
+     }
+     prevControlIds=ctrl
     }
+    const nextReceptionIds=baseMeetingIdx!==-1?roomOccupantsReuse(baseMeetingIdx,prevReceptionIds):EMPTY_STRING_ARRAY
+    const nextOfficeIds=baseContactIdx!==-1?roomOccupantsReuse(baseContactIdx,prevOfficeIds):EMPTY_STRING_ARRAY
+    const nextTrainingIds=baseTrainIdx!==-1?roomOccupantsReuse(baseTrainIdx,prevTrainingIds):EMPTY_STRING_ARRAY
+    const nextWorkshopIds=baseFactoryIdx!==-1?roomOccupantsReuse(baseFactoryIdx,prevWorkshopIds):EMPTY_STRING_ARRAY
+    const nextRecycleIds=baseRecycleIdx!==-1?roomOccupantsReuse(baseRecycleIdx,prevRecycleIds):EMPTY_STRING_ARRAY
+    if(dormsChanged||nextReceptionIds!==prevReceptionIds||nextOfficeIds!==prevOfficeIds||nextTrainingIds!==prevTrainingIds||nextWorkshopIds!==prevWorkshopIds||nextRecycleIds!==prevRecycleIds){
+     prevReceptionIds=nextReceptionIds
+     prevOfficeIds=nextOfficeIds
+     prevWorkshopIds=nextWorkshopIds
+     prevRecycleIds=nextRecycleIds
+     if(nextTrainingIds!==prevTrainingIds){
+      prevTrainingIds=nextTrainingIds
+      if(!hasExplicitTrainingOverride){
+       prevEfficiencyResources={...prevEfficiencyResources!,trainingOperatorIds:nextTrainingIds}
+      }
+     }
+     prevFacilityOperatorIds={
+      dormitories:prevDormIds,
+      reception:prevReceptionIds,
+      office:prevOfficeIds,
+      training:prevTrainingIds,
+      workshop:prevWorkshopIds,
+      ...(baseRecycleIdx!==-1?{recycle:prevRecycleIds}:{}),
+     }
+    }
+    prevProjectOccMapRev=occMapRevision
+    prevProjectProdRev=productRevision
+    prevProjectSchedRev=scheduleCacheRevision
    }
    return {
     ...tpl,
@@ -890,8 +923,16 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   moraleExternalWriteGen++
   cachedMoraleKeys=nextKeys
  }
+ const updateHasNonDormBed=()=>{
+  hasNonDormBed=false
+  for(let i=0;i<lastBedKeys.length;i++){
+   const k=lastBedKeys[i]!
+   if(k.charCodeAt(0)!==100||!k.startsWith('dorm')){hasNonDormBed=true;break}
+  }
+ }
  snapshotStringMap(state.occupants,lastOccKeys,lastOccVals)
  snapshotStringMap(state.bedOccupants,lastBedKeys,lastBedVals)
+ updateHasNonDormBed()
  snapshotMoraleFull()
  steadyStateSynced=!orderClockFactory
  let cachedAdvanceDerivsRef:Record<string,number>|undefined
@@ -1066,8 +1107,10 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(state.bedOccupants!==trackedBeds){
    trackedBeds=state.bedOccupants
    snapshotStringMap(state.bedOccupants,lastBedKeys,lastBedVals)
+   updateHasNonDormBed()
    rateRevision++;occupancyRevision++;configOrRefChanged=true
   }else if((inSettle||force)&&(!useEpochs||syncedBedEpoch!==physEpochs.bed)&&checkStringMapChanged(state.bedOccupants,lastBedKeys,lastBedVals)){
+   updateHasNonDormBed()
    rateRevision++;occupancyRevision++
   }
   if(state.morale!==trackedMorale){
@@ -1097,18 +1140,75 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  }
  let cachedWorkOccupants:(string|undefined)[]=[],cachedWorkOccRev=-1
  const getWorkOccupants=():readonly (string|undefined)[]=>{
-  if(cachedWorkOccRev!==occupancyRevision){
+  if(cachedWorkOccRev!==occMapRevision){
    const workPositions=getWorkPositions()
    cachedWorkOccupants=new Array(workPositions.length)
    for(let i=0;i<workPositions.length;i++)cachedWorkOccupants[i]=state.occupants[workPositions[i]!.id]
-   cachedWorkOccRev=occupancyRevision
+   cachedWorkOccRev=occMapRevision
   }
   return cachedWorkOccupants
  }
- let cachedEvalVersion=-1,cachedZeroMorale='',cachedMoodEffCode=-1,cachedTemporalPhase=''
+ let cachedZeroMoraleOccRev=-1,cachedZeroMoraleWriteRev=-1
+ let cachedZeroMoraleIds:string[]=EMPTY_STRING_ARRAY,cachedZeroMoraleKeyStr='',cachedZeroMoraleHasMissing=false
+ const getZeroMoraleSnapshot=(sm:Record<string,number>):{ids:string[];key:string;hasMissing:boolean}=>{
+  if(cachedZeroMoraleOccRev!==occMapRevision||cachedZeroMoraleWriteRev!==moraleWriteRevision){
+   const workOccupants=getWorkOccupants()
+   let ids:string[]=EMPTY_STRING_ARRAY
+   let hasMissing=false
+   for(let i=0;i<workOccupants.length;i++){
+    const id=workOccupants[i]
+    if(id!==undefined){
+     const m=sm[id]
+     if(m===undefined){hasMissing=true}
+     else if(m<=0){
+      if(ids===EMPTY_STRING_ARRAY)ids=[id]
+      else ids.push(id)
+     }
+    }
+   }
+   cachedZeroMoraleIds=ids
+   cachedZeroMoraleKeyStr=ids.length?ids.join(','):''
+   cachedZeroMoraleHasMissing=hasMissing
+   cachedZeroMoraleOccRev=occMapRevision
+   cachedZeroMoraleWriteRev=moraleWriteRevision
+  }
+  return {ids:cachedZeroMoraleIds,key:cachedZeroMoraleKeyStr,hasMissing:cachedZeroMoraleHasMissing}
+ }
+ let cachedEvalVersion=-1,cachedEvalOccMapRev=-1,cachedEvalProdRev=-1,cachedEvalSchedRev=-1,cachedEvalDormGlobalSig=-1,cachedEvalDormHitOccRev=-1,cachedEvalHasPresentDep=true
+ let cachedZeroMorale='',cachedMoodEffCode=-1,cachedTemporalPhase=''
  let cachedStaticEvalKey=0,cachedFrameRateRev=-1
  let cachedEvaluations:ProductionFrame['evaluations']|undefined
  let cachedGlobalContext:ReturnType<typeof buildRiicGlobalContext>|undefined
+ const computeDormGlobalSig=(base:AppConfig):number=>{
+  if(state.config.mowerSourcePlan===undefined)return -1
+  const dorms=base.facilityOperatorIds.dormitories
+  const dLen=dorms.length
+  if(dLen>4||base.dormitoryOccupantCount>31)return -1
+  let suiDorms=0,eliteDorms=0,iris=0,czerny=0,virtuosa=0,senshi=0,durinCount=0,lgdCount=0
+  for(let i=0;i<dLen;i++){
+   const dorm=dorms[i]!
+   let hasSui=false,hasElite=false
+   for(let j=0;j<dorm.length;j++){
+    const id=dorm[j]!
+    if(entered.has(id))return -1
+    if(id==='char_338_iris'){if(iris!==0)return -1;iris=i+1}
+    else if(id==='char_4047_pianst'){if(czerny!==0)return -1;czerny=i+1}
+    else if(id==='char_245_cello'){if(virtuosa!==0||dorm.length>5)return -1;virtuosa=dorm.length}
+    else if(id==='char_4143_sensi'){if(senshi!==0)return -1;senshi=i+1}
+    const op=operatorFor(base,id)
+    if(op!==undefined){
+     const flags=getOpFlags(op)
+     if((flags&OP_FLAG_SUI)!==0)hasSui=true
+     if((flags&OP_FLAG_ELITE)!==0)hasElite=true
+     if((flags&OP_FLAG_DURIN)!==0&&durinCount<4)durinCount++
+     if((flags&OP_FLAG_LGD)!==0&&lgdCount<4)lgdCount++
+    }
+   }
+   if(hasSui)suiDorms++
+   if(hasElite)eliteDorms++
+  }
+  return base.dormitoryOccupantCount|(suiDorms<<5)|(eliteDorms<<8)|(iris<<11)|(czerny<<14)|(virtuosa<<17)|(senshi<<20)|(durinCount<<23)|(lgdCount<<26)
+ }
  interface DormCacheEntry {
   roomId:string
   dormLevel:number
@@ -1122,6 +1222,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   valid:boolean
   scheduleRev:number
   dormMoodMask:number
+  dormMoodMoraleWriteRev:number
   centralDormKey:string
   orderVer:number
   powerCount:number
@@ -1132,7 +1233,9 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   globalMask:number
   tiredMask:number
   providers:string[]
-  rates:[string,number][]
+  confirmedSig:string
+  rateIds:string[]
+  rateVals:number[]
  }
  const dormRecoveryCache:DormCacheEntry[]=[]
  let dormCacheGeneration=0,lastRecoveryDormGen=-1,lastRecoveryDormCount=-1
@@ -1183,6 +1286,72 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   }
   return powerCount+greyBonus+eunectesBonus
  }
+ const computeSilentResonanceEffective=(c:AppConfig,zeroIds:readonly string[]):number=>{
+  const override=c.efficiencyResources.tradingPerceptionInformation
+  if(override>0)return override
+  const hasZero=zeroIds.length>0
+  const isActive=(id:string)=>!hasZero||!zeroIds.includes(id)
+  let ebenholzActive=false,rosmontisActive=false
+  const rooms=c.rooms
+  for(let i=0;i<rooms.length;i++){
+   const r=rooms[i]!
+   if(r.type==='trading'){
+    if(!ebenholzActive&&r.operatorIds.includes('char_4046_ebnhlz'))ebenholzActive=isActive('char_4046_ebnhlz')
+   }else if(r.type==='manufacture'){
+    if(!rosmontisActive&&r.operatorIds.includes('char_391_rosmon'))rosmontisActive=isActive('char_391_rosmon')
+   }
+  }
+  const dorms=c.facilityOperatorIds.dormitories
+  const dormLevels=c.facilities.dormitories
+  const officeIds=c.facilityOperatorIds.office
+  let perceptionValue=0
+  if(ebenholzActive){
+   perceptionValue+=c.dormitoryOccupantCount
+   if(rosmontisActive)perceptionValue+=c.dormitoryOccupantCount
+   if(officeIds.includes('char_436_whispr')&&isActive('char_436_whispr')&&hasOperatorSkill(c,'char_436_whispr','hire_spd_bd_n1[000]')){
+    perceptionValue+=Math.max(0,c.facilities.office-1)*10
+   }
+   const ctrl=c.controlOperatorIds
+   for(let i=0;i<ctrl.length;i++){
+    const id=ctrl[i]!
+    if(id==='char_2015_dusk'&&isActive(id)&&(c.operatorMorale.char_2015_dusk??24)>12)perceptionValue+=10
+    else if(id==='char_2023_ling'&&isActive(id)&&hasOperatorSkill(c,id,'control_costToBD[000]')&&(c.operatorMorale.char_2023_ling??24)<=12)perceptionValue+=10
+   }
+   for(let i=0;i<dorms.length;i++){
+    const ids=dorms[i]!,level=dormLevels[i]??0
+    let hasIris=false,hasCzerny=false
+    for(let j=0;j<ids.length;j++){
+     const id=ids[j]!
+     if(id==='char_338_iris')hasIris=true
+     else if(id==='char_4047_pianst')hasCzerny=true
+    }
+    if(hasIris&&hasOperatorSkill(c,'char_338_iris','dorm_rec_bd_n1_n2[000]')&&hasOperatorSkill(c,'char_338_iris','dorm_rec_bd_n1[000]'))perceptionValue+=level
+    if(hasCzerny&&hasOperatorSkill(c,'char_4047_pianst','dorm_rec_bd_n1[100]'))perceptionValue+=level
+   }
+  }
+  let directResonanceValue=0
+  if(officeIds.includes('char_4109_baslin')&&isActive('char_4109_baslin')&&hasOperatorSkill(c,'char_4109_baslin','hire_spd_bd_n1_n1[300]')){
+   directResonanceValue+=Math.max(0,c.facilities.office-1)*15
+  }
+  for(let i=0;i<dorms.length;i++){
+   const ids=dorms[i]!
+   if(!ids.includes('char_245_cello'))continue
+   if(ids.length<=1){
+    if(ids.length===1&&operatorFor(c,ids[0]!)!==undefined)directResonanceValue+=1
+   }else{
+    flagCountSeen.clear()
+    let amt=0
+    for(let j=0;j<ids.length;j++){
+     const id=ids[j]!
+     if(!flagCountSeen.has(id)&&operatorFor(c,id)!==undefined){flagCountSeen.add(id);amt++}
+    }
+    directResonanceValue+=amt
+   }
+  }
+  return perceptionValue+directResonanceValue
+ }
+ const dormStubGlobal={effectivePowerStations:{count:0},silentResonance:{effective:0}} as unknown as ReturnType<typeof buildRiicGlobalContext>
+ let cachedGlobalResOccRev=-1,cachedGlobalResZeroKey='',cachedGlobalResLingDusk=-1,cachedGlobalResVal=-1
  const flagCountSeen=new Set<string>()
  const countPresentFlagCapped4=(c:AppConfig,flagBit:number):number=>{
   flagCountSeen.clear()
@@ -1209,57 +1378,76 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(count<4)scan(c.efficiencyResources.extraWorkplaceOperatorIds)
   return count
  }
-  let cachedWorkRateOccRev=-1,cachedWorkZeroKey='',cachedWorkLingDusk=-1,cachedWorkGladiiaMask=-1,lastWorkWasBoundary=false
+  let cachedWorkRateOccMapRev=-1,cachedWorkRateProdRev=-1,cachedWorkRateSchedRev=-1,cachedWorkDormCount=-1,cachedWorkZeroKey='',cachedWorkLingDusk=-1,cachedWorkGladiiaMask=-1,cachedWorkGladiiaDormKey='',lastWorkWasBoundary=false
   let workDataGen=0,recoveryDataGen=0
-  let cachedGladiiaOccRev=-1,cachedGladiiaInControl=false,cachedDormAbyssalIds:string[]=EMPTY_STRING_ARRAY
-  const getGladiiaDormAbyssalMask=(base:AppConfig,sm:Record<string,number>):number=>{
-   if(cachedGladiiaOccRev!==occupancyRevision){
-    cachedGladiiaOccRev=occupancyRevision
-    let hasGladiia=false
-    const ctrl=base.controlOperatorIds
-    for(let i=0;i<ctrl.length;i++){
-     const id=ctrl[i]!
-     if(id==='char_474_glady'||operatorFor(base,id)?.name==='歌蕾蒂娅'){hasGladiia=true;break}
-    }
-    cachedGladiiaInControl=hasGladiia
-    if(hasGladiia){
-     const ids:string[]=[]
-     const dorms=base.facilityOperatorIds.dormitories
-     for(let i=0;i<dorms.length;i++){
-      const d=dorms[i]!
-      for(let j=0;j<d.length;j++){
-       const id=d[j]!,op=operatorFor(base,id)
-       if(op!==undefined&&(getOpFlags(op)&OP_FLAG_ABYSSAL)!==0&&!ids.includes(id))ids.push(id)
-      }
-     }
-     cachedDormAbyssalIds=ids.length>0?ids:EMPTY_STRING_ARRAY
-    }else{
-     cachedDormAbyssalIds=EMPTY_STRING_ARRAY
+  let cachedWorkDepOccMapRev=-1,cachedWorkDepSchedRev=-1,cachedGladiiaInControl=false,cachedWorkNeedsDormCount=false
+  let cachedGladiiaDormOccRev=-1,cachedDormAbyssalIds:string[]=EMPTY_STRING_ARRAY,cachedDormAbyssalKey=''
+  const syncWorkDepFlags=(base:AppConfig)=>{
+   if(cachedWorkDepOccMapRev===occMapRevision&&cachedWorkDepSchedRev===scheduleCacheRevision)return
+   cachedWorkDepOccMapRev=occMapRevision
+   cachedWorkDepSchedRev=scheduleCacheRevision
+   let hasGladiia=false,needsDormCount=false
+   const ctrl=base.controlOperatorIds
+   for(let i=0;i<ctrl.length;i++){
+    const id=ctrl[i]!
+    if(id==='char_474_glady'||operatorFor(base,id)?.name==='歌蕾蒂娅')hasGladiia=true
+    else if(id==='char_4184_dolris')needsDormCount=true
+   }
+   if(!needsDormCount){
+    const rooms=base.rooms
+    for(let i=0;i<rooms.length;i++){
+     const r=rooms[i]!
+     if(r.type==='trading'&&r.operatorIds.includes('char_455_nothin')){needsDormCount=true;break}
     }
    }
-   if(!cachedGladiiaInControl||cachedDormAbyssalIds.length===0)return 0
+   cachedGladiiaInControl=hasGladiia
+   cachedWorkNeedsDormCount=needsDormCount
+  }
+  const getGladiiaDormAbyssalState=(base:AppConfig,sm:Record<string,number>):number=>{
+   syncWorkDepFlags(base)
+   if(!cachedGladiiaInControl){cachedDormAbyssalIds=EMPTY_STRING_ARRAY;cachedDormAbyssalKey='';return 0}
+   if(cachedGladiiaDormOccRev!==occupancyRevision){
+    cachedGladiiaDormOccRev=occupancyRevision
+    const ids:string[]=[]
+    const dorms=base.facilityOperatorIds.dormitories
+    for(let i=0;i<dorms.length;i++){
+     const d=dorms[i]!
+     for(let j=0;j<d.length;j++){
+      const id=d[j]!,op=operatorFor(base,id)
+      if(op!==undefined&&(getOpFlags(op)&OP_FLAG_ABYSSAL)!==0&&!ids.includes(id))ids.push(id)
+     }
+    }
+    cachedDormAbyssalIds=ids.length>0?ids:EMPTY_STRING_ARRAY
+    cachedDormAbyssalKey=ids.length>0?ids.join(','):''
+   }
+   if(cachedDormAbyssalIds.length===0)return 0
    let mask=0
    for(let i=0;i<cachedDormAbyssalIds.length;i++){
     if((sm[cachedDormAbyssalIds[i]!]??24)>=24-EPS)mask|=1<<i
    }
    return mask
   }
+  let cachedControlDormSourceRef:readonly string[]|undefined,cachedControlDormIds:string[]=EMPTY_STRING_ARRAY
+  let cachedUpdateConfig:AppConfig|undefined,cachedUpdateConfigBase:AppConfig|undefined,cachedUpdateConfigMorale:Record<string,number>|undefined,cachedUpdateConfigZeroIds:string[]|undefined
   const updateRates=(needWork:boolean,needRecovery:boolean)=>{
    const recoveryOrderVersion=state.mowerSource?.data.recoveryOrderVersion??0
    if(steadyStateSynced&&!inSettle){
-    refreshProductRevision()
+    if(currentProducts()!==lastActualProducts)refreshProductRevision()
    }else{
     syncTrackedReferences()
-    refreshProductRevision()
+    if(currentProducts()!==lastActualProducts)refreshProductRevision()
    }
-   let doWork=needWork&&workValidRev!==rateRevision
-   let doRecovery=needRecovery&&(recoveryValidRev!==rateRevision||recoveryValidOrderVer!==recoveryOrderVersion)
+   const doWork=needWork&&workValidRev!==rateRevision
+   const doRecovery=needRecovery&&(recoveryValidRev!==rateRevision||recoveryValidOrderVer!==recoveryOrderVersion)
    if(!doWork&&!doRecovery)return
+   updateRatesSlow(doWork,doRecovery,recoveryOrderVersion)
+  }
+  const updateRatesSlow=(doWork:boolean,doRecovery:boolean,recoveryOrderVersion:number)=>{
    ensureThresholdMasks(true)
    let hasBoundaryHit=false
    const tmLen=thresholdMaskIds.length
+   const sm=state.morale
    if(tmLen>0){
-    const sm=state.morale
     for(let i=0;i<tmLen;i++){
      const m=sm[thresholdMaskIds[i]!]
      if(m===undefined)continue
@@ -1274,33 +1462,39 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    }
    if(hasBoundaryHit){doWork=true;doRecovery=true}
    const base=ensureBaseConfig()
-   const workOccupants=getWorkOccupants()
-   const sm=state.morale
-   let zeroMoraleOperatorIds:string[]=EMPTY_STRING_ARRAY
-   for(let i=0;i<workOccupants.length;i++){
-    const id=workOccupants[i]
-    if(id!==undefined&&(sm[id]??24)<=0){
-     if(zeroMoraleOperatorIds===EMPTY_STRING_ARRAY)zeroMoraleOperatorIds=[id]
-     else zeroMoraleOperatorIds.push(id)
-    }
-   }
-   const zeroMoraleKey=zeroMoraleOperatorIds.length?zeroMoraleOperatorIds.join(','):''
+   const zeroSnap=getZeroMoraleSnapshot(sm)
+   const zeroMoraleOperatorIds=zeroSnap.ids
+   const zeroMoraleKey=zeroSnap.key
    const lingDuskCodePre=((sm.char_2023_ling??24)>12?1:0)|((sm.char_2015_dusk??24)>12?2:0)
-   const operatorMorale:Record<string,number>=hasBoundaryHit?{...sm}:sm
-   const c:AppConfig={...base,operatorMorale,zeroMoraleOperatorIds}
+   let c:AppConfig
+   if(hasBoundaryHit){
+    c={...base,operatorMorale:{...sm},zeroMoraleOperatorIds}
+   }else if(cachedUpdateConfig!==undefined&&cachedUpdateConfigBase===base&&cachedUpdateConfigMorale===sm&&cachedUpdateConfigZeroIds===zeroMoraleOperatorIds){
+    c=cachedUpdateConfig
+   }else{
+    c={...base,operatorMorale:sm,zeroMoraleOperatorIds}
+    cachedUpdateConfig=c;cachedUpdateConfigBase=base;cachedUpdateConfigMorale=sm;cachedUpdateConfigZeroIds=zeroMoraleOperatorIds
+   }
    let atBoundary=false
    if(doWork){
-    const gladiiaMask=hasBoundaryHit?-1:getGladiiaDormAbyssalMask(base,sm)
+    const gladiiaMask=hasBoundaryHit?-1:getGladiiaDormAbyssalState(base,sm)
+    const gladiiaDormKey=cachedGladiiaInControl?cachedDormAbyssalKey:''
+    const dormWorkCount=cachedWorkNeedsDormCount?base.dormitoryOccupantCount:0
     if(
      !hasBoundaryHit&&
      !lastWorkWasBoundary&&
-     occupancyRevision===cachedWorkRateOccRev&&
+     occMapRevision===cachedWorkRateOccMapRev&&
+     productRevision===cachedWorkRateProdRev&&
+     scheduleCacheRevision===cachedWorkRateSchedRev&&
+     dormWorkCount===cachedWorkDormCount&&
      zeroMoraleKey===cachedWorkZeroKey&&
      lingDuskCodePre===cachedWorkLingDusk&&
-     gladiiaMask===cachedWorkGladiiaMask
+     gladiiaMask===cachedWorkGladiiaMask&&
+     gladiiaDormKey===cachedWorkGladiiaDormKey
     ){
      workValidRev=rateRevision
     }else{
+     const workOccupants=getWorkOccupants()
      const snapshot=currentMoraleRates(c,{includeDetails:false})
      for(const message of snapshot.unquantified)diagnostic('UNQUANTIFIED_WORK_RATE',message)
      let work=snapshot.rates
@@ -1343,10 +1537,14 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       }
      }
      workDataGen++
-     cachedWorkRateOccRev=occupancyRevision
+     cachedWorkRateOccMapRev=occMapRevision
+     cachedWorkRateProdRev=productRevision
+     cachedWorkRateSchedRev=scheduleCacheRevision
+     cachedWorkDormCount=dormWorkCount
      cachedWorkZeroKey=zeroMoraleKey
      cachedWorkLingDusk=lingDuskCodePre
      cachedWorkGladiiaMask=gladiiaMask
+     cachedWorkGladiiaDormKey=gladiiaDormKey
      lastWorkWasBoundary=hasBoundaryHit
      workValidRev=rateRevision
     }
@@ -1355,15 +1553,24 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     const dorms=cachedDormRooms
     const lingDuskCode=atBoundary?(((c.operatorMorale.char_2023_ling??24)>12?1:0)|((c.operatorMorale.char_2015_dusk??24)>12?2:0)):lingDuskCodePre
     const controlIds=c.controlOperatorIds
-    let centralDormKey=''
-    for(let i=0;i<controlIds.length;i++){
-     const id=controlIds[i]!
-     if((c.operatorMorale[id]??24)>0&&(zeroMoraleOperatorIds.length===0||!zeroMoraleOperatorIds.includes(id))){
-      const op=operatorFor(c,id)
+    if(controlIds!==cachedControlDormSourceRef){
+     cachedControlDormSourceRef=controlIds
+     let cdIds:string[]=EMPTY_STRING_ARRAY
+     for(let i=0;i<controlIds.length;i++){
+      const id=controlIds[i]!,op=operatorFor(c,id)
       if(op!==undefined&&(getOpFlags(op)&OP_FLAG_CONTROL_DORM)!==0){
-       if(centralDormKey)centralDormKey+=','
-       centralDormKey+=id
+       if(cdIds===EMPTY_STRING_ARRAY)cdIds=[id]
+       else cdIds.push(id)
       }
+     }
+     cachedControlDormIds=cdIds
+    }
+    let centralDormKey=''
+    for(let i=0;i<cachedControlDormIds.length;i++){
+     const id=cachedControlDormIds[i]!
+     if((c.operatorMorale[id]??24)>0&&(zeroMoraleOperatorIds.length===0||!zeroMoraleOperatorIds.includes(id))){
+      if(centralDormKey)centralDormKey+=','
+      centralDormKey+=id
      }
     }
     let sharedGlobal:ReturnType<typeof buildRiicGlobalContext>|undefined=
@@ -1375,9 +1582,16 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       ? cachedGlobalContext
       : undefined
     const getSharedGlobal=()=>sharedGlobal??=buildRiicGlobalContext(c,undefined,EMPTY_MORALE_MAP)
-    let cachedPowerCount=-1,cachedWanderingCount=-1,cachedSuiCount=-1,cachedResonanceTier=-1
+    let cachedPowerCount=-1,cachedWanderingCount=-1,cachedSuiCount=-1,cachedResonanceEff=-1,cachedResonanceTier=-1
     let confirmedTargets:ReturnType<typeof mowerConfirmedRecoveryTargets>|undefined
     let confirmedTargetsComputed=false
+    const getConfirmedTargets=()=>{
+     if(!confirmedTargetsComputed){
+      confirmedTargetsComputed=true
+      confirmedTargets=state.mowerSource?mowerConfirmedRecoveryTargets(state.mowerSource.data):undefined
+     }
+     return confirmedTargets
+    }
     const trackProviders=automaticRecoveryTargets.size>0
     if(trackProviders)presentProvidersScratch.clear()
     const mowerOps=state.mowerSource?.data.operators
@@ -1454,17 +1668,22 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
         }
        }
       }
-      entry={roomId:room.roomId,dormLevel,dormAtmo,idsRef:ids,ids:ids.slice(),hasMop,mopRoom,mopIndex,mopVer,valid:false,scheduleRev:-1,dormMoodMask:-1,centralDormKey:'',orderVer:-1,powerCount:-1,wanderingCount:-1,suiCount:-1,resonanceTier:-1,hasSingle,globalMask,tiredMask,providers,rates:[]}
+      entry={roomId:room.roomId,dormLevel,dormAtmo,idsRef:ids,ids:ids.slice(),hasMop,mopRoom,mopIndex,mopVer,valid:false,scheduleRev:-1,dormMoodMask:-1,dormMoodMoraleWriteRev:-1,centralDormKey:'',orderVer:-1,powerCount:-1,wanderingCount:-1,suiCount:-1,resonanceTier:-1,hasSingle,globalMask,tiredMask,providers,confirmedSig:'',rateIds:[],rateVals:[]}
       dormRecoveryCache[index]=entry
      }
      const e=entry!
-     let dormMoodMask=0
-     for(let j=0;j<ids.length;j++){
-      const m=c.operatorMorale[ids[j]!]??24
-      let bits=m<24-EPS?1:0
-      if((e.tiredMask&MASK_18)!==0&&m<=18)bits|=2
-      if((e.tiredMask&MASK_20)!==0&&m<=20)bits|=4
-      dormMoodMask|=bits<<(j*3)
+     let dormMoodMask:number
+     if(!atBoundary&&e.valid&&e.dormMoodMoraleWriteRev===moraleWriteRevision){
+      dormMoodMask=e.dormMoodMask
+     }else{
+      dormMoodMask=0
+      for(let j=0;j<ids.length;j++){
+       const m=c.operatorMorale[ids[j]!]??24
+       let bits=m<24-EPS?1:0
+       if((e.tiredMask&MASK_18)!==0&&m<=18)bits|=2
+       if((e.tiredMask&MASK_20)!==0&&m<=20)bits|=4
+       dormMoodMask|=bits<<(j*3)
+      }
      }
      let pCount=-1,wCount=-1,sCount=-1,rTier=-1
      if(e.globalMask!==0){
@@ -1495,7 +1714,15 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        sCount=cachedSuiCount
       }
       if((gm&GLOBAL_BD)!==0){
-       if(cachedResonanceTier===-1)cachedResonanceTier=Math.floor(getSharedGlobal().silentResonance.effective/5)
+       if(cachedResonanceTier===-1){
+        if(!atBoundary&&cachedGlobalResOccRev===occupancyRevision&&cachedGlobalResZeroKey===zeroMoraleKey&&cachedGlobalResLingDusk===lingDuskCode){
+         cachedResonanceEff=cachedGlobalResVal
+        }else{
+         cachedResonanceEff=sharedGlobal!==undefined?sharedGlobal.silentResonance.effective:computeSilentResonanceEffective(c,zeroMoraleOperatorIds)
+         if(!atBoundary){cachedGlobalResOccRev=occupancyRevision;cachedGlobalResZeroKey=zeroMoraleKey;cachedGlobalResLingDusk=lingDuskCode;cachedGlobalResVal=cachedResonanceEff}
+        }
+        cachedResonanceTier=Math.floor(cachedResonanceEff/5)
+       }
        rTier=cachedResonanceTier
       }
      }
@@ -1505,25 +1732,39 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       e.scheduleRev===scheduleCacheRevision&&
       e.dormMoodMask===dormMoodMask&&
       e.centralDormKey===centralDormKey&&
-      e.orderVer===effOrderVer&&
       e.powerCount===pCount&&
       e.wanderingCount===wCount&&
       e.suiCount===sCount&&
       e.resonanceTier===rTier
      ){
-      if(trackProviders)for(let j=0;j<e.providers.length;j++)presentProvidersScratch.add(e.providers[j]!)
-      continue
+      if(e.orderVer===effOrderVer){
+       if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
+       if(trackProviders)for(let j=0;j<e.providers.length;j++)presentProvidersScratch.add(e.providers[j]!)
+       continue
+      }
+      if(e.hasSingle){
+       const ctRoom=getConfirmedTargets()?.get(room.roomId)
+       let curSig=''
+       if(e.providers.length===1){
+        curSig=ctRoom?.get(e.providers[0]!)??''
+       }else{
+        for(let j=0;j<e.providers.length;j++){if(j>0)curSig+='|';curSig+=ctRoom?.get(e.providers[j]!)??''}
+       }
+       if(curSig===e.confirmedSig){
+        e.orderVer=effOrderVer
+        if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
+        if(trackProviders)for(let j=0;j<e.providers.length;j++)presentProvidersScratch.add(e.providers[j]!)
+        continue
+       }
+      }
      }
-     allDormsHit=false
      let targets:Map<string,string>|undefined
      let suppressedSingleProviders:Set<string>|undefined
+     let newConfirmedSig=''
      if(e.hasSingle){
       targets=new Map<string,string>()
       suppressedSingleProviders=new Set<string>()
-      if(!confirmedTargetsComputed){
-       confirmedTargetsComputed=true
-       confirmedTargets=state.mowerSource?mowerConfirmedRecoveryTargets(state.mowerSource.data):undefined
-      }
+      const ctRoom=getConfirmedTargets()?.get(room.roomId)
       const dormOps:NonNullable<ReturnType<typeof operatorFor>>[]=[]
       for(let k=0;k<ids.length;k++){const op=operatorFor(c,ids[k]!);if(op)dormOps.push(op)}
       const position=(id:string)=>{
@@ -1534,7 +1775,9 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        const id=e.providers[j]!
        if(trackProviders)presentProvidersScratch.add(id)
        const candidates=eligibleSingleRecoveryTargets(dormOps,id,other=>c.operatorMorale[other]??24).map(op=>op.charId)
-       const confirmed=confirmedTargets?.get(room.roomId)?.get(id)
+       const confirmed=ctRoom?.get(id)
+       if(j>0)newConfirmedSig+='|'
+       if(confirmed)newConfirmedSig+=confirmed
        const requested=options.recoveryTargetByProvider?.[id]
        if(requested!==undefined){
         automaticRecoveryTargets.delete(id)
@@ -1558,19 +1801,39 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        if(target)targets.set(id,target)
       }
      }
-     const recovery=evaluateDormitoryRecovery(c,index,EMPTY_MORALE_MAP,dormAtmo!,targets,false,suppressedSingleProviders,false,e.globalMask!==0?getSharedGlobal():undefined)
-     const ratePairs:[string,number][]=[]
-     for(const [id,rate] of recovery.rates)ratePairs.push([id,rate])
-     e.valid=true;e.scheduleRev=scheduleCacheRevision;e.dormMoodMask=dormMoodMask;e.centralDormKey=centralDormKey;e.orderVer=effOrderVer;e.powerCount=pCount;e.wanderingCount=wCount;e.suiCount=sCount;e.resonanceTier=rTier
-     e.rates=ratePairs
-     dormCacheGeneration++
+     let preparedGlobal:ReturnType<typeof buildRiicGlobalContext>|undefined
+     if(e.globalMask!==0){
+      if((e.globalMask&(GLOBAL_PROFESSION|GLOBAL_GROUP))!==0){
+       preparedGlobal=getSharedGlobal()
+      }else{
+       (dormStubGlobal.effectivePowerStations as {count:number}).count=pCount>=0?pCount:0
+       ;(dormStubGlobal.silentResonance as {effective:number}).effective=cachedResonanceEff>=0?cachedResonanceEff:0
+       preparedGlobal=dormStubGlobal
+      }
+     }
+     const recovery=evaluateDormitoryRecovery(c,index,EMPTY_MORALE_MAP,dormAtmo!,targets,false,suppressedSingleProviders,false,preparedGlobal)
+     const rIds=e.rateIds,rVals=e.rateVals
+     const prevValid=e.valid,prevLen=rIds.length
+     let ratesChanged=!prevValid||recovery.rates.size!==prevLen
+     let rIdx=0
+     for(const [id,rate] of recovery.rates){
+      if(!ratesChanged&&(rIds[rIdx]!==id||rVals[rIdx]!==rate))ratesChanged=true
+      rIds[rIdx]=id;rVals[rIdx]=rate
+      rIdx++
+     }
+     rIds.length=rIdx;rVals.length=rIdx
+     e.valid=true;e.scheduleRev=scheduleCacheRevision;e.dormMoodMask=dormMoodMask;e.dormMoodMoraleWriteRev=atBoundary?-1:moraleWriteRevision;e.centralDormKey=centralDormKey;e.orderVer=effOrderVer;e.confirmedSig=newConfirmedSig;e.powerCount=pCount;e.wanderingCount=wCount;e.suiCount=sCount;e.resonanceTier=rTier
+     if(ratesChanged){
+      allDormsHit=false
+      dormCacheGeneration++
+     }
      for(const message of recovery.unquantified)diagnostic('UNQUANTIFIED_RECOVERY',`${room.roomId}: ${message}`)
     }
     if(!allDormsHit||lastRecoveryDormGen!==dormCacheGeneration||lastRecoveryDormCount!==dorms.length){
      const nextRecovery:Record<string,number>={}
      for(let i=0;i<dorms.length;i++){
-      const pairs=dormRecoveryCache[i]!.rates
-      for(let j=0;j<pairs.length;j++){const pair=pairs[j]!;nextRecovery[pair[0]]=pair[1]}
+      const e=dormRecoveryCache[i]!,rIds=e.rateIds,rVals=e.rateVals
+      for(let j=0;j<rIds.length;j++)nextRecovery[rIds[j]!]=rVals[j]!
      }
      if(options.recoveryOverrides)Object.assign(nextRecovery,options.recoveryOverrides)
      cachedRecovery=nextRecovery
@@ -1583,16 +1846,143 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     recoveryValidOrderVer=recoveryOrderVersion
    }
   }
-  const rates:RuntimeRates={workRate:id=>{updateRates(true,false);return cachedWork[id]??0},recoveryRate:id=>{updateRates(false,true);return cachedRecovery[id]??0},snapshotRates:()=>{updateRates(true,true);return {work:cachedWork,recovery:cachedRecovery}},thresholds:fastScreening?(id=>{ensureThresholdMasks(true);return MASKED_RATE_THRESHOLDS[operatorThresholdMask.get(id)??0] as number[]}):(()=>RATE_THRESHOLDS)}
+  const rates:RuntimeRates={
+   workRate:id=>{
+    if(steadyStateSynced&&!inSettle&&workValidRev===rateRevision&&currentProducts()===lastActualProducts)return cachedWork[id]??0
+    updateRates(true,false);return cachedWork[id]??0
+   },
+   recoveryRate:id=>{
+    if(steadyStateSynced&&!inSettle&&recoveryValidRev===rateRevision&&recoveryValidOrderVer===(state.mowerSource?.data.recoveryOrderVersion??0)&&currentProducts()===lastActualProducts)return cachedRecovery[id]??0
+    updateRates(false,true);return cachedRecovery[id]??0
+   },
+   snapshotRates:()=>{updateRates(true,true);return {work:cachedWork,recovery:cachedRecovery}},
+   thresholds:fastScreening?(id=>{ensureThresholdMasks(true);return MASKED_RATE_THRESHOLDS[operatorThresholdMask.get(id)??0] as number[]}):(()=>RATE_THRESHOLDS),
+  }
+  let fcOccRef:Record<string,string>|undefined,fcBedRef:Record<string,string>|undefined,fcProdRef:Readonly<Record<string,string>>|undefined,fcSchedRev=-1
+  let fcBaseConfig:AppConfig|undefined,fcRecovery:Record<string,number>|undefined,fcWorkPos:RuntimePosition[]|undefined
+  let fcGladiiaInControl=false,fcDormAbyssalIds:string[]=EMPTY_STRING_ARRAY
+  let fcLastZeroKey='',fcLastLingDusk=-1,fcLastGladiiaMask=-1,fcLastResult:{work:Readonly<Record<string,number>>;recovery:Readonly<Record<string,number>>}|undefined
   rates.forecastRates=projected=>{
-   const config=projectScheduleState(schedule,projected,currentProducts())
-   config.operatorRecords=operatorRecords;Object.assign(config.efficiencyResources,options.efficiencyResources)
-   const forecast=mowerCoordinationRates(config,cachedDormAtmospheres,{work:options.consumptionOverrides,recovery:options.recoveryOverrides})
-   for(const position of projected.config.positions)if(!position.dormitory){
-    const id=projected.occupants[position.id]
-    if(id&&forecast.work[id]===undefined&&(['factory','train'].includes(position.roomId)||projected.morale[id]===0))forecast.work[id]=0
+   const actualProducts=currentProducts()
+   const sameStaffing=fcBaseConfig!==undefined&&projected.occupants===fcOccRef&&projected.bedOccupants===fcBedRef&&actualProducts===fcProdRef&&scheduleCacheRevision===fcSchedRev
+   if(!sameStaffing){
+    ensureBaseTemplate()
+    const tpl=baseTemplateConfig!,pOcc=projected.occupants,pBeds=projected.bedOccupants
+    const readRoom=(roomIdx:number)=>{
+     const keys=cachedRoomSlotKeys[roomIdx]!
+     let count=0
+     for(let j=0;j<keys.length;j++){const k=keys[j]!;if(pOcc[k]??pBeds[k])count++}
+     if(count===0)return EMPTY_STRING_ARRAY
+     const out=new Array<string>(count)
+     let w=0
+     for(let j=0;j<keys.length;j++){const k=keys[j]!,id=pOcc[k]??pBeds[k];if(id)out[w++]=id}
+     return out
+    }
+    const outputRooms:AppConfig['rooms']=new Array(baseOutputSpecs.length)
+    for(let i=0;i<baseOutputSpecs.length;i++){
+     const spec=baseOutputSpecs[i]!,ids=readRoom(spec.schedIdx)
+     const rawActual=actualProducts[spec.roomId],parsed=rawActual!==undefined?parseProduct(rawActual):undefined
+     const product=parsed??spec.defaultProduct
+     outputRooms[i]={...spec.templateRoom,operatorIds:ids,operatorCount:ids.length,product:product==='gold'||product==='exp'||product==='fragment'?product:spec.templateRoom.product,strategy:product==='orundum'?'orundum':'gold',powerStaffed:ids.length>0}
+    }
+    const dormIds:string[][]=new Array(baseDormIndices.length)
+    let dormOccupantCount=0
+    for(let i=0;i<baseDormIndices.length;i++){const ids=readRoom(baseDormIndices[i]!);dormIds[i]=ids;dormOccupantCount+=ids.length}
+    let controlIds:string[]
+    if(baseCentralIndices.length===1){
+     controlIds=readRoom(baseCentralIndices[0]!)
+    }else if(baseCentralIndices.length>1){
+     controlIds=[]
+     for(let i=0;i<baseCentralIndices.length;i++){const keys=cachedRoomSlotKeys[baseCentralIndices[i]!]!;for(let j=0;j<keys.length;j++){const k=keys[j]!,id=pOcc[k]??pBeds[k];if(id)controlIds.push(id)}}
+    }else{
+     controlIds=EMPTY_STRING_ARRAY
+    }
+    const receptionIds=baseMeetingIdx!==-1?readRoom(baseMeetingIdx):EMPTY_STRING_ARRAY
+    const officeIds=baseContactIdx!==-1?readRoom(baseContactIdx):EMPTY_STRING_ARRAY
+    const trainingIds=baseTrainIdx!==-1?readRoom(baseTrainIdx):EMPTY_STRING_ARRAY
+    const workshopIds=baseFactoryIdx!==-1?readRoom(baseFactoryIdx):EMPTY_STRING_ARRAY
+    const recycleIds=baseRecycleIdx!==-1?readRoom(baseRecycleIdx):EMPTY_STRING_ARRAY
+    const effRes=hasExplicitTrainingOverride?tpl.efficiencyResources:{...tpl.efficiencyResources,trainingOperatorIds:trainingIds}
+    fcBaseConfig={
+     ...tpl,
+     rooms:outputRooms,
+     controlOperatorIds:controlIds,
+     dormitoryOccupantCount:dormOccupantCount,
+     facilityOperatorIds:{dormitories:dormIds,reception:receptionIds,office:officeIds,training:trainingIds,workshop:workshopIds,...(baseRecycleIdx!==-1?{recycle:recycleIds}:{})},
+     efficiencyResources:effRes,
+     operatorMorale:projected.morale,
+     zeroMoraleOperatorIds:EMPTY_STRING_ARRAY,
+    }
+    fcGladiiaInControl=false
+    for(let i=0;i<controlIds.length;i++){
+     const id=controlIds[i]!
+     if(id==='char_474_glady'||operatorFor(fcBaseConfig,id)?.name==='歌蕾蒂娅'){fcGladiiaInControl=true;break}
+    }
+    if(fcGladiiaInControl){
+     const ids:string[]=[]
+     for(let i=0;i<dormIds.length;i++){
+      const d=dormIds[i]!
+      for(let j=0;j<d.length;j++){
+       const id=d[j]!,op=operatorFor(fcBaseConfig,id)
+       if(op!==undefined&&(getOpFlags(op)&OP_FLAG_ABYSSAL)!==0&&!ids.includes(id))ids.push(id)
+      }
+     }
+     fcDormAbyssalIds=ids.length>0?ids:EMPTY_STRING_ARRAY
+    }else{
+     fcDormAbyssalIds=EMPTY_STRING_ARRAY
+    }
+    const rec:Record<string,number>={}
+    for(let i=0;i<dormIds.length;i++){
+     const res=evaluateDormitoryRecovery(fcBaseConfig,i,EMPTY_MORALE_MAP,cachedDormAtmospheres[i],undefined,true,undefined,false)
+     let hasOtherUnquantified=false
+     for(let j=0;j<res.unquantified.length;j++){
+      if(!res.unquantified[j]!.includes('未指定单体恢复目标')){hasOtherUnquantified=true;break}
+     }
+     if(hasOtherUnquantified)continue
+     for(const [id,rate] of res.rates)rec[id]=rate
+    }
+    if(options.recoveryOverrides)Object.assign(rec,options.recoveryOverrides)
+    fcRecovery=rec
+    const wp:RuntimePosition[]=[]
+    const pos=projected.config.positions
+    for(let i=0;i<pos.length;i++){const p=pos[i]!;if(!p.dormitory)wp.push(p)}
+    fcWorkPos=wp
+    fcOccRef=pOcc;fcBedRef=pBeds;fcProdRef=actualProducts;fcSchedRev=scheduleCacheRevision
+    fcLastResult=undefined
    }
-   return forecast
+   const pm=projected.morale,pOcc=projected.occupants,wp=fcWorkPos!
+   let zeroIds:string[]=EMPTY_STRING_ARRAY
+   for(let i=0;i<wp.length;i++){
+    const id=pOcc[wp[i]!.id]
+    if(id!==undefined&&(pm[id]??24)<=0){
+     if(zeroIds===EMPTY_STRING_ARRAY)zeroIds=[id]
+     else zeroIds.push(id)
+    }
+   }
+   const zeroKey=zeroIds.length?zeroIds.join(','):''
+   const lingDusk=((pm.char_2023_ling??24)>12?1:0)|((pm.char_2015_dusk??24)>12?2:0)
+   let gladiiaMask=0
+   if(fcGladiiaInControl){
+    for(let i=0;i<fcDormAbyssalIds.length;i++){
+     if((pm[fcDormAbyssalIds[i]!]??24)>=24-EPS)gladiiaMask|=1<<i
+    }
+   }
+   if(fcLastResult!==undefined&&zeroKey===fcLastZeroKey&&lingDusk===fcLastLingDusk&&gladiiaMask===fcLastGladiiaMask){
+    return fcLastResult
+   }
+   const cfg=fcBaseConfig!
+   cfg.operatorMorale=pm
+   cfg.zeroMoraleOperatorIds=zeroIds
+   const snapshot=currentMoraleRates(cfg,{includeDetails:false})
+   const work:Record<string,number>=snapshot.unquantified.length?{}:{...snapshot.rates}
+   if(options.consumptionOverrides)Object.assign(work,options.consumptionOverrides)
+   for(let i=0;i<wp.length;i++){
+    const p=wp[i]!,id=pOcc[p.id]
+    if(id!==undefined&&work[id]===undefined&&(p.roomId==='factory'||p.roomId==='train'||pm[id]===0))work[id]=0
+   }
+   const result={work,recovery:fcRecovery!}
+   fcLastZeroKey=zeroKey;fcLastLingDusk=lingDusk;fcLastGladiiaMask=gladiiaMask;fcLastResult=result
+   return result
   }
   let derivOccRev=-1,derivWorkGen=-1,derivRecGen=-1,derivKeysRev=-1,derivFiaId:string|undefined,derivHadUnsnapped=true
   let derivatives:Record<string,number>={}
@@ -1661,7 +2051,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   appliedBackupSchedule=backups!.schedule
   Object.assign(schedule,appliedBackupSchedule)
   refreshScheduleCaches()
-  workValidRev=-1;recoveryValidRev=-1;cachedWorkRateOccRev=-1;derivOccRev=-1;occupancyRevision++;occMapRevision++;steadyStateSynced=false;syncedConfigEpoch=-1;refreshGroups()
+  workValidRev=-1;recoveryValidRev=-1;cachedWorkRateOccMapRev=-1;derivOccRev=-1;occupancyRevision++;occMapRevision++;steadyStateSynced=false;syncedConfigEpoch=-1;refreshGroups()
  }
  let backupFailed=false
  const settleUnsafe=(canFastNoop:boolean):boolean=>{
@@ -1794,18 +2184,34 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  interface AdditiveTemporalTerm {
   id:string
   spec:AdditiveTemporalSpec
+  startTime:number
  }
  interface AdditiveTemporalRoomPlan {
   baseResult:OperatorEfficiencyResult
   staticSkillBonus:number
   waaiFuStaticCopyable:number|undefined
   terms:readonly AdditiveTemporalTerm[]
+  sessionRev:number
  }
  interface RoomEvalCacheEntry {
   result:OperatorEfficiencyResult
   additiveTemporal?:{staticSkillBonus:number;waaiFuStaticCopyable:number|undefined;terms:readonly AdditiveTemporalTerm[]}
  }
+ interface RoomFastEvalSlot {
+  roomRef:AppConfig['rooms'][number]|undefined
+  activeBits:number
+  sessRev:number
+  ownKey:string
+  depMask:number
+  isTemporalRoom:boolean
+  hasJaye:boolean
+  controlKey:string
+  scalarKey:string
+  moodEffCode:number
+  lastResult:OperatorEfficiencyResult|undefined
+ }
  const prevRoomEvals=new Map<string,Map<string,RoomEvalCacheEntry>>()
+ const roomFastEvalSlots:RoomFastEvalSlot[]=[]
  const currentRoomAdditiveTemporal=new Map<string,AdditiveTemporalRoomPlan>()
  const reusableWorkHours=new Map<string,number>()
  const analyzeAdditiveTemporalRoom=(room:AppConfig['rooms'][number],c:AppConfig,active:Set<string>):{terms:AdditiveTemporalTerm[];stableSum:number;hasWaaiFu:boolean}|null=>{
@@ -1834,7 +2240,8 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     if(isWarmupSkill(s.buffId)){
      const spec=ADDITIVE_TEMPORAL_SKILLS.get(s.buffId)
      if(spec===undefined||spec.roomType!==targetRoomType||CLASS_LINK_RE_SIM.test(s.description))return null
-     terms.push({id,spec})
+     const sess=entered.get(id)
+     terms.push({id,spec,startTime:sess!==undefined?sess.time:NaN})
      stableSum+=spec.stableBonus
     }
    }
@@ -1888,12 +2295,11 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  const evalAdditiveTemporalResult=(baseResult:OperatorEfficiencyResult,staticSkillBonus:number,waaiFuStaticCopyable:number|undefined,terms:readonly AdditiveTemporalTerm[],now:number,prevResult:OperatorEfficiencyResult|undefined):OperatorEfficiencyResult=>{
   let tempBonus=0
   for(let k=0;k<terms.length;k++){
-   const term=terms[k]!,spec=term.spec
-   const session=entered.get(term.id)
-   if(session===undefined){
+   const term=terms[k]!,spec=term.spec,st=term.startTime
+   if(st!==st){
     tempBonus+=spec.stableBonus
    }else{
-    const elapsed=now-session.time
+    const elapsed=now-st
     const clamped=elapsed>0?elapsed:0
     if(spec.delayedThreshold>0){
      if(clamped>=spec.delayedThreshold)tempBonus+=spec.delayedBonus
@@ -1925,6 +2331,14 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    const room=temporalRooms[i]!
    const plan=currentRoomAdditiveTemporal.get(room.id)
    if(plan!==undefined){
+    if(plan.sessionRev!==sessionRevision){
+     const pTerms=plan.terms
+     for(let k=0;k<pTerms.length;k++){
+      const sess=entered.get(pTerms[k]!.id)
+      pTerms[k]!.startTime=sess!==undefined?sess.time:NaN
+     }
+     plan.sessionRev=sessionRevision
+    }
     const prevEval=evaluations[room.id]
     const nextEval=evalAdditiveTemporalResult(plan.baseResult,plan.staticSkillBonus,plan.waaiFuStaticCopyable,plan.terms,now,prevEval)
     if(nextEval!==prevEval){
@@ -2005,7 +2419,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(
    cachedZeroFrame===undefined||
    staticKey!==cachedStaticEvalKey||
-   occupancyRevision!==cachedEvalVersion||
+   (occupancyRevision!==cachedEvalVersion&&occupancyRevision!==cachedEvalDormHitOccRev)||
    moraleKeysRevision!==cachedActiveKeysRev||
    sessionRevision!==cachedZeroFrameSessionRev||
    cachedDesiredProducts!==cachedZeroFrameDesired||
@@ -2015,70 +2429,108 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   )return false
   return currentMoodEffCodeFast()===cachedMoodEffCode
  }
+ const isEvalOccupancyUnchanged=():boolean=>{
+  if(occupancyRevision===cachedEvalVersion||occupancyRevision===cachedEvalDormHitOccRev)return true
+  if(!cachedEvalHasPresentDep&&occMapRevision===cachedEvalOccMapRev&&productRevision===cachedEvalProdRev&&scheduleCacheRevision===cachedEvalSchedRev&&cachedEvalDormGlobalSig>=0){
+   const sig=computeDormGlobalSig(ensureBaseConfig())
+   if(sig===cachedEvalDormGlobalSig){
+    cachedEvalDormHitOccRev=occupancyRevision
+    return true
+   }
+  }
+  return false
+ }
  const frameAt=(offset:number,preparedDerivatives?:Record<string,number>):ProductionFrame=>{
   if(steadyStateSynced&&!inSettle){
-   refreshProductRevision()
+   if(currentProducts()!==lastActualProducts)refreshProductRevision()
   }else{
    syncTrackedReferences()
-   refreshProductRevision()
+   if(currentProducts()!==lastActualProducts)refreshProductRevision()
   }
-  if(
-   offset===0&&cachedZeroFrame&&
-   cachedZeroFrameTime===state.time&&
-   cachedZeroFrameOccRev===occupancyRevision&&
-   cachedZeroFrameMoraleRev===moraleWriteRevision&&
-   cachedZeroFrameSessionRev===sessionRevision&&
-   cachedZeroFrameDesired===cachedDesiredProducts
-  )return cachedZeroFrame
+  if(offset===0&&cachedZeroFrame!==undefined){
+   if(
+    cachedZeroFrameTime===state.time&&
+    cachedZeroFrameOccRev===occupancyRevision&&
+    cachedZeroFrameMoraleRev===moraleWriteRevision&&
+    cachedZeroFrameSessionRev===sessionRevision&&
+    cachedZeroFrameDesired===cachedDesiredProducts
+   )return cachedZeroFrame
+   if(
+    !orderClockFactory&&
+    moraleKeysRevision===cachedActiveKeysRev&&
+    sessionRevision===cachedZeroFrameSessionRev&&
+    cachedDesiredProducts===cachedZeroFrameDesired&&
+    (occupancyRevision===cachedEvalVersion||occupancyRevision===cachedEvalDormHitOccRev||isEvalOccupancyUnchanged())&&
+    (rateRevision===cachedFrameRateRev&&cachedZeroFrame.staticEvaluationKey===cachedStaticEvalKey||canReuseFrameAtCurrentRateRev())&&
+    currentMoodEffCodeFast()===cachedMoodEffCode
+   ){
+    const now=state.time
+    if(!hasActiveTemporalSkills||(now>=maxTemporalCapTime&&cachedTemporalEvalTime>=maxTemporalCapTime)){
+     cachedZeroFrame.time=now
+     cachedZeroFrameTime=now;cachedZeroFrameOccRev=occupancyRevision;cachedZeroFrameMoraleRev=moraleWriteRevision
+     return cachedZeroFrame
+    }
+    return frameAtZeroTemporalFast(now)
+   }
+  }
+  return frameAtSlow(offset,preparedDerivatives)
+ }
+ const frameAtZeroTemporalFast=(now:number):ProductionFrame=>{
+  let evaluations=cachedEvaluations!
+  let evalsChanged=false
+  const temporalRooms=cachedTemporalRoomsOccRev===occupancyRevision&&cachedTemporalRoomsSessionRev===sessionRevision
+   ? cachedTemporalRooms
+   : getTemporalRooms(ensureBaseConfig())
+  if(temporalRooms.length>0){
+   const temporalAtCap=now>=maxTemporalCapTime&&cachedTemporalEvalTime>=maxTemporalCapTime
+   if(!temporalAtCap){
+    const inSameHourlyWindow=!hasActiveContinuousWarmup&&!Number.isNaN(cachedTemporalEvalTime)&&now>=cachedTemporalPhaseStart&&now<cachedTemporalPhaseEnd-1e-9
+    if(!inSameHourlyWindow){
+     const temporalPhaseKey=hasActiveContinuousWarmup?'':computeTemporalPhaseKey(now)
+     if(hasActiveContinuousWarmup||temporalPhaseKey!==cachedTemporalPhase||Number.isNaN(cachedTemporalEvalTime)){
+      const updated=updateTemporalEvaluations(evaluations,temporalRooms,now,cachedZeroFrame!.config,cachedZeroFrame!.active,cachedZeroFrame!.morale,cachedGlobalContext!)
+      evaluations=updated.evaluations
+      cachedEvaluations=evaluations
+      cachedTemporalPhase=temporalPhaseKey
+      cachedTemporalEvalTime=now
+      evalsChanged=updated.changed
+     }
+    }
+   }
+  }
+  if(!evalsChanged&&evaluations===cachedZeroFrame!.evaluations){
+   cachedZeroFrame!.time=now
+   cachedZeroFrameTime=now;cachedZeroFrameOccRev=occupancyRevision;cachedZeroFrameMoraleRev=moraleWriteRevision
+   return cachedZeroFrame!
+  }
+  const result:ProductionFrame={time:now,config:cachedZeroFrame!.config,active:cachedZeroFrame!.active,morale:cachedZeroFrame!.morale,evaluations,desiredProducts:cachedDesiredProducts,staticEvaluationKey:cachedStaticEvalKey,globalContext:cachedGlobalContext}
+  cachedZeroFrame=result;cachedZeroFrameTime=now;cachedZeroFrameOccRev=occupancyRevision;cachedZeroFrameMoraleRev=moraleWriteRevision
+  return result
+ }
+ const frameAtSlow=(offset:number,preparedDerivatives?:Record<string,number>):ProductionFrame=>{
   const stateMorale=state.morale
-  // Fast path: reuse cached config/active/morale/globalContext while occupancy, zero-morale and mood efficiency bands hold.
+  // Fast path for continuous warmup midpoints when occupancy, zero-morale and mood efficiency bands hold.
   if(
+   offset!==0&&
+   hasActiveContinuousWarmup&&
    !orderClockFactory&&
    cachedZeroFrame&&
-   occupancyRevision===cachedEvalVersion&&
    moraleKeysRevision===cachedActiveKeysRev&&
    sessionRevision===cachedZeroFrameSessionRev&&
    cachedDesiredProducts===cachedZeroFrameDesired&&
+   (occupancyRevision===cachedEvalVersion||occupancyRevision===cachedEvalDormHitOccRev||isEvalOccupancyUnchanged())&&
    canReuseFrameAtCurrentRateRev()
   ){
-   if(offset===0){
-    if(currentMoodEffCodeFast()===cachedMoodEffCode){
-     const now=state.time
-     let evaluations=cachedEvaluations!
-     let evalsChanged=false
-     if(hasActiveTemporalSkills){
-      const temporalRooms=cachedTemporalRoomsOccRev===occupancyRevision&&cachedTemporalRoomsSessionRev===sessionRevision
-       ? cachedTemporalRooms
-       : getTemporalRooms(ensureBaseConfig())
-      if(temporalRooms.length>0){
-       const temporalAtCap=now>=maxTemporalCapTime&&cachedTemporalEvalTime>=maxTemporalCapTime
-       if(!temporalAtCap){
-        const inSameHourlyWindow=!hasActiveContinuousWarmup&&!Number.isNaN(cachedTemporalEvalTime)&&now>=cachedTemporalPhaseStart&&now<cachedTemporalPhaseEnd-1e-9
-        if(!inSameHourlyWindow){
-         const temporalPhaseKey=hasActiveContinuousWarmup?'':computeTemporalPhaseKey(now)
-         if(hasActiveContinuousWarmup||temporalPhaseKey!==cachedTemporalPhase||Number.isNaN(cachedTemporalEvalTime)){
-          const updated=updateTemporalEvaluations(evaluations,temporalRooms,now,cachedZeroFrame.config,cachedZeroFrame.active,cachedZeroFrame.morale,cachedGlobalContext!)
-          evaluations=updated.evaluations
-          cachedEvaluations=evaluations
-          cachedTemporalPhase=temporalPhaseKey
-          cachedTemporalEvalTime=now
-          evalsChanged=updated.changed
-         }
-        }
-       }
-      }
-     }
-     if(!evalsChanged&&evaluations===cachedZeroFrame.evaluations){
-      cachedZeroFrame.time=now
-      cachedZeroFrameTime=now;cachedZeroFrameMoraleRev=moraleWriteRevision
-      return cachedZeroFrame
-     }
-     const result:ProductionFrame={time:now,config:cachedZeroFrame.config,active:cachedZeroFrame.active,morale:cachedZeroFrame.morale,evaluations,desiredProducts:cachedDesiredProducts,staticEvaluationKey:cachedStaticEvalKey,globalContext:cachedGlobalContext}
-     cachedZeroFrame=result;cachedZeroFrameTime=now;cachedZeroFrameMoraleRev=moraleWriteRevision
-     return result
-    }
-   }else if(hasActiveContinuousWarmup){
-    const derivative=preparedDerivatives??derivativeRates()
+   const derivative=preparedDerivatives??derivativeRates()
+   const skipMoraleScan=
+    cachedZeroMorale===''&&
+    derivative===moraleBoundDerivs&&
+    moraleBoundOccRev===occupancyRevision&&
+    moraleBoundConfig===state.config&&
+    moraleBoundExtGen===moraleExternalWriteGen&&
+    state.time+offset<moraleBoundAbsTime-EPS
+   let canReuse=skipMoraleScan
+   if(!canReuse){
     const lingRaw=stateMorale.char_2023_ling,duskRaw=stateMorale.char_2015_dusk,totterRaw=stateMorale.char_4062_totter
     const lingProj=lingRaw!==undefined?Math.max(0,Math.min(24,lingRaw+(derivative.char_2023_ling??0)*offset)):24
     const duskProj=duskRaw!==undefined?Math.max(0,Math.min(24,duskRaw+(derivative.char_2015_dusk??0)*offset)):24
@@ -2095,28 +2547,48 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       const proj=raw!==undefined?Math.max(0,Math.min(24,raw+(derivative[occ]??0)*offset)):0
       if((proj<=0)!==!activeSet.has(occ)){zeroChanged=true;break}
      }
-     if(!zeroChanged){
-      const now=state.time+offset
-      let evaluations=cachedEvaluations!
-      const temporalRooms=getTemporalRooms(ensureBaseConfig())
-      if(temporalRooms.length>0&&!(now>=maxTemporalCapTime&&cachedTemporalEvalTime>=maxTemporalCapTime)){
-       const updated=updateTemporalEvaluations(evaluations,temporalRooms,now,cachedZeroFrame.config,cachedZeroFrame.active,cachedZeroFrame.morale,cachedGlobalContext!)
-       evaluations=updated.evaluations
-       cachedEvaluations=evaluations
-       cachedTemporalEvalTime=now
-      }
-      return {time:now,config:cachedZeroFrame.config,active:cachedZeroFrame.active,morale:cachedZeroFrame.morale,evaluations,desiredProducts:cachedDesiredProducts,staticEvaluationKey:cachedStaticEvalKey,globalContext:cachedGlobalContext}
-     }
+     canReuse=!zeroChanged
     }
+   }
+   if(canReuse){
+    const now=state.time+offset
+    let evaluations=cachedEvaluations!
+    const temporalRooms=cachedTemporalRoomsOccRev===occupancyRevision&&cachedTemporalRoomsSessionRev===sessionRevision
+     ? cachedTemporalRooms
+     : getTemporalRooms(ensureBaseConfig())
+    if(temporalRooms.length>0&&!(now>=maxTemporalCapTime&&cachedTemporalEvalTime>=maxTemporalCapTime)){
+     const updated=updateTemporalEvaluations(evaluations,temporalRooms,now,cachedZeroFrame.config,cachedZeroFrame.active,cachedZeroFrame.morale,cachedGlobalContext!)
+     evaluations=updated.evaluations
+     cachedEvaluations=evaluations
+     cachedTemporalEvalTime=now
+    }
+    return {time:now,config:cachedZeroFrame.config,active:cachedZeroFrame.active,morale:cachedZeroFrame.morale,evaluations,desiredProducts:cachedDesiredProducts,staticEvaluationKey:cachedStaticEvalKey,globalContext:cachedGlobalContext}
    }
   }
   const base=ensureBaseConfig()
   const workOccupants=getWorkOccupants()
   let operatorMorale:Record<string,number>
   let morale:Map<string,number>
+  let zeroMoraleOperatorIds:string[]
+  let zeroMoraleKey:string
   if(offset===0&&!orderClockFactory){
    operatorMorale=stateMorale
    morale=EMPTY_MORALE_MAP as Map<string,number>
+   const zeroSnap=getZeroMoraleSnapshot(stateMorale)
+   if(!zeroSnap.hasMissing){
+    zeroMoraleOperatorIds=zeroSnap.ids
+    zeroMoraleKey=zeroSnap.key
+   }else{
+    zeroMoraleOperatorIds=EMPTY_STRING_ARRAY
+    for(let i=0;i<workOccupants.length;i++){
+     const occ=workOccupants[i]
+     if(occ!==undefined&&(operatorMorale[occ]??0)<=0){
+      if(zeroMoraleOperatorIds===EMPTY_STRING_ARRAY)zeroMoraleOperatorIds=[occ]
+      else zeroMoraleOperatorIds.push(occ)
+     }
+    }
+    zeroMoraleKey=zeroMoraleOperatorIds.length?zeroMoraleOperatorIds.join(','):''
+   }
   }else{
    const presentIds=getPresentIds(base)
    const derivative=offset!==0?(preparedDerivatives??derivativeRates()):undefined
@@ -2131,16 +2603,16 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      morale.set(id,value)
     }
    }
-  }
-  let zeroMoraleOperatorIds:string[]=EMPTY_STRING_ARRAY
-  for(let i=0;i<workOccupants.length;i++){
-   const occ=workOccupants[i]
-   if(occ!==undefined&&(operatorMorale[occ]??0)<=0){
-    if(zeroMoraleOperatorIds===EMPTY_STRING_ARRAY)zeroMoraleOperatorIds=[occ]
-    else zeroMoraleOperatorIds.push(occ)
+   zeroMoraleOperatorIds=EMPTY_STRING_ARRAY
+   for(let i=0;i<workOccupants.length;i++){
+    const occ=workOccupants[i]
+    if(occ!==undefined&&(operatorMorale[occ]??0)<=0){
+     if(zeroMoraleOperatorIds===EMPTY_STRING_ARRAY)zeroMoraleOperatorIds=[occ]
+     else zeroMoraleOperatorIds.push(occ)
+    }
    }
+   zeroMoraleKey=zeroMoraleOperatorIds.length?zeroMoraleOperatorIds.join(','):''
   }
-  const zeroMoraleKey=zeroMoraleOperatorIds.length?zeroMoraleOperatorIds.join(','):''
   // These are the mood-dependent production rules; zero-morale activity has its own key.
   // A global resource boundary must invalidate every room, including rooms without warmup.
   const moodEffCode=computeMoodEffCode(operatorMorale.char_2023_ling??24,operatorMorale.char_2015_dusk??24,operatorMorale.char_4062_totter??24)
@@ -2150,10 +2622,11 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   const active=getActiveSet(zeroMoraleOperatorIds,zeroMoraleKey)
   const c:AppConfig={...base,operatorMorale,zeroMoraleOperatorIds}
   let evaluations=cachedEvaluations
-  const fullEvaluationChanged=!evaluations||occupancyRevision!==cachedEvalVersion||zeroMoraleKey!==cachedZeroMorale||moodEffCode!==cachedMoodEffCode
+  const fullEvaluationChanged=!evaluations||!isEvalOccupancyUnchanged()||zeroMoraleKey!==cachedZeroMorale||moodEffCode!==cachedMoodEffCode
   if(fullEvaluationChanged){
    const context=buildRiicGlobalContext(c,active,morale)
    cachedGlobalContext=context
+   let anyPresentDep=false
    const ctrlIds=c.controlOperatorIds
    let activeControlKey='',hasDolris=false,hasGladiia=false
    for(let i=0;i<ctrlIds.length;i++){
@@ -2163,6 +2636,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     activeControlKey+=id
     if(id==='char_4184_dolris')hasDolris=true
     else if(id==='char_474_glady'||operatorFor(c,id)?.name==='歌蕾蒂娅')hasGladiia=true
+    else if(id==='char_2027_wang')anyPresentDep=true
    }
    const dormCountSuffix=hasDolris?`|D${c.dormitoryOccupantCount}`:''
    let gladiiaSuffix=''
@@ -2188,17 +2662,48 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    for(let i=0;i<c.rooms.length;i++){
     const room=c.rooms[i]!
     const opIds=room.operatorIds
-    let ownKey=`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
-    let depMask=0,isTemporalRoom=false,hasJaye=false
-    for(let j=0;j<opIds.length;j++){
-     const id=opIds[j]!
-     ownKey+=active.has(id)?`|${id}:1`:`|${id}:0`
-     if(room.type==='trading'&&id==='char_272_strong')hasJaye=true
-     if(hasActiveTemporalSkills&&temporalOperatorSet.has(id))isTemporalRoom=true
-     const op=operatorFor(c,id)
-     if(op!==undefined)depMask|=getOperatorEvalDepMask(op)
-    }
+    let activeBits=0
+    for(let j=0;j<opIds.length;j++){if(active.has(opIds[j]!))activeBits|=1<<j}
     const controlKey=room.type==='manufacture'?manuControlKey:room.type==='trading'?tradeControlKey:''
+    let slot=roomFastEvalSlots[i]
+    let ownKey:string,depMask:number,isTemporalRoom:boolean,hasJaye:boolean
+    if(slot!==undefined&&slot.roomRef===room&&slot.activeBits===activeBits&&slot.sessRev===sessionRevision){
+     depMask=slot.depMask
+     isTemporalRoom=slot.isTemporalRoom
+     hasJaye=slot.hasJaye
+     if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
+     if(
+      !isTemporalRoom&&
+      (depMask&EVAL_DEP_CROSS)===0&&
+      slot.lastResult!==undefined&&
+      slot.controlKey===controlKey&&
+      ((depMask&EVAL_DEP_SCALAR)===0||slot.scalarKey===globalScalarKey)&&
+      ((depMask&EVAL_DEP_TOTTER)===0||slot.moodEffCode===moodEffCode)
+     ){
+      evaluations[room.id]=slot.lastResult
+      continue
+     }
+     ownKey=slot.ownKey
+    }else{
+     ownKey=`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
+     depMask=0;isTemporalRoom=false;hasJaye=false
+     for(let j=0;j<opIds.length;j++){
+      const id=opIds[j]!
+      ownKey+=(activeBits&(1<<j))!==0?`|${id}:1`:`|${id}:0`
+      if(room.type==='trading'&&id==='char_272_strong')hasJaye=true
+      if(hasActiveTemporalSkills&&temporalOperatorSet.has(id))isTemporalRoom=true
+      const op=operatorFor(c,id)
+      if(op!==undefined)depMask|=getOperatorEvalDepMask(op)
+     }
+     if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
+     if(slot===undefined){
+      slot={roomRef:room,activeBits,sessRev:sessionRevision,ownKey,depMask,isTemporalRoom,hasJaye,controlKey:'',scalarKey:'',moodEffCode:-1,lastResult:undefined}
+      roomFastEvalSlots[i]=slot
+     }else{
+      slot.roomRef=room;slot.activeBits=activeBits;slot.sessRev=sessionRevision;slot.ownKey=ownKey
+      slot.depMask=depMask;slot.isTemporalRoom=isTemporalRoom;slot.hasJaye=hasJaye;slot.lastResult=undefined
+     }
+    }
     const canCache=(depMask&EVAL_DEP_CROSS)===0
     let roomCache:Map<string,RoomEvalCacheEntry>|undefined
     let cacheKey=''
@@ -2212,6 +2717,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     if(!isTemporalRoom){
      if(prev!==undefined){
       evaluations[room.id]=prev.result
+      slot.controlKey=controlKey;slot.scalarKey=globalScalarKey;slot.moodEffCode=moodEffCode;slot.lastResult=prev.result
       continue
      }
      const result=evaluateOperators(room,c,active,morale,context,undefined,hasJaye?undefined:NO_DETAILS)
@@ -2219,6 +2725,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      if(roomCache!==undefined){
       if(roomCache.size>=32)roomCache.clear()
       roomCache.set(cacheKey,{result})
+      slot.controlKey=controlKey;slot.scalarKey=globalScalarKey;slot.moodEffCode=moodEffCode;slot.lastResult=result
      }
      for(const text of result.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
      continue
@@ -2256,7 +2763,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      }
      if(baseResult!==undefined){
       if(additive.terms.length>0){
-       currentRoomAdditiveTemporal.set(room.id,{baseResult,staticSkillBonus,waaiFuStaticCopyable,terms:additive.terms})
+       currentRoomAdditiveTemporal.set(room.id,{baseResult,staticSkillBonus,waaiFuStaticCopyable,terms:additive.terms,sessionRev:sessionRevision})
        evaluations[room.id]=evalAdditiveTemporalResult(baseResult,staticSkillBonus,waaiFuStaticCopyable,additive.terms,now,undefined)
       }else{
        evaluations[room.id]=baseResult
@@ -2277,7 +2784,11 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     for(const text of result.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
    }
    cachedStaticEvalKey++
-   cachedEvalVersion=occupancyRevision;cachedZeroMorale=zeroMoraleKey;cachedMoodEffCode=moodEffCode;cachedTemporalPhase=temporalPhaseKey;cachedEvaluations=evaluations
+   cachedEvalVersion=occupancyRevision;cachedEvalOccMapRev=occMapRevision;cachedEvalProdRev=productRevision;cachedEvalSchedRev=scheduleCacheRevision
+   cachedEvalHasPresentDep=anyPresentDep
+   cachedEvalDormGlobalSig=anyPresentDep?-1:computeDormGlobalSig(base)
+   cachedEvalDormHitOccRev=occupancyRevision
+   cachedZeroMorale=zeroMoraleKey;cachedMoodEffCode=moodEffCode;cachedTemporalPhase=temporalPhaseKey;cachedEvaluations=evaluations
    cachedTemporalEvalTime=now
    if(offset!==0)cachedFrameRateRev=-1
   }else if(hasActiveTemporalSkills&&(hasActiveContinuousWarmup||temporalPhaseKey!==cachedTemporalPhase||Number.isNaN(cachedTemporalEvalTime))){
@@ -2460,11 +2971,13 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  if(backupFailed)return report
  settleFacilities()
  let statsOccRevision=-1,statsOccMapRevision=-1,statsMoraleKeysRev=-1
- const cachedOccupantToPos=new Map<string,typeof state.config.positions[0]>()
  const cachedRestingSet=new Set<string>()
+ const cachedWorkOccSet=new Set<string>()
  let restingStats:SimulatedOperator[]=[]
  let permPrimaryStats:SimulatedOperator[]=[]
  let workingEntries:Array<{id:string;idx:number;s:SimulatedOperator;isMain:boolean}>=[]
+ let workPosEntries:Array<{id:string;idx:number;s:SimulatedOperator;isMain:boolean;isPermPrimary:boolean}>=[]
+ let hadWorkDormOverlap=true
  let cachedRoomStatEntries:Array<{id:string;isRecycle:boolean;r:SimulatedRoom;team:SimulatedRoom['teams'][0];hasOccupants:boolean}>=[]
  const roomStatList:Array<{id:string;isRecycle:boolean;r:SimulatedRoom;teamMap:Map<string,SimulatedRoom['teams'][0]>;buf:string[]}>=[]
  const roomIdToBuf=new Map<string,string[]>()
@@ -2487,12 +3000,17 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     statsPosBufs=new Array(positions.length)
     for(let i=0;i<positions.length;i++)statsPosBufs[i]=roomIdToBuf.get(positions[i]!.roomId)
    }
-   cachedOccupantToPos.clear()
+   cachedWorkOccSet.clear()
+   workPosEntries.length=0
    for(let i=0;i<roomStatList.length;i++)roomStatList[i]!.buf.length=0
    for(let i=0;i<positions.length;i++){
     const p=positions[i]!,occ=occs[p.id]
     if(occ){
-     cachedOccupantToPos.set(occ,p)
+     if(!p.dormitory&&!cachedWorkOccSet.has(occ)){
+      cachedWorkOccSet.add(occ)
+      const s=stats.get(occ)
+      if(s!==undefined)workPosEntries.push({id:occ,idx:moraleKeyToIndex.get(occ)??-1,s,isMain:p.primary===occ,isPermPrimary:Boolean(p.permanent&&p.primary===occ)})
+     }
      const list=statsPosBufs[i]
      if(list!==undefined)list.push(occ)
     }
@@ -2524,21 +3042,36 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    }
   }
   cachedRestingSet.clear()
+  restingStats.length=0
+  let hasOverlap=false
   const beds=state.bedOccupants
-  for(const key in beds)cachedRestingSet.add(beds[key]!)
-  const dormPositions=getDormPositions()
-  for(let i=0;i<dormPositions.length;i++){const occ=occs[dormPositions[i]!.id];if(occ)cachedRestingSet.add(occ)}
-  restingStats.length=0;permPrimaryStats.length=0;workingEntries.length=0
-  for(const id of cachedRestingSet){
-   const s=stats.get(id)
-   if(s!==undefined)restingStats.push(s)
+  for(const key in beds){
+   const id=beds[key]!
+   if(!cachedRestingSet.has(id)){
+    cachedRestingSet.add(id)
+    if(!hasOverlap&&cachedWorkOccSet.has(id))hasOverlap=true
+    const s=stats.get(id)
+    if(s!==undefined)restingStats.push(s)
+   }
   }
-  for(const [id,p] of cachedOccupantToPos){
-   if(cachedRestingSet.has(id))continue
-   const s=stats.get(id)
-   if(s===undefined)continue
-   if(p.permanent&&p.primary===id)permPrimaryStats.push(s)
-   workingEntries.push({id,idx:moraleKeyToIndex.get(id)??-1,s,isMain:p.primary===id})
+  const dormPositions=getDormPositions()
+  for(let i=0;i<dormPositions.length;i++){
+   const id=occs[dormPositions[i]!.id]
+   if(id&&!cachedRestingSet.has(id)){
+    cachedRestingSet.add(id)
+    if(!hasOverlap&&cachedWorkOccSet.has(id))hasOverlap=true
+    const s=stats.get(id)
+    if(s!==undefined)restingStats.push(s)
+   }
+  }
+  if(!occMapChanged&&!hasOverlap&&!hadWorkDormOverlap)return
+  hadWorkDormOverlap=hasOverlap
+  permPrimaryStats.length=0;workingEntries.length=0
+  for(let i=0;i<workPosEntries.length;i++){
+   const e=workPosEntries[i]!
+   if(hasOverlap&&cachedRestingSet.has(e.id))continue
+   if(e.isPermPrimary)permPrimaryStats.push(e.s)
+   workingEntries.push(e)
   }
  }
  let stepZeroFrame:ProductionFrame|undefined

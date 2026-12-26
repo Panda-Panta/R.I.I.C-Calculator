@@ -23,11 +23,18 @@ function hasOwnKeys(obj:Record<string,unknown>|undefined):boolean {
  for(const _ in obj)return true
  return false
 }
+function parseIndexAfterSep(key:string,sep:number):number {
+ if(key.length===sep+2){
+  const c=key.charCodeAt(sep+1)
+  if(c>=48&&c<=57)return c-48
+ }
+ return Number(key.slice(sep+1))
+}
 function expectedPlan(data:MowerSchedulingData,targets:MowerGroupExpectedTargets):MowerTaskPlan {
  const plan:MowerTaskPlan={},dataPlan=data.plan
  for(const key in targets){
   const sep=key.lastIndexOf('\0')
-  const room=key.slice(0,sep),index=Number(key.slice(sep+1)),slots=dataPlan[room]
+  const room=key.slice(0,sep),index=parseIndexAfterSep(key,sep),slots=dataPlan[room]
   if(!slots||!Number.isInteger(index)||index<0||index>=slots.length)continue
   let row=plan[room]
   if(!row){row=new Array<string>(slots.length).fill('Current');plan[room]=row}
@@ -89,19 +96,48 @@ function suppress(task:MowerGroupConfirmationTask,plan:MowerTaskPlan,options:Mow
 
 /** Synchronize legal cancellation before capacity/selection checks, without recreating completed rooms. */
 export function prepareMowerGroupExecutionTargets(data:MowerSchedulingData,task:MowerGroupConfirmationTask,options:MowerGroupConfirmationOptions={}):void {
- if(!hasOwnKeys(task.groupShiftExpected)){
+ const expected=task.groupShiftExpected
+ if(!hasOwnKeys(expected)){
   if(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement)suppress(task,task.plan,options)
-  if(!task.groupShiftExpected)task.groupShiftExpected={}
+  if(!expected)task.groupShiftExpected={}
   return
  }
- const plan=expectedPlan(data,task.groupShiftExpected!)
+ const hasSuppress=!!(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement)
+ if(!hasSuppress){
+  const dataPlan=data.plan,dOps=data.operators,alpha=data.alpha,simpleFill=!!task.simpleDormFill
+  let needsFull=false
+  for(const key in expected!){
+   const name=expected![key]!
+   if(!explicit(name)){needsFull=true;break}
+   const sep=key.lastIndexOf('\0')
+   if(sep<=0){needsFull=true;break}
+   const index=parseIndexAfterSep(key,sep)
+   if(!Number.isInteger(index)||index<0){needsFull=true;break}
+   if(key.length!==sep+2&&String(index)!==key.slice(sep+1)){needsFull=true;break}
+   const room=key.slice(0,sep),slots=dataPlan[room]
+   if(!slots||index>=slots.length){needsFull=true;break}
+   if(room.charCodeAt(0)===100&&room.startsWith('dorm')){
+    const primary=slots[index]
+    let maybeDynamic=primary==='Free'||!alpha
+    if(!maybeDynamic){
+     const owner=dOps[primary??'']
+     if(owner?.group&&owner.room.startsWith('dorm')&&owner.nativeName!=='菲亚梅塔'&&name!==primary)maybeDynamic=true
+    }
+    if(maybeDynamic&&!(simpleFill&&data.currentOperator(room,index)?.name===name)){
+     if(alphaRestingTier(data,name)===7||data.restMoodComplete(name)){needsFull=true;break}
+    }
+   }
+  }
+  if(!needsFull)return
+ }
+ const plan=expectedPlan(data,expected!)
  const original=mowerArrangementGroupTransitions(data,plan)
  const transitions:Record<string,boolean>={}
  for(const g in task.groupShiftTransitions)transitions[g]=task.groupShiftTransitions[g]!
  const planTransitions=mowerArrangementGroupTransitions(data,task.plan)
  for(const g in planTransitions)transitions[g]=planTransitions[g]!
  cancelRecoveryTargets(data,task,plan,transitions)
- if(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement){
+ if(hasSuppress){
   suppress(task,task.plan,options);suppress(task,plan,options)
  }
  const remaining=mowerArrangementGroupTransitions(data,plan)
@@ -153,13 +189,67 @@ export function enforceMowerGroupTargets(data:MowerSchedulingData,task:MowerGrou
  const expected=task.groupShiftExpected
  if(!hasOwnKeys(expected))return false
  const roomLen=room.length
+ if(!options.suppressFacilityArrangement){
+  const slots=data.plan[room]
+  if(!slots)return false
+  const slotsLen=slots.length
+  let requiredIdx:number[]|undefined,requiredNames:string[]|undefined
+  for(const key in expected!){
+   if(key.length<=roomLen+1||key.charCodeAt(roomLen)!==0||!key.startsWith(room)||key.lastIndexOf('\0')!==roomLen)continue
+   const index=parseIndexAfterSep(key,roomLen)
+   if(!Number.isInteger(index)||index<0||index>=slotsLen)continue
+   const name=expected![key]!
+   if(!explicit(name))continue
+   if(!requiredIdx){requiredIdx=[index];requiredNames=[name]}
+   else{requiredIdx.push(index);requiredNames!.push(name)}
+  }
+  if(!requiredIdx)return false
+  const reqLen=requiredIdx.length
+  let conflicts=false
+  for(let i=0;i<reqLen;i++){
+   const index=requiredIdx[i]!,name=requiredNames![i]!,agent=agents[index]
+   if(agent!==name&&!(agent==='Current'&&data.currentOperator(room,index)?.name===name)){conflicts=true;break}
+  }
+  let duplicate=false
+  if(!conflicts){
+   for(let index=0;index<agents.length;index++){
+    const name=agents[index]!
+    const pos=requiredNames!.indexOf(name)
+    if(pos>=0){
+     let matchesSlot=false
+     for(let i=pos;i<reqLen;i++)if(requiredNames![i]===name&&requiredIdx[i]===index){matchesSlot=true;break}
+     if(!matchesSlot){duplicate=true;break}
+    }
+   }
+  }
+  if(!conflicts&&!duplicate)return false
+  const row=task.plan[room]??=agents.slice()
+  for(let t=0;t<2;t++){
+   const target=t===0?agents:row
+   for(let index=0;index<target.length;index++){
+    const name=target[index]!
+    const pos=requiredNames!.indexOf(name)
+    if(pos>=0){
+     let matchesSlot=false
+     for(let i=pos;i<reqLen;i++)if(requiredNames![i]===name&&requiredIdx[i]===index){matchesSlot=true;break}
+     if(!matchesSlot)target[index]='Free'
+    }
+   }
+   for(let i=0;i<reqLen;i++){
+    const index=requiredIdx[i]!,name=requiredNames![i]!
+    while(target.length<=index)target.push('Current')
+    target[index]=name
+   }
+  }
+  return true
+ }
  let hasRoomKey=false
  for(const key in expected){
   if(key.lastIndexOf('\0')===roomLen&&key.startsWith(room)){hasRoomKey=true;break}
  }
  if(!hasRoomKey)return false
  const requiredPlan=expectedPlan(data,expected!)
- if(task.trainingSkippedSlots?.length||options.suppressFacilityArrangement)suppress(task,requiredPlan,options)
+ suppress(task,requiredPlan,options)
  const reqRow=requiredPlan[room]
  if(!reqRow)return false
  const requiredIdx:number[]=[],requiredNames:string[]=[]
@@ -209,7 +299,7 @@ export function cancelMowerReleasedGroupTargets(data:MowerSchedulingData,tasks:r
   const plan=expectedPlan(data,selected)
   const pendingKeys:string[]=[]
   for(const key in selected){
-   const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=Number(key.slice(sep+1))
+   const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=parseIndexAfterSep(key,sep)
    if(task.plan[room]?.[index]===name)pendingKeys.push(key)
   }
   const transitions:Record<string,boolean>={}
@@ -223,7 +313,7 @@ export function cancelMowerReleasedGroupTargets(data:MowerSchedulingData,tasks:r
    for(let i=0;i<pendingKeys.length;i++){
     const key=pendingKeys[i]!
     if(!currentExpected||!(key in currentExpected)){
-     const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=Number(key.slice(sep+1))
+     const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=parseIndexAfterSep(key,sep)
      task.plan[room]![index]='Current'
      ;(changedRooms??=new Set()).add(room)
     }
@@ -252,7 +342,7 @@ export function completeMowerGroupConfirmation(data:MowerSchedulingData,task:Mow
  if(hasOwnKeys(expected)){
   const dataPlan=data.plan
   for(const key in expected){
-   const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=Number(key.slice(sep+1))
+   const sep=key.lastIndexOf('\0'),room=key.slice(0,sep),index=parseIndexAfterSep(key,sep)
    const name=expected[key]!,actual=data.currentOperator(room,index)?.name??''
    if(actual===name)continue
    let row=missing[room]

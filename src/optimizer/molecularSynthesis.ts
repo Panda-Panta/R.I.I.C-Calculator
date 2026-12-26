@@ -1,7 +1,7 @@
 import { mainPlanOnly } from './mainPlanOnly'
 import { ensureBuiltDormKeepers, preserveExistingDormKeepers } from './dormKeepers'
 import { configureRunOrder } from './configureRunOrder'
-import { MOWER_ROOM_IDS, type MowerRoomId, type RosterWorkspace } from '../domain/roster'
+import { MOWER_ROOM_IDS, type MowerCompatibilityEnvelope, type MowerFacility, type MowerMainConf, type MowerRoomId, type MowerSlot, type RosterWorkspace } from '../domain/roster'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
 import { compileOperatorInventory, type OperatorInventory, type OwnedOperatorInput } from '../domain/operatorInventory'
 import { isOrdinaryReplacementCandidate, isShiftRunOperator } from '../scheduler/scheduleAdapter'
@@ -14,7 +14,7 @@ import { normalizeProductionWeights } from '../domain/productionWeights'
 import { rankStaffingCandidates } from './staffingQuality'
 import { buildSingletonFallback } from './singletonFallback'
 import { applySingletonWorkPolicy } from './productionSingletons'
-import { availableCoreVariants, cloneWorkspace, facilityCapacity, type CombinationPool, type CombinationVariant } from './combinationModel'
+import { availableCoreVariants, facilityCapacity, type CombinationPool, type CombinationVariant } from './combinationModel'
 import { buildCombinationPool } from './combinationEvaluation'
 import { allocateCombinationSkeleton, appliedMainCombinations, completeShiftScores, hasCompleteRestrictedProduction } from './combinationAllocation'
 import { recoveryGroupCapacityIssues } from './recoveryGroupCapacity'
@@ -247,6 +247,76 @@ export function combinationAllocationAlternatives(base: RosterWorkspace, pool: C
   }
   return collectAllocationAlternatives(base, familyVariants, definitionId)
 }
+function clonePlainDeep<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) {
+    const len = value.length
+    if (len === 0) return [] as unknown as T
+    const out = new Array(len)
+    for (let i = 0; i < len; i++) {
+      const item = value[i]
+      out[i] = item !== null && typeof item === 'object' ? clonePlainDeep(item) : item
+    }
+    return out as unknown as T
+  }
+  const src = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const k in src) {
+    const v = src[k]
+    out[k] = v !== null && typeof v === 'object' ? clonePlainDeep(v) : v
+  }
+  return out as T
+}
+
+function fastCloneWorkspace(ws: RosterWorkspace): RosterWorkspace {
+  const srcFacilities = ws.mainPlan.facilities
+  const facilities = {} as Record<MowerRoomId, MowerFacility>
+  for (let ri = 0; ri < SYNTH_ROOM_COUNT; ri++) {
+    const roomId = MOWER_ROOM_IDS[ri]!
+    const fac = srcFacilities[roomId]
+    if (!fac) continue
+    const srcSlots = fac.slots
+    const sLen = srcSlots.length
+    const slots: MowerSlot[] = new Array(sLen)
+    for (let i = 0; i < sLen; i++) {
+      const s = srcSlots[i]!
+      const occ = s.occupant
+      const clonedSlot: MowerSlot = {
+        ...s,
+        occupant: occ.kind === 'operator' ? { kind: 'operator', operatorId: occ.operatorId } : { kind: occ.kind },
+        replacements: s.replacements.length > 0 ? s.replacements.slice() : [],
+      }
+      if (s.groupBindings !== undefined) {
+        clonedSlot.groupBindings = s.groupBindings.map(b => ({
+          ...b,
+          replacements: b.replacements.slice(),
+          ...(b.metadata !== undefined ? { metadata: clonePlainDeep(b.metadata) } : {}),
+        }))
+      }
+      if (s.metadata !== undefined) clonedSlot.metadata = clonePlainDeep(s.metadata)
+      slots[i] = clonedSlot
+    }
+    facilities[roomId] = { ...fac, slots }
+  }
+  const srcConf = ws.mainPlan.conf
+  const conf = {} as MowerMainConf
+  for (const k in srcConf) {
+    const v = srcConf[k]
+    conf[k] = v !== null && typeof v === 'object' ? clonePlainDeep(v) : v
+  }
+  const compatibility = clonePlainDeep(ws.compatibility) as MowerCompatibilityEnvelope
+  return {
+    ...ws,
+    ...(ws.productionWeights !== undefined ? { productionWeights: { ...ws.productionWeights } } : {}),
+    mainPlan: {
+      ...ws.mainPlan,
+      facilities,
+      conf,
+    },
+    compatibility,
+  }
+}
+
 function finishSkeleton(
   source: RosterWorkspace,
   entries: readonly OwnedOperatorInput[],
@@ -254,7 +324,7 @@ function finishSkeleton(
   options: SynthesisOptions,
   fastInfo: FinishInventoryFastInfo,
 ): RosterWorkspace | null {
-  const ws = cloneWorkspace(source)
+  const ws = fastCloneWorkspace(source)
   const locked = options.lockedPositions ?? new Set<string>()
   const hasLocked = locked.size > 0
   const excludedLocked = options.lockedOperators?.size ? [...options.lockedOperators] : []
@@ -388,7 +458,7 @@ function finishSkeleton(
       if (slot.occupant.kind === 'empty' && (!hasLocked || !locked.has(`${room.roomId}:${index}`))) slot.occupant = { kind: 'free' }
     }
   }
-  const beforeDorms = hasLocked ? cloneWorkspace(ws) : null
+  const beforeDorms = hasLocked ? fastCloneWorkspace(ws) : null
   const skipEntriesCompile = fastInfo.allMaxSkills && allStationedOperatorsOwned(ws, fastInfo.ownedSet)
   applySmartDormitoryPolicy(ws, skipEntriesCompile
     ? { candidateOperatorIds: fastInfo.candidateOperatorIds, lockedPositions: locked }
@@ -442,12 +512,21 @@ export function selectMolecularShortlist<T extends MolecularRankingFeatures>(sta
 
 function molecularStructure(ws: RosterWorkspace): Set<string> {
   const structure = new Set<string>(), groups = new Map<string, string[]>()
-  for (const room of Object.values(ws.mainPlan.facilities)) for (const [index, slot] of room.slots.entries()) {
-    if (slot.occupant.kind === 'operator') structure.add(`${room.roomId}:main:${resolveId(slot.occupant.operatorId)}`)
-    for (const ref of slot.replacements) structure.add(`${room.roomId}:backup:${resolveId(ref)}`)
-    if (slot.groupId) {
-      const members = groups.get(slot.groupId) ?? []
-      members.push(`${room.roomId}:${index}`); groups.set(slot.groupId, members)
+  const facilities = ws.mainPlan.facilities
+  for (let ri = 0; ri < SYNTH_ROOM_COUNT; ri++) {
+    const room = facilities[MOWER_ROOM_IDS[ri]!]
+    if (!room) continue
+    const slots = room.slots
+    for (let index = 0; index < slots.length; index++) {
+      const slot = slots[index]!
+      if (slot.occupant.kind === 'operator') structure.add(`${room.roomId}:main:${resolveId(slot.occupant.operatorId)}`)
+      const reps = slot.replacements
+      for (let r = 0; r < reps.length; r++) structure.add(`${room.roomId}:backup:${resolveId(reps[r]!)}`)
+      if (slot.groupId) {
+        let members = groups.get(slot.groupId)
+        if (!members) { members = []; groups.set(slot.groupId, members) }
+        members.push(`${room.roomId}:${index}`)
+      }
     }
   }
   for (const group of groups.values()) if (group.length > 1) structure.add(`group:${group.sort().join(',')}`)
