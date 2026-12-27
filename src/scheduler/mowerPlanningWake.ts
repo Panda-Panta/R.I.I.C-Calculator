@@ -4,16 +4,28 @@ import {restingThresholdFor,type MowerOperatorState} from './mowerOperatorState'
 
 export interface MowerPlanningWake {timeMicros:number;names:string[]}
 
+// Only the slot spelling is stable. Read the occupant, group and policy afresh at every wake.
+const planningRooms=new Map<string,string>()
+function planningRoom(slot:string):string {
+ const cached=planningRooms.get(slot)
+ if(cached!==undefined)return cached
+ const room=slot.slice(0,slot.lastIndexOf('_'))
+ const value=room.startsWith('dorm')||room==='factory'||room==='train'?'':room
+ if(planningRooms.size>=256)planningRooms.clear()
+ planningRooms.set(slot,value)
+ return value
+}
+
 /** Only a downward threshold crossing creates a wake. A blocked worker already
  * below the threshold waits for existing resource/roster tasks, without polling. */
 function threshold(data:MowerSchedulingData,op:MowerOperatorState,groupExhaustCache?:Map<string,boolean>):number|undefined {
  const opRoom=op.room
- if(!op.isHigh()||op.workaholic||op.isResting()||!opRoom||opRoom.startsWith('dorm')||opRoom.startsWith('factory')||opRoom.startsWith('train')||data.busyRestingNames.has(op.name)||data.isStandby(op.name))return
+ if(!opRoom||opRoom.startsWith('dorm')||opRoom.startsWith('factory')||opRoom.startsWith('train')||data.busyRestingNames.size&&data.busyRestingNames.has(op.name)||!op.currentRoom&&data.isStandby(op.name))return
  if(op.exhaustRequire)return op.lowerLimit+2
  if(op.group){
   let hasExhaust=groupExhaustCache?.get(op.group)
   if(hasExhaust===undefined){
-   const members=data.group(op.group)
+   const members=data.groupReadonly(op.group)
    hasExhaust=false
    for(let i=0;i<members.length;i++)if(data.operators[members[i]!]!.exhaustRequire){hasExhaust=true;break}
    groupExhaustCache?.set(op.group,hasExhaust)
@@ -30,14 +42,13 @@ export function nextMowerMoodPlanningWake(s:RuntimeState,data:MowerSchedulingDat
  let rateSnapshot:ReturnType<NonNullable<RuntimeRates['snapshotRates']>>|undefined
  let snapshotLoaded=false
  let groupExhaustCache:Map<string,boolean>|undefined
- let result:MowerPlanningWake|undefined
+ let bestTime:number|undefined,first:string|undefined,ties:Set<string>|undefined
  for(const slot in occupants){
+  const room=planningRoom(slot)
+  if(!room)continue
   const name=occupants[slot]!
   const op=ops[name]
   if(!op||!op.isHigh()||op.workaholic||op.isResting())continue
-  const sep=slot.lastIndexOf('_')
-  const room=slot.slice(0,sep)
-  if(!room||room.startsWith('dorm')||room==='factory'||room==='train')continue
   const mood=morale[name]
   if(mood===undefined)continue
   if(op.group&&!groupExhaustCache)groupExhaustCache=new Map()
@@ -49,18 +60,21 @@ export function nextMowerMoodPlanningWake(s:RuntimeState,data:MowerSchedulingDat
   // Round the absolute physical deadline, so integration substeps do not rebase
   // the alarm onto a differently rounded scheduler clock.
   const timeMicros=Math.max(data.nowMicros+1,Math.ceil((s.time+(mood-limit)/rate)*3_600_000_000))
-  if(!result||timeMicros<result.timeMicros)result={timeMicros,names:[name]}
-  else if(timeMicros===result.timeMicros)result.names.push(name)
- }
- if(result&&result.names.length>1){
-  const nameSet=new Set(result.names)
-  const ordered:string[]=[]
-  const opList=data.operatorList()
-  for(let i=0;i<opList.length;i++){
-   const name=opList[i]!.name
-   if(nameSet.has(name))ordered.push(name)
+  if(bestTime===undefined||timeMicros<bestTime){
+   bestTime=timeMicros
+   first=name
+   ties=undefined
+  }else if(timeMicros===bestTime){
+   ties??=new Set([first!])
+   ties.add(name)
   }
-  result.names=ordered
  }
- return result
+ if(bestTime===undefined)return
+ if(!ties)return {timeMicros:bestTime,names:[first!]}
+ const names:string[]=[],opList=data.operatorList()
+ for(let i=0;i<opList.length;i++){
+  const name=opList[i]!.name
+  if(ties.has(name))names.push(name)
+ }
+ return {timeMicros:bestTime,names}
 }

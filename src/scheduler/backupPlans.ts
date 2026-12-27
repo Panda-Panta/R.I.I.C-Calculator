@@ -375,6 +375,7 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
     },
   }
   if(state.config.mowerAlpha){
+    if(isNoopBackup)alphaModel.emptyPlanSwap=alphaModel.swap
     state.mowerShiftModel=alphaModel
     const data=getMowerSourceRuntime(state).data
     data.planConditions=[...active]
@@ -590,5 +591,5 @@ export function createBackupPlanController(base: CompiledSchedule, state: Runtim
     for (const task of taskEvents) state.events.push({ time: state.time, type: 'backup-task', operators: task.operators, backupIndex: task.index, backupName: plans[task.index]!.name, timing })
     return true
   }
-  return { active, evaluate, diagnostics, get schedule() { return effective }, count: plans.length }
+  return { active, evaluate, diagnostics, isNoopBackup, get schedule() { return effective }, count: plans.length }
 }

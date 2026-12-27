@@ -62,6 +62,37 @@ describe('time-dependent Mower schedule simulation',()=>{
   first.occupants[Object.keys(first.occupants)[0]!]='other'
   expect(JSON.stringify(next)).toBe(before)
  })
+ it.each(['mower-default','mower-alpha'] as const)('uses the physical %s room size after a vacant Current slot is filled',schedulingModel=>{
+  const ws=createDefaultWorkspace()
+  const {room_1_1:room,dormitory_1:dorm}=ws.mainPlan.facilities
+  room.level=3
+  room.slots=[
+   {occupant:{kind:'operator',operatorId:'砾'},groupId:null,replacements:['芬']},
+   {occupant:{kind:'empty'},groupId:null,replacements:[]},
+   {occupant:{kind:'operator',operatorId:'休谟斯'},groupId:null,replacements:[]},
+  ]
+  dorm.level=1
+  dorm.slots=[{occupant:{kind:'free'},groupId:null,replacements:[]}]
+  ws.mainPlan.conf.workaholic=['休谟斯']
+  const schedule=compileRosterSchedule(ws,{idleOperators:['香草','克洛丝','炎熔','史都华德','安赛尔','米格鲁']})
+  const report=simulateSchedule(schedule,{schedulingModel,sampleHours:36,maxStepHours:1,recordSegments:true})
+  expect(report.success,JSON.stringify(report.diagnostics.slice(-3))).toBe(true)
+  const {segments}=report
+  const gravel=id('砾'),humus=id('休谟斯'),vanilla=id('香草')
+  expect(segments[0]!.occupants.room_1_1_1).toBeUndefined()
+  // The same two scheduled workers now share the room with a third physical occupant.
+  const i=segments.findIndex(s=>s.occupants.room_1_1_0===gravel&&s.occupants.room_1_1_1===vanilla&&s.end-s.start>0.4)
+  expect(i).toBeGreaterThan(0)
+  const current=segments[i]!,next=segments[i+1]!
+  expect(current.occupants.room_1_1_2).toBe(humus)
+  expect(current.bedOccupants.dormitory_1_0).toBe(id('芬'))
+  expect(current.efficiencyPercent.room_1_1).toBe(163)
+  for(const worker of [gravel,humus]){
+   expect((current.morale[worker]!-next.morale[worker]!)/(current.end-current.start)).toBeCloseTo(0.9,8)
+  }
+  expect(report.operators.find(o=>o.operatorId===gravel)!.finalMorale).toBeCloseTo(16.453232457944,8)
+  expect(report.rooms.find(r=>r.roomId==='room_1_1')!.averageEfficiencyPercent).toBeCloseTo(152.77470515181,8)
+ })
  it('rejects an unknown scheduling model instead of silently choosing an algorithm',()=>{
   // @ts-expect-error Imported report options can contain an invalid model.
   expect(()=>simulateSchedule(scenario(),{schedulingModel:'unknown'})).toThrow('Invalid scheduling model')

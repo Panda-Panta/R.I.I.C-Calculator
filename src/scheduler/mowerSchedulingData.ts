@@ -128,7 +128,6 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    const byRoom:Record<string,RoomPositionBucket|undefined>=Object.create(null)
    let outLen=0
    let deletedAny=false
-   let hasCollision=false
    for(let i=0;i<len;i++){
     const orig=srcList[i]!
     const name=orig.name
@@ -136,20 +135,6 @@ export class MowerSchedulingData implements MowerOperatorOwner {
     const cloned=cloneOperatorForOwner(orig,this,alpha)
     newOps[name]=cloned
     newOpList[outLen++]=cloned
-    const cr=cloned.currentRoom
-    if(cr){
-     const ci=cloned.currentIndex
-     if(ci>=0){
-      let bucket=byRoom[cr]
-      if(bucket===undefined){
-       bucket={epoch:1,first:[],last:[]}
-       byRoom[cr]=bucket
-      }
-      if(bucket.first[ci]===undefined)bucket.first[ci]=cloned
-      else hasCollision=true
-      bucket.last[ci]=name
-     }
-    }
    }
    if(deletedAny)newOpList.length=outLen
    this.operators=newOps
@@ -215,10 +200,12 @@ export class MowerSchedulingData implements MowerOperatorOwner {
     posByRoom:byRoom,
     posByRoomReader:undefined,
     posRoomBucketsView:undefined,
-    posIndexView:{byRoom,epoch:1,hasCollision},
-    posIndexDirty:false,
-    posHasCollision:hasCollision,
-    posEpoch:1,
+    // A projection may finish without a position query. Index its final positions
+    // on first read, using the same first/last and collision rules as a rebuild.
+    posIndexView:{byRoom,epoch:0,hasCollision:false},
+    posIndexDirty:true,
+    posHasCollision:false,
+    posEpoch:0,
     dormPosIndex:undefined,
     groupCache:canShareOpCaches?srcCache.groupCache:undefined,
     shiftGroupCache:canShareOpCaches?srcCache.shiftGroupCache:undefined,

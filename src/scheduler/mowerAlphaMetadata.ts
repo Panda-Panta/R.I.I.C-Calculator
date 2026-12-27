@@ -440,7 +440,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
  const existing:MowerReturnTargets={}
  let hasActiveCondition=false
  for(let i=0;i<actual.planConditions.length;i++){if(actual.planConditions[i]){hasActiveCondition=true;break}}
- let previousReturns:Map<string,[number,number]>|undefined
+ let hasPreviousReturns=false
  const actualOps=actual.operators
  for(let i=0;i<tasks.length;i++){
   const task=tasks[i]!
@@ -465,17 +465,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
      }
     }
    }
-   if(!task.productShiftLocked){
-    for(const room in plan){
-     if(room.charCodeAt(0)===100&&room.startsWith('dorm'))continue
-     const row=plan[room]!
-     for(let index=0;index<row.length;index++){
-      const name=row[index]!
-      const op=actualOps[name]
-      if(op&&(!op.currentRoom||op.isResting()))(previousReturns??=new Map()).set(name,[task.timeMicros,task.recoveryPositionVersions[name]??op.dormPositionVersion])
-     }
-    }
-   }
+   if(!task.productShiftLocked)hasPreviousReturns=true
   }
  }
  queue.removeDerived(true)
@@ -521,12 +511,36 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
  const dataOps=data.operators
  const dataFreeRoom=data.freeRoom
  const dataHasMultiGroup=data.hasMultiGroup()
- const previousReturnTime=(name:string)=>{if(!previousReturns)return undefined;const previous=previousReturns.get(name);return previous&&previous[1]===dataOps[name]?.dormPositionVersion?previous[0]:undefined}
+ // Known bed times do not need historical returns. Resolve the old queue only
+ // on demand, comparing the original position version to the projected one.
+ let previousReturns:Map<string,number|undefined>|undefined
+ const previousReturnTime=(name:string)=>{
+  if(!hasPreviousReturns)return undefined
+  if(!previousReturns){
+   previousReturns=new Map()
+   for(let i=0;i<tasks.length;i++){
+    const task=tasks[i]!
+    if(task.type!==T.SHIFT_ON||task.productShiftLocked)continue
+    for(const room of Object.keys(task.plan)){
+     if(room.startsWith('dorm'))continue
+     const row=task.plan[room]!
+     for(let j=0;j<row.length;j++){
+      const worker=row[j]!,op=actualOps[worker]
+      if(!op||op.currentRoom&&!op.isResting())continue
+      const version=task.recoveryPositionVersions[worker]??op.dormPositionVersion
+      // A stale later entry must still override an earlier valid one.
+      previousReturns.set(worker,version===dataOps[worker]?.dormPositionVersion?task.timeMicros:undefined)
+     }
+    }
+   }
+  }
+  return previousReturns.get(name)
+ }
  const normalReturnTime=(beds:MowerDormState[]):number|undefined=>{
   let minKnown=Infinity
   for(let i=0;i<beds.length;i++){const t=beds[i]!.timeMicros;if(t!==undefined&&t<minKnown)minKnown=t}
   if(minKnown!==Infinity)return minKnown
-  if(!previousReturns)return undefined
+  if(!hasPreviousReturns)return undefined
   let minPrev=Infinity
   for(let i=0;i<beds.length;i++){const due=previousReturnTime(beds[i]!.name);if(due!==undefined&&due<minPrev)minPrev=due}
   // generateMowerDormTasks applies the ordinary eight-minute lead once.
@@ -593,7 +607,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
   if(group){
    const recovery=getGroupRecovery(group)
    let recTime=recovery.timeMicros
-   if(previousReturns&&recovery.requiredNames.length){
+   if(hasPreviousReturns&&recovery.requiredNames.length){
     let maxPrev=-Infinity
     for(let i=0;i<recovery.requiredNames.length;i++){
      const name=recovery.requiredNames[i]!,op=dataOps[name]!,due=previousReturnTime(name)
@@ -614,7 +628,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    let due:number|undefined
    if(full){due=b.timeMicros??previousReturnTime(b.name)}
    else if(b.timeMicros!==undefined){due=b.timeMicros}
-   else if(previousReturns){const p=previousReturnTime(b.name);if(p!==undefined)due=p+EIGHT_MIN_MICROS}
+   else if(hasPreviousReturns){const p=previousReturnTime(b.name);if(p!==undefined)due=p+EIGHT_MIN_MICROS}
    if(due!==undefined)addSingle(due,b,full)
   }
  }
@@ -634,13 +648,6 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
  }
  if(generated.length)queue.tasks.push(...generated)
  let returning:Set<string>|undefined
- if(generated.length){
-  returning=new Set<string>()
-  for(let i=0;i<generated.length;i++){
-   const plan=generated[i]!.plan
-   for(const room in plan){const row=plan[room]!;for(let j=0;j<row.length;j++)returning.add(row[j]!)}
-  }
- }
  const opList=data.operatorList(),busyResting=data.busyRestingNames,hasBusyResting=busyResting.size>0
  for(let i=0;i<opList.length;i++){
   const op=opList[i]!
@@ -661,6 +668,13 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    }else members=raw
   }else members=[op.name]
   if(held.has(op.group)||(hasGroups&&groups!.has(op.group)))continue
+  if(!returning&&generated.length){
+   returning=new Set<string>()
+   for(let i=0;i<generated.length;i++){
+    const plan=generated[i]!.plan
+    for(const room in plan){const row=plan[room]!;for(let j=0;j<row.length;j++)returning.add(row[j]!)}
+   }
+  }
   let memberBlocked=false
   for(let j=0;j<members.length;j++){
    const n=members[j]!
@@ -688,10 +702,9 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    for(const room in plan){if(plan[room]!.includes(name)){participants.push(name);break}}
   }
   const recalled=hasClosingAutoFreeDorm(data,plan)?alphaRebalanceClosingDorms(projectMowerArrangements(data,[]),plan,participants):new Set(participants)
-  const resources=mowerArrangementResources(plan)
   let blocked=false
   for(const n of recalled){if((hasNames&&names!.has(n))||data.busyRestingNames.has(n)){blocked=true;break}}
-  if(!blocked&&hasSlots)for(const s of resources.slots){if(slots!.has(s)){blocked=true;break}}
+  if(!blocked&&hasSlots)for(const s of mowerArrangementResources(plan).slots){if(slots!.has(s)){blocked=true;break}}
   if(blocked)continue
   const task=new MowerTask({type:T.SHIFT_ON,plan});task.timeMicros=Math.max(recovery?.timeMicros??now,mowerAfterPendingArrangements(plan,pending))
   if(swappedPending)actual.pendingGroupTransitions=savedPendingTransitions

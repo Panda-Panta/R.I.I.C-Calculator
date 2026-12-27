@@ -444,7 +444,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
    if(!curRoom||isDormRoom(curRoom))setSlot(plan,dataPlan,op.room,op.index,op.name)
   }
  }
- if(skipDorm)for(const room in plan)if(isDormRoom(room)&&plan[room]!.every(n=>n==='Free'||n==='Current')){delete plan[room];dormSuppressed=true}
+ if(skipDorm)for(const room of Object.keys(plan))if(isDormRoom(room)&&plan[room]!.every(n=>n==='Free'||n==='Current')){delete plan[room];dormSuppressed=true}
  if(trainBusy)delete plan.train
  const required=activeGroupRecovery(data)
  preferMowerRestingReplacements(data,plan,required)
@@ -452,14 +452,14 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
   if(hasSingleGroupDorm){
    alphaCorrectGroupDorms(data,plan)
   }else{
-   for(const room in plan){
+   for(const room of Object.keys(plan)){
     const names=plan[room]!
     let allCurrent=true
     for(let i=0;i<names.length;i++){if(names[i]!=='Current'){allCurrent=false;break}}
     if(allCurrent)delete plan[room]
    }
   }
-  for(const room in plan)if(isDormRoom(room)){
+  for(const room of Object.keys(plan))if(isDormRoom(room)){
    const names=plan[room]!
    let allCurrent=true
    for(let index=0;index<names.length;index++){
@@ -483,7 +483,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
      explicit.push({room,index,name});if(!isPlaceholder(name))destinations.set(name,pos)
     }
    }
-   for(const room in plan){
+   for(const room of Object.keys(plan)){
     const names=plan[room]!
     for(let index=0;index<names.length;index++){
      const destination=destinations.get(names[index]!)
@@ -496,7 +496,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
   let planNonEmpty=hasKeys(plan)
   if(planNonEmpty){
    const moving:MowerTaskPlan={}
-   for(const room in plan){
+   for(const room of Object.keys(plan)){
     const row=plan[room]!,nextRow=new Array<string>(row.length)
     for(let index=0;index<row.length;index++){
      const name=row[index]!
@@ -509,7 +509,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
     return {}
    }
    planNonEmpty=false
-   for(const room in plan){
+   for(const room of Object.keys(plan)){
     if(plan[room]!.every(n=>n==='Current'))delete plan[room]
     else planNonEmpty=true
    }
@@ -562,7 +562,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
    if(covered)for(let i=0;i<covered.length;i++)departed.add(covered[i]!)
    if(displaced)for(let i=0;i<displaced.length;i++)departed.add(displaced[i]!.name)
    if(planNonEmpty){
-    for(const room in plan)if(!isDormRoom(room)){
+    for(const room of Object.keys(plan))if(!isDormRoom(room)){
      const row=plan[room]!
      for(let index=0;index<row.length;index++)if(departed.has(row[index]!))row[index]='Current'
     }

@@ -20,6 +20,18 @@ function scenario(native=false,outputMode:'potential'|'settled'='potential'){
  return {state,frame,controller}
 }
 describe('native order I/O observes the shared production state',()=>{
+ it('keeps live observation getters local when states are inherited or proxied',()=>{
+  const a=scenario(true),b=scenario(false)
+  const proxy=new Proxy(a.state,{})
+  const inherited=Object.create(b.state) as typeof b.state
+  for(const key of ['mowerInventoryCounts','mowerFacilityProducts','mowerFacilityTypes'] as const){
+   expect(Object.keys(a.state)).toContain(key)
+   expect(proxy[key]).toEqual(a.state[key])
+   expect(inherited[key]).toEqual(b.state[key])
+   expect({...a.state}[key]).toEqual(a.state[key])
+  }
+  expect(proxy.mowerFacilityProducts).not.toBe(inherited.mowerFacilityProducts)
+ })
  it('reads the live remaining time after production and clock advancement',()=>{
   const {state,frame,controller}=scenario()
   const before=controller.nativeRemainingSeconds('room_3_1',frame())

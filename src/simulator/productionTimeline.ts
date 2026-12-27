@@ -18,6 +18,21 @@ import {MANUFACTURING_FORMULAS,startManufacturing,authorizeManufacturingBatch,ad
 import { evaluateRecycleEfficiency } from '../engine/supportFacilitySkills'
 import { createRecycleTimeline, type RecycleProduction } from './recycleTimeline'
 
+// All simulations expose the same getters. Their values stay local to the
+// owning timeline, including during a synchronous nested simulation.
+type ProductionObservations = {
+ inventory:()=>NonNullable<RuntimeState['mowerInventoryCounts']>
+ products:()=>NonNullable<RuntimeState['mowerFacilityProducts']>
+ types:()=>NonNullable<RuntimeState['mowerFacilityTypes']>
+}
+const observations=Symbol('productionObservations')
+type ObservedState=RuntimeState&{[observations]:ProductionObservations}
+const observationFields={
+ mowerInventoryCounts:{configurable:true,enumerable:true,get(this:ObservedState){return this[observations].inventory()}},
+ mowerFacilityProducts:{configurable:true,enumerable:true,get(this:ObservedState){return this[observations].products()}},
+ mowerFacilityTypes:{configurable:true,enumerable:true,get(this:ObservedState){return this[observations].types()}},
+}
+
 /** Reject legacy persisted/API options as well as typed callers. */
 export function assertRunOrderMode(mode: unknown): void {
  if(mode==='natural')throw new Error('自然跑单已全面禁用，当前仅支持理想跑单')
@@ -123,11 +138,12 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
   }
   return cachedFacilityProducts
  }
- Object.defineProperties(state,{
-  mowerInventoryCounts:{configurable:true,enumerable:true,get:()=>Object.fromEntries(MOWER_INVENTORY_ITEMS.map(item=>[item.name,ledger.balances[item.resource]??0]))},
-  mowerFacilityProducts:{configurable:true,enumerable:true,get:getFacilityProducts},
-  mowerFacilityTypes:{configurable:true,enumerable:true,get:()=>observedFacilityTypes},
- })
+ const values:ProductionObservations={
+  inventory:()=>Object.fromEntries(MOWER_INVENTORY_ITEMS.map(item=>[item.name,ledger.balances[item.resource]??0])),
+  products:getFacilityProducts,types:()=>observedFacilityTypes,
+ }
+ Object.defineProperty(state,observations,{configurable:true,value:values})
+ Object.defineProperties(state,observationFields)
  let recycle: ReturnType<typeof createRecycleTimeline> | undefined
  let synchronizedInitialized=false,lastSyncedStaticKey=-1,lastSyncedRecycleLevel=0
  let lastSyncedRooms:AppConfig['rooms']|undefined
