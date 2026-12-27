@@ -8,7 +8,7 @@ import { hasRiicTag } from '../domain/riicTags'
 import type { AppConfig, EfficiencyResources, ManufactureProduct, OutputRoom, TradeStrategy } from '../domain/types'
 import { buildRiicGlobalContext, type RiicGlobalContext } from '../engine/globalContext'
 import { currentMoraleRates } from '../engine/morale'
-import { evaluateOperators } from '../engine/operatorRules'
+import { evaluateOperators, justiceKnightSupportsWildMane } from '../engine/operatorRules'
 import { evaluateRecycleEfficiency } from '../engine/supportFacilitySkills'
 import { isOrdinaryReplacementCandidate } from '../scheduler/scheduleAdapter'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
@@ -2078,6 +2078,11 @@ const baseCtx = baseNoCtrl.context
       let globalKey = ''
       if (useGlobalRoomCache) {
         globalKey = `${roomCacheKey}|${getGlobalRoomEnvPrefix()}|${room.type[0]},${room.level},${room.product[0]},${room.strategy[0]},${room.quality[0]},${room.specialOrder},${room.skillBonus}/${appendOperatorList(room.operatorIds, records)}`
+        // This cache outlives the roster and its inventory. The factory lineup alone
+        // cannot describe the unlocked skill of a provider in another room.
+        if (rt === 'manufacture' && room.operatorIds.includes('char_496_wildmn') && justiceKnightSupportsWildMane(config)) {
+          globalKey += '|jnight'
+        }
         cached = globalCtrlRoomEvalCache.get(globalKey)
       } else {
         const rCache = noCtrlEntry.roomEvalCache[i]
@@ -3354,7 +3359,6 @@ function buildProductionGlobalSig(
   const rooms = cfg.rooms
   let hasInesNonDorm = 0
   let hasWNonDorm = 0
-  let hasJnightInPower = 0
   const scanInesW = (ids: readonly string[]) => {
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i]!
@@ -3368,14 +3372,7 @@ function buildProductionGlobalSig(
     const r = rooms[i]!
     layoutSig += `${r.type[0]}${r.level}${r.product[0]}${r.strategy[0]}`
     const ids = r.operatorIds
-    if (ids.length > 0) {
-      scanInesW(ids)
-      if (r.type === 'power') {
-        for (let j = 0; j < ids.length; j++) {
-          if (ids[j] === 'char_4000_jnight') hasJnightInPower = 1
-        }
-      }
-    }
+    if (ids.length > 0) scanInesW(ids)
   }
   const fo = cfg.facilityOperatorIds
   scanInesW(cfg.controlOperatorIds)
@@ -3407,7 +3404,7 @@ function buildProductionGlobalSig(
   const presenceBits =
     (hasInesNonDorm) |
     (hasWNonDorm << 1) |
-    (hasJnightInPower << 2) |
+    (targetRoom.type === 'manufacture' && justiceKnightSupportsWildMane(cfg) ? 1 << 2 : 0) |
     (hasUlpianus << 3) |
     (hasVigil << 4)
   // For pure self-only singletons, only control ops with faction/room-specific production buffs affect operatorContributions.

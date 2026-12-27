@@ -23,7 +23,7 @@ import type {AppConfig,EfficiencyResources} from '../domain/types'
 import {currentMoraleRates} from '../engine/morale'
 import {evaluateRecycleEfficiency} from '../engine/supportFacilitySkills'
 import {evaluateDormitoryRecovery} from '../engine/dormitoryRecovery'
-import {evaluateOperators,type OperatorEfficiencyResult} from '../engine/operatorRules'
+import {evaluateOperators,justiceKnightSupportsWildMane,type OperatorEfficiencyResult} from '../engine/operatorRules'
 import {buildRiicGlobalContext} from '../engine/globalContext'
 import {getTemporalSkillBoundaries,isWarmupSkill} from '../engine/timeDependentSkills'
 import type {CompiledSchedule} from '../scheduler/types'
@@ -3246,12 +3246,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     const canCache=(depMask&EVAL_DEP_CROSS)===0&&(!named||(!isTemporalRoom&&!hasJaye))
     if(named&&canCache){
      let value=0
-     if((named&EVAL_DEP_JUSTICE)&&active.has('char_4000_jnight')){
-      for(let j=0;j<c.rooms.length;j++){
-       const r=c.rooms[j]!
-       if(r.type==='power'&&r.operatorIds.includes('char_4000_jnight')){value|=1;break}
-      }
-     }
+     if((named&EVAL_DEP_JUSTICE)&&justiceKnightSupportsWildMane(c,active))value|=1
      // These three skills read physical presence, including exhausted residents.
      if(named&~EVAL_DEP_JUSTICE){
       const present=context.presentOperators

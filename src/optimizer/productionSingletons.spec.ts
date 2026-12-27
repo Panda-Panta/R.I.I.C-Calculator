@@ -25,6 +25,39 @@ const theory = (w: ReturnType<typeof createDefaultWorkspace>, room: MowerRoomId,
 }
 
 describe('user reference singleton admission and theoretical ranking', () => {
+  it.each([29, 30])('re-ranks Wild Mane across power skill changes starting at level %i', initial => {
+    clearQualityCache()
+    const w = createDefaultWorkspace()
+    place(w, 'room_1_3', ['正义骑士号'])
+    const pool = ['野鬃', '梅尔']
+    for (const level of [initial, initial === 29 ? 30 : 29, initial]) {
+      const inv = compileOperatorInventory([
+        ...pool.map(operator => ({ operator, elitePhase: 2, level: 1 })),
+        { operator: '正义骑士号', elitePhase: 0, level },
+      ])
+      expect(rankStaffingCandidates(w, inv, { roomId: 'room_1_1', slotIndex: 0 }, pool.map(id), 'main'))
+        .toEqual((level === 30 ? pool : ['梅尔', '野鬃']).map(id))
+    }
+  })
+
+  it.each(['薇薇安娜', '凯尔希'])('keeps %s control rankings consistent when power plant support changes', control => {
+    clearQualityCache()
+    const w = createDefaultWorkspace()
+    place(w, 'room_1_1', ['野鬃'])
+    w.mainPlan.facilities.central.slots[0]!.occupant = { kind: 'operator', operatorId: id(control) }
+    const pool = ['阿斯卡纶', '丰川祥子']
+    for (const level of [29, 30, 0, 30]) {
+      place(w, 'room_1_3', level ? ['正义骑士号'] : [])
+      const inv = compileOperatorInventory([
+        ...['野鬃', control, ...pool].map(operator => ({ operator, elitePhase: 2, level: 1 })),
+        { operator: '正义骑士号', elitePhase: 0, level: level || 30 },
+      ])
+      // Both control candidates benefit from the same factory bonus.
+      expect(rankStaffingCandidates(w, inv, { roomId: 'central', slotIndex: 1 }, pool.map(id), 'main'))
+        .toEqual(pool.map(id))
+    }
+  })
+
   it('re-ranks power skills when the same operator inventory changes its unlocked stage', () => {
     clearQualityCache()
     const w = createDefaultWorkspace(), position = { roomId: 'room_1_3' as const, slotIndex: 0 }
