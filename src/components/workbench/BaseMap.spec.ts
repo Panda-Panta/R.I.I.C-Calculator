@@ -6,7 +6,7 @@
  * Licensed under the MIT License
  */
 
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { readFileSync } from 'node:fs'
@@ -469,34 +469,33 @@ describe('BaseMap.vue', () => {
     expect(avatars[2]!.get('img').attributes('style')).toContain('50%')
   })
 
-  it('provides responsive adaptive scaling for mobile and small screens', async () => {
-    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 480 })
-    window.dispatchEvent(new Event('resize'))
+  it('keeps the full board scrollable and exports the same unscaled element after resize', async ({ onTestFinished }) => {
+    vi.stubGlobal('innerWidth', 480)
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const styles = document.createElement('style')
+    styles.textContent = readFileSync(resolve(__dirname, '../../workbench/styles.css'), 'utf-8')
+    document.head.append(styles)
+    onTestFinished(() => styles.remove())
 
-    const wrapper = mount(BaseMap)
-    expect(wrapper.find('[data-test="base-map-zoom-bar"]').exists()).toBe(true)
+    const wrapper = mount(BaseMap, { attachTo: document.body })
+    onTestFinished(() => wrapper.unmount())
+    const board = wrapper.get<HTMLDivElement>('.plan-container').element
+    const viewport = wrapper.get('.plan-scroll-wrapper').element
+    expect(getComputedStyle(viewport).overflowX).toBe('auto')
+    expect(board.parentElement).toBe(viewport)
 
-    const fitBtn = wrapper.find('[data-test="zoom-fit-btn"]')
-    const originalBtn = wrapper.find('[data-test="zoom-100-btn"]')
-    expect(fitBtn.exists()).toBe(true)
-    expect(originalBtn.exists()).toBe(true)
+    for (const width of [480, 1440, 720]) {
+      vi.stubGlobal('innerWidth', width)
+      window.dispatchEvent(new Event('resize'))
+      await wrapper.vm.$nextTick()
 
-    // Start with the whole Mower board visible on narrow screens.
-    expect(wrapper.vm.zoomMode).toBe('fit')
-    expect(wrapper.vm.computedScale).toBeLessThan(1)
-
-    // Switch to fit mode
-    await fitBtn.trigger('click')
-    expect(wrapper.vm.zoomMode).toBe('fit')
-    expect(wrapper.vm.computedScale).toBeLessThan(1)
-    expect(wrapper.vm.computedScale).toBeGreaterThan(0.2)
-
-    const planContainer = wrapper.find('.plan-container')
-    expect(planContainer.attributes('style')).toContain('scale')
-
-    // Switch back to 100%
-    await originalBtn.trigger('click')
-    expect(wrapper.vm.zoomMode).toBe('100')
-    expect(wrapper.vm.computedScale).toBe(1)
+      expect(wrapper.find('[data-test="base-map-zoom-bar"]').exists()).toBe(false)
+      expect(wrapper.vm.outer).toBe(board)
+      expect(getComputedStyle(board).width).toBe('980px')
+      expect(getComputedStyle(board).marginLeft).toBe('auto')
+      expect(getComputedStyle(board).marginRight).toBe('auto')
+      expect(getComputedStyle(board).transform).not.toContain('scale')
+      expect(board.querySelectorAll('.facility-card')).toHaveLength(19)
+    }
   })
 })

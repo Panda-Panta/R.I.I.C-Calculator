@@ -3,8 +3,8 @@ import { buildTimelineData } from './timelineModel'
 import type { ScheduleSimulationReport } from '../../simulator/scheduleSimulation'
 
 describe('timelineModel', () => {
-  it('handles empty report gracefully', () => {
-    const report: ScheduleSimulationReport = {
+  function emptyReport(): ScheduleSimulationReport {
+    return {
       schemaVersion: 1,
       engine: 'mower-morale-v1',
       success: true,
@@ -59,13 +59,63 @@ describe('timelineModel', () => {
       segments: [],
       diagnostics: [],
     }
+  }
 
-    const data = buildTimelineData(report)
+  it('handles empty report gracefully', () => {
+    const data = buildTimelineData(emptyReport())
     expect(data.totalHours).toBe(24)
     expect(data.facilityTracks).toHaveLength(1)
     expect(data.facilityTracks[0]?.roomId).toBe('room_1_1')
     expect(data.facilityTracks[0]?.slots).toHaveLength(1)
     expect(data.facilityTracks[0]?.slots[0]?.intervals).toHaveLength(0)
+  })
+
+  it('keeps the first location and efficiency on same-room moves, splitting only the affected tracks', () => {
+    const report = emptyReport()
+    report.segments = [
+      { start: 0, end: 0.1, occupants: { room_1_1_0: 'A', extra_0: 'A' }, bedOccupants: { dorm_1_0: 'A' }, morale: { A: 2 }, efficiencyPercent: { room_1_1: 131 } },
+      { start: 0.1, end: 0.2, occupants: { room_1_1_1: 'A' }, bedOccupants: {}, morale: {}, efficiencyPercent: { room_1_1: 140 } },
+      { start: 0.2, end: 0.3, occupants: { room_1_1_0: 'A' }, bedOccupants: {}, morale: { A: 0 }, efficiencyPercent: { room_1_1: 101 } },
+      { start: 0.3, end: 0.4, occupants: { room_1_1_0: 'A' }, bedOccupants: {}, morale: { A: 1 }, efficiencyPercent: {} },
+    ]
+
+    const data = buildTimelineData(report)
+    expect(data.facilityTracks[0]!.slots[0]!.intervals.map(i => i.status))
+      .toEqual(['working', 'idle', 'exhausted', 'working'])
+    expect(data.operatorTracks[0]!.intervals).toMatchObject([
+      { start: 0, end: 0.2, slotKey: 'room_1_1_0', status: 'working', startMorale: 2, endMorale: 2, efficiencyPercent: 131 },
+      { start: 0.2, end: 0.3, status: 'exhausted', startMorale: 0, efficiencyPercent: 101 },
+      { start: 0.3, end: 0.4, status: 'working', efficiencyPercent: undefined },
+    ])
+  })
+
+  it('infers dormant and late slots and preserves idle morale before an unlisted operator appears', () => {
+    const report = emptyReport()
+    report.inputs.schedule.rooms = []
+    report.rooms = [{ ...report.rooms[0]!, roomId: 'dorm_1', roomType: 'dormitory' }]
+    report.assumptions.warmupHours = 2
+    const boundary = 4 + 1e-10
+    report.segments = [
+      { start: 0, end: 2, occupants: { dorm_1_2: 'early' }, bedOccupants: {}, morale: { B: 1 }, efficiencyPercent: {} },
+      { start: 2, end: 3, occupants: {}, bedOccupants: {}, morale: { B: 7 }, efficiencyPercent: {} },
+      { start: 3, end: 4, occupants: {}, bedOccupants: {}, morale: { B: 9 }, efficiencyPercent: {} },
+      { start: 4, end: 4, occupants: { dorm_1_10: '' }, bedOccupants: { dorm_1_0: 'skip' }, morale: { B: 24 }, efficiencyPercent: {} },
+      { start: 4, end: boundary, occupants: {}, bedOccupants: { dorm_1_0: 'B' }, morale: { B: 0 }, efficiencyPercent: {} },
+      { start: boundary, end: 5, occupants: { unknown_0: 'B' }, bedOccupants: {}, morale: {}, efficiencyPercent: {} },
+    ]
+
+    const data = buildTimelineData(report)
+    expect(data.facilityTracks[0]!.slots.map(s => s.slotKey)).toEqual(['dorm_1_0', 'dorm_1_10', 'dorm_1_2'])
+    expect(data.facilityTracks[0]!.slots[0]!.intervals.map(i => i.status)).toEqual(['idle', 'resting', 'idle'])
+    for (const id of ['early', 'skip']) {
+      expect(data.operatorTracks.find(t => t.operatorId === id)?.intervals)
+        .toMatchObject([{ start: 0, end: 3, status: 'idle' }])
+    }
+    expect(data.operatorTracks.find(t => t.operatorId === 'B')?.intervals).toMatchObject([
+      { start: 0, end: 2, status: 'idle', startMorale: 7, endMorale: 9 },
+      { start: 2, end: boundary - 2, status: 'resting', isDormitory: true },
+      { start: boundary - 2, end: 3, status: 'working', roomId: 'unknown', isDormitory: false },
+    ])
   })
 
   it('merges contiguous raw segments with identical occupancy into coherent intervals', () => {

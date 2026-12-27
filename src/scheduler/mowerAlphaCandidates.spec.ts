@@ -1,7 +1,7 @@
 import { prepareMowerRelease } from './mowerRelease'
 import { projectMowerArrangements } from './mowerObservations'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mowerAlphaDormCandidates, mowerAlphaFillPlan, planMowerAlphaDormFill, mowerDormTaskReservations } from './mowerAlphaCandidates'
+import { mowerRegisteredDormPeers, mowerAlphaDormCandidates, mowerAlphaFillPlan, planMowerAlphaDormFill, mowerDormTaskReservations } from './mowerAlphaCandidates'
 import * as dorm from './mowerAlphaDorm'
 import * as dormPolicy from './mowerDormPolicy'
 import { MowerTask, MowerTaskQueue, MOWER_TASK_TYPES as T, toMowerMicros } from './mowerTaskQueue'
@@ -21,6 +21,21 @@ function inventoryData() {
 }
 
 describe('large-library dorm candidate ordering', () => {
+  it('preserves the relative order of registered peers while ignoring unregistered cards', () => {
+    const data = inventoryData()
+    data.unregisteredIdleNames = ['new-1', 'new-2', 'idle-80', 'new-3']
+    data.restingPriorityNames.push('new-1', 'idle-90')
+    data.dormMoodEstimates.set('new-1', [13, 0])
+    data.dormMoodEstimates.set('new-2', [24, 0])
+    data.operators['idle-80']!.mood = 13
+    data.operators['idle-90']!.mood = 13
+    const full = mowerAlphaDormCandidates(data).filling
+    expect(full).toContain('new-1')
+    expect(mowerRegisteredDormPeers(data)).toEqual(full.filter(name => data.operators[name]))
+    data.operators['idle-90']!.currentRoom = 'room_1_1'
+    expect(mowerRegisteredDormPeers(data)).toEqual(mowerAlphaDormCandidates(data).filling.filter(name => data.operators[name]))
+  })
+
   it('computes each candidate tier at most twice in one selection pass', () => {
     const data = inventoryData()
     const replacement = data.operators.owner!.replacement

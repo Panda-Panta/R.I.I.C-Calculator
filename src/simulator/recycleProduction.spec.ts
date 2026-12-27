@@ -54,12 +54,15 @@ describe('recycling integrated production and morale', () => {
     const schedule = scenario(3, ['旅骨'])
     schedule.assumptions.operatorMorale[id('旅骨')] = 1
     schedule.operators[id('旅骨')]!.morale = 1
-    const report = simulateSchedule(schedule, { sampleHours: 48, production, consumptionOverrides: { [id('旅骨')]: 1 } })
+    const report = simulateSchedule(schedule, { sampleHours: 48, production, recordSegments: true, consumptionOverrides: { [id('旅骨')]: 1 } })
     expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
     expect(report.operators.find(operator => operator.operatorId === id('旅骨'))).toMatchObject({ finalMorale: 0 })
     expect(report.rooms.find(room => room.roomId === 'recycle')!.averageEfficiencyPercent).toBeCloseTo((151 + 47 * 120) / 48, 6)
     expect(report.production!.recycle!.completedItems).toBe(1)
     expect(report.production!.recycle!.remainingBaseHours).toBeCloseTo(96 - (1.51 + 47 * 1.2), 6)
+    expect(new Set(report.segments.map(segment => segment.efficiencyPercent.recycle))).toEqual(new Set([151, 120]))
+    const total = report.segments.reduce((sum, segment) => sum + segment.efficiencyPercent.recycle! * (segment.end - segment.start), 0)
+    expect(total / report.observedHours).toBeCloseTo((151 + 47 * 120) / 48, 6)
   })
 
   it('uses Dominion personal consumption before exhaustion and then keeps only base conversion', () => {

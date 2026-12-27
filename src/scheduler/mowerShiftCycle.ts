@@ -307,19 +307,8 @@ function cancelledShiftLeavesOnlyDormFill(data:MowerSchedulingData,simulation:Mo
   const row=final[room]!
   for(let i=0;i<row.length;i++){const n=row[i]!;if(n==='Free'||n==='')return false}
  }
- const projected=projectMowerArrangements(data,[intent])
- const dataOps=data.operatorList(),projOps=projected.operators,simOps=simulation.operators
- let hasTarget=false
- for(let i=0;i<dataOps.length;i++){
-  const op=dataOps[i]!
-  if(!op.isHigh()||op.room.startsWith('dorm')||!op.currentRoom||op.isResting())continue
-  const next=projOps[op.name]
-  if(!next||(next.currentRoom&&!next.isResting()))continue
-  hasTarget=true
-  const simOp=simOps[op.name]
-  if(!simOp||simOp.currentRoom!==op.currentRoom||simOp.currentIndex!==op.currentIndex)return false
- }
- if(!hasTarget)return false
+ // Check the final positions first. Only a pure dorm-fill change needs an intent projection.
+ const simOps=simulation.operators
  let changedCount=0
  for(const name in data.operators){
   const old=data.operators[name],next=simOps[name]
@@ -333,7 +322,20 @@ function cancelledShiftLeavesOnlyDormFill(data:MowerSchedulingData,simulation:Mo
   const next=simOps[name]
   if((next?.currentRoom??'')!==''||(next?.currentIndex??-1)!==-1)return false
  }
- return changedCount>0
+ if(!changedCount)return false
+ const projected=projectMowerArrangements(data,[intent])
+ const dataOps=data.operatorList(),projOps=projected.operators
+ let hasTarget=false
+ for(let i=0;i<dataOps.length;i++){
+  const op=dataOps[i]!
+  if(!op.isHigh()||op.room.startsWith('dorm')||!op.currentRoom||op.isResting())continue
+  const next=projOps[op.name]
+  if(!next||(next.currentRoom&&!next.isResting()))continue
+  hasTarget=true
+  const simOp=simOps[op.name]
+  if(!simOp||simOp.currentRoom!==op.currentRoom||simOp.currentIndex!==op.currentIndex)return false
+ }
+ return hasTarget
 }
 
 /** Backup rules can invalidate only part of a previously batched ordinary departure. */
@@ -700,7 +702,8 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
  const hasOptReservedNames=!!options.reservedNames?.size,hasOptReservedSlots=!!options.reservedSlots?.size
  for(let pass=0;pass<64;pass++){
   prepareMowerShiftBackup(simulation,step,model,pending)
-  if(pass===0){intent=clonePlan(step.backupShiftIntent??step.plan);task.previewReturnVeto=step.previewReturnVeto}
+  // The step already owns its intent. Both completion paths below make a private working plan.
+  if(pass===0){intent=step.backupShiftIntent??step.plan;task.previewReturnVeto=step.previewReturnVeto}
   const conditions=step.backupShiftConditions??simulation.planConditions
   const prevSim=simulation
   simulation=model.swap(simulation,conditions,step.backupGroup)

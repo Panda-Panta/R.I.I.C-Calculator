@@ -998,14 +998,13 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  const ensureAdvanceIdx=(derivs:Record<string,number>,aIds:readonly string[]):boolean=>{
   if(cachedAdvanceDerivsRef===derivs&&cachedAdvanceKeysRev===moraleKeysRevision)return cachedAdvanceIdxValid
   const len=aIds.length
-  const nextIdx=new Int32Array(len)
+  if(cachedAdvanceIdx.length<len)cachedAdvanceIdx=new Int32Array(Math.max(64,len))
   let valid=true
   for(let i=0;i<len;i++){
    const idx=moraleKeyToIndex.get(aIds[i]!)
    if(idx===undefined){valid=false;break}
-   nextIdx[i]=idx
+   cachedAdvanceIdx[i]=idx
   }
-  cachedAdvanceIdx=nextIdx
   cachedAdvanceDerivsRef=derivs
   cachedAdvanceKeysRev=moraleKeysRevision
   cachedAdvanceIdxValid=valid
@@ -1051,7 +1050,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(!ensureAdvanceIdx(derivs,aIds)){syncMoraleFull();return}
   const m=state.morale
   let anyChanged=false,bandChanged=false
-  for(let i=0;i<cachedAdvanceIdx.length;i++){
+  for(let i=0;i<aIds.length;i++){
    const idx=cachedAdvanceIdx[i]!
    const v=m[aIds[i]!]!
    if(v!==lastMoraleVals[idx]){
@@ -2570,9 +2569,14 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   terms:readonly AdditiveTemporalTerm[]
   sessionRev:number
  }
+ interface AdditiveTemporalAnalysis {
+  terms:readonly AdditiveTemporalTerm[]
+  stableSum:number
+  hasWaaiFu:boolean
+ }
  interface RoomEvalCacheEntry {
   result:OperatorEfficiencyResult
-  additiveTemporal?:{staticSkillBonus:number;waaiFuStaticCopyable:number|undefined;terms:readonly AdditiveTemporalTerm[]}
+  additiveTemporal?:{staticSkillBonus:number;waaiFuStaticCopyable:number|undefined;analysis:AdditiveTemporalAnalysis}
  }
  interface RoomFastEvalSlot {
   roomRef:AppConfig['rooms'][number]|undefined
@@ -2591,7 +2595,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  const roomFastEvalSlots:RoomFastEvalSlot[]=[]
  const currentRoomAdditiveTemporal=new Map<string,AdditiveTemporalRoomPlan>()
  const reusableWorkHours=new Map<string,number>()
- const analyzeAdditiveTemporalRoom=(room:AppConfig['rooms'][number],c:AppConfig,active:Set<string>):{terms:AdditiveTemporalTerm[];stableSum:number;hasWaaiFu:boolean}|null=>{
+ const analyzeAdditiveTemporalRoom=(room:AppConfig['rooms'][number],c:AppConfig,active:Set<string>):AdditiveTemporalAnalysis|null=>{
   if(room.type!=='manufacture'&&room.type!=='power')return null
   const isManu=room.type==='manufacture'
   const targetRoomType=isManu?'MANUFACTURE':'POWER'
@@ -2694,6 +2698,9 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(prevResult!==undefined&&prevResult.skillBonus===nextSkillBonus&&prevResult.efficiencyPercent===nextEff)return prevResult
   return {...baseResult,efficiencyPercent:nextEff,skillBonus:nextSkillBonus}
  }
+ const refreshSessionStarts=(terms:readonly AdditiveTemporalTerm[])=>{
+  for(const term of terms)term.startTime=entered.get(term.id)?.time??NaN
+ }
  const updateTemporalEvaluations=(
   evaluations:ProductionFrame['evaluations'],
   temporalRooms:AppConfig['rooms'],
@@ -2709,11 +2716,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    const plan=currentRoomAdditiveTemporal.get(room.id)
    if(plan!==undefined){
     if(plan.sessionRev!==sessionRevision){
-     const pTerms=plan.terms
-     for(let k=0;k<pTerms.length;k++){
-      const sess=entered.get(pTerms[k]!.id)
-      pTerms[k]!.startTime=sess!==undefined?sess.time:NaN
-     }
+     refreshSessionStarts(plan.terms)
      plan.sessionRev=sessionRevision
     }
     const prevEval=evaluations[room.id]
@@ -2934,11 +2937,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     const room=temporalRooms[i]!
     const plan=currentRoomAdditiveTemporal.get(room.id)!
     if(plan.sessionRev!==sessionRevision){
-     const pTerms=plan.terms
-     for(let k=0;k<pTerms.length;k++){
-      const sess=entered.get(pTerms[k]!.id)
-      pTerms[k]!.startTime=sess!==undefined?sess.time:NaN
-     }
+     refreshSessionStarts(plan.terms)
      plan.sessionRev=sessionRevision
     }
     let tempBonus=0
@@ -3153,15 +3152,22 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      }
      ownKey=slot.ownKey
     }else{
-     ownKey=`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
-     depMask=0;isTemporalRoom=false;hasJaye=false
+     // A shift elsewhere changes the session revision. The immutable room
+     // and the run's fixed inventory still determine its static dependencies.
+     const sameRoom=slot!==undefined&&slot.roomRef===room&&slot.activeBits===activeBits?slot:undefined
+     ownKey=sameRoom?.ownKey??`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
+     depMask=sameRoom?.depMask??0
+     hasJaye=sameRoom?.hasJaye??false
+     isTemporalRoom=false
      for(let j=0;j<opIds.length;j++){
       const id=opIds[j]!
-      ownKey+=(activeBits&(1<<j))!==0?`|${id}:1`:`|${id}:0`
-      if(room.type==='trading'&&id==='char_272_strong')hasJaye=true
+      if(!sameRoom){
+       ownKey+=(activeBits&(1<<j))!==0?`|${id}:1`:`|${id}:0`
+       if(room.type==='trading'&&id==='char_272_strong')hasJaye=true
+       const op=operatorFor(c,id)
+       if(op!==undefined)depMask|=getOperatorEvalDepMask(op)
+      }
       if(hasActiveTemporalSkills&&temporalOperatorSet.has(id))isTemporalRoom=true
-      const op=operatorFor(c,id)
-      if(op!==undefined)depMask|=getOperatorEvalDepMask(op)
       if(id==='char_391_rosmon'||id==='char_4046_ebnhlz'||id==='char_455_nothin')dormSigMode=2
      }
      if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
@@ -3170,10 +3176,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       slot={roomRef:room,activeBits,sessRev:sessionRevision,ownKey,depMask,isTemporalRoom,hasJaye,controlKey:'',scalarKey:'',moodEffCode:-1,lastResult:undefined}
       roomFastEvalSlots[i]=slot
      }else{
-      // Another room may have started a new shift. Recheck this room's
-      // temporal membership and dependencies above before retaining its result.
-      if(slot.roomRef!==room||slot.activeBits!==activeBits||slot.ownKey!==ownKey||
-       slot.depMask!==depMask||slot.isTemporalRoom||isTemporalRoom||slot.hasJaye!==hasJaye)slot.lastResult=undefined
+      if(!sameRoom||slot.isTemporalRoom||isTemporalRoom)slot.lastResult=undefined
       slot.roomRef=room;slot.activeBits=activeBits;slot.sessRev=sessionRevision;slot.ownKey=ownKey
       slot.depMask=depMask;slot.isTemporalRoom=isTemporalRoom;slot.hasJaye=hasJaye
      }
@@ -3215,12 +3218,15 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      for(const text of result.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
      continue
     }
-    const additive=analyzeAdditiveTemporalRoom(room,c,active)
+    const additive=prev?.additiveTemporal?.analysis??analyzeAdditiveTemporalRoom(room,c,active)
     if(additive!==null){
      let baseResult:OperatorEfficiencyResult|undefined
      let staticSkillBonus=0
      let waaiFuStaticCopyable:number|undefined
      if(prev!==undefined&&prev.additiveTemporal!==undefined){
+      // The skill terms are unchanged. Rebind their starts after re-entry
+      // or a Fiammetta reset before evaluating the current instant.
+      refreshSessionStarts(additive.terms)
       baseResult=prev.result
       staticSkillBonus=prev.additiveTemporal.staticSkillBonus
       waaiFuStaticCopyable=prev.additiveTemporal.waaiFuStaticCopyable
@@ -3229,7 +3235,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       staticSkillBonus=baseResult.skillBonus-additive.stableSum
       if(roomCache!==undefined){
        if(roomCache.size>=32)roomCache.clear()
-       roomCache.set(cacheKey,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable:undefined,terms:additive.terms}})
+       roomCache.set(cacheKey,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable:undefined,analysis:additive}})
       }
       for(const text of baseResult.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
      }else{
@@ -3241,7 +3247,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        waaiFuStaticCopyable=extracted.waaiFuStaticCopyable
        if(roomCache!==undefined){
         if(roomCache.size>=32)roomCache.clear()
-        roomCache.set(cacheKey,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable,terms:additive.terms}})
+        roomCache.set(cacheKey,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable,analysis:additive}})
        }
        for(const text of baseResult.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
       }
@@ -3509,12 +3515,6 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   }
   if(cacheHint!==undefined&&dt>0)clueCachePrimed=true
  }
- const efficiencies=(frame:ProductionFrame):Record<string,number>=>{
-  const result:Record<string,number>={}
-  for(const id in frame.evaluations)result[id]=frame.evaluations[id]!.efficiencyPercent
-  if(frame.config.facilities.recycle)result.recycle=evaluateRecycleEfficiency(frame.config,{activeIds:frame.active}).efficiencyPercent
-  return result
- }
  const getZeroFrame=()=>frameAt(0)
  production=options.production?createProductionTimeline(schedule,state,options.production,warmupHours,diagnostic,!!state.config.mowerSourcePlan,fastScreening):undefined
  // Real facilities exist before native scheduling first reads a countdown.
@@ -3554,97 +3554,95 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  if(backupFailed)return report
  settleFacilities()
  let statsOccRevision=-1,statsOccMapRevision=-1,statsMoraleKeysRev=-1
- const cachedRestingSet=new Set<string>()
- const cachedWorkOccSet=new Set<string>()
- let restingStats:SimulatedOperator[]=[]
- let permPrimaryStats:SimulatedOperator[]=[]
- let workingEntries:Array<{id:string;idx:number;s:SimulatedOperator;isMain:boolean}>=[]
- let workPosEntries:Array<{id:string;idx:number;s:SimulatedOperator;isMain:boolean;isPermPrimary:boolean}>=[]
+ type StatEntry={id:string;idx:number;s:SimulatedOperator;isMain:boolean;isPermPrimary:boolean;workRev:number;restRev:number}
+ // Work and rest can overlap during arrangements. The first work slot wins and rest takes priority.
+ const statById=new Map<string,StatEntry>()
+ let workStatRev=0,restStatRev=0
+ const restingStats:SimulatedOperator[]=[],permPrimaryStats:SimulatedOperator[]=[]
+ const workingEntries:StatEntry[]=[],workPosEntries:StatEntry[]=[]
  let hadWorkDormOverlap=true
- let cachedRoomStatEntries:Array<{id:string;isRecycle:boolean;r:SimulatedRoom;team:SimulatedRoom['teams'][0];hasOccupants:boolean}>=[]
- const roomStatList:Array<{id:string;isRecycle:boolean;r:SimulatedRoom;teamMap:Map<string,SimulatedRoom['teams'][0]>;buf:string[]}>=[]
- const roomIdToBuf=new Map<string,string[]>()
+ type RoomTeam=SimulatedRoom['teams'][number]
+ const cachedRoomStatEntries:Array<{id:string;isRecycle:boolean;r:SimulatedRoom;team:RoomTeam;hasOccupants:boolean}>=[]
+ type RoomBuffer={id:string;r:SimulatedRoom;teamMap:Map<string,RoomTeam>;ids:string[];count:number;dirty:boolean}
+ const roomStatList:RoomBuffer[]=[]
+ const roomIdToBuf=new Map<string,RoomBuffer>()
  for(const [id,r] of roomStats){
-  const buf:string[]=[]
-  roomStatList.push({id,isRecycle:id==='recycle',r,teamMap:new Map(),buf})
-  roomIdToBuf.set(id,buf)
+  const item={id,r,teamMap:new Map<string,RoomTeam>(),ids:[],count:0,dirty:true}
+  roomStatList.push(item)
+  roomIdToBuf.set(id,item)
  }
  let statsPosBufConfig:RuntimeState['config']|undefined
- let statsPosBufs:(string[]|undefined)[]=[]
+ let statsPosBufs:(RoomBuffer|undefined)[]=[]
  let lastSimRecycleConfig:AppConfig|undefined,lastSimRecycleActive:Set<string>|undefined,cachedSimRecycleEff=0
  const updateStatsIndex=()=>{
   const occMapChanged=statsOccMapRevision!==occMapRevision
   statsOccRevision=occupancyRevision
   statsOccMapRevision=occMapRevision
   const positions=state.config.positions,occs=state.occupants
+  restStatRev++
   if(occMapChanged){
+   workStatRev++
+   if(statById.size!==stats.size){
+    for(const [id,s] of stats)if(!statById.has(id))statById.set(id,{id,s,idx:-1,isMain:false,isPermPrimary:false,workRev:-1,restRev:-1})
+   }
    if(statsPosBufConfig!==state.config){
     statsPosBufConfig=state.config
-    statsPosBufs=new Array(positions.length)
-    for(let i=0;i<positions.length;i++)statsPosBufs[i]=roomIdToBuf.get(positions[i]!.roomId)
+    statsPosBufs=positions.map(p=>roomIdToBuf.get(p.roomId))
    }
-   cachedWorkOccSet.clear()
    workPosEntries.length=0
-   for(let i=0;i<roomStatList.length;i++)roomStatList[i]!.buf.length=0
    for(let i=0;i<positions.length;i++){
     const p=positions[i]!,occ=occs[p.id]
-    if(occ){
-     if(!p.dormitory&&!cachedWorkOccSet.has(occ)){
-      cachedWorkOccSet.add(occ)
-      const s=stats.get(occ)
-      if(s!==undefined)workPosEntries.push({id:occ,idx:moraleKeyToIndex.get(occ)??-1,s,isMain:p.primary===occ,isPermPrimary:Boolean(p.permanent&&p.primary===occ)})
+    if(!occ)continue
+    if(!p.dormitory){
+     const entry=statById.get(occ)
+     if(entry&&entry.workRev!==workStatRev){
+      entry.workRev=workStatRev
+      entry.idx=moraleKeyToIndex.get(occ)??-1
+      entry.isMain=p.primary===occ
+      entry.isPermPrimary=Boolean(p.permanent&&entry.isMain)
+      workPosEntries.push(entry)
      }
-     const list=statsPosBufs[i]
-     if(list!==undefined)list.push(occ)
+    }
+    const item=statsPosBufs[i]
+    if(item){
+     const slot=item.count++
+     if(item.ids[slot]!==occ){item.ids[slot]=occ;item.dirty=true}
     }
    }
-   cachedRoomStatEntries.length=0
+   // Keep slot order for comparison. Only changed rooms need a sorted team lookup.
    for(let i=0;i<roomStatList.length;i++){
-    const item=roomStatList[i]!,buf=item.buf,n=buf.length
-    let idKey=''
-    if(n===1){
-     idKey=buf[0]!
-    }else if(n===2){
-     let a=buf[0]!,b=buf[1]!
-     if(a>b){buf[0]=b;buf[1]=a;const t=a;a=b;b=t}
-     idKey=a+','+b
-    }else if(n===3){
-     let a=buf[0]!,b=buf[1]!,c=buf[2]!
-     if(a>b){const t=a;a=b;b=t}
-     if(b>c){const t=b;b=c;c=t}
-     if(a>b){const t=a;a=b;b=t}
-     buf[0]=a;buf[1]=b;buf[2]=c
-     idKey=a+','+b+','+c
-    }else if(n>3){
-     buf.sort()
-     idKey=buf.join(',')
-    }
+    const item=roomStatList[i]!,n=item.count
+    item.count=0
+    if(!item.dirty&&item.ids.length===n)continue
+    item.ids.length=n
+    item.dirty=false
+    const operatorIds=n===0?EMPTY_STRING_ARRAY:item.ids.slice().sort()
+    const idKey=operatorIds.join(',')
     let team=item.teamMap.get(idKey)
-    if(!team){team={operatorIds:n===0?EMPTY_STRING_ARRAY:buf.slice(),hours:0,fraction:0};item.r.teams.push(team);item.teamMap.set(idKey,team)}
-    cachedRoomStatEntries.push({id:item.id,isRecycle:item.isRecycle,r:item.r,team,hasOccupants:n>0})
+    if(!team){team={operatorIds,hours:0,fraction:0};item.r.teams.push(team);item.teamMap.set(idKey,team)}
+    cachedRoomStatEntries[i]={id:item.id,isRecycle:item.id==='recycle',r:item.r,team,hasOccupants:n>0}
    }
   }
-  cachedRestingSet.clear()
   restingStats.length=0
   let hasOverlap=false
   const beds=state.bedOccupants
   for(const key in beds){
-   const id=beds[key]!
-   if(!cachedRestingSet.has(id)){
-    cachedRestingSet.add(id)
-    if(!hasOverlap&&cachedWorkOccSet.has(id))hasOverlap=true
-    const s=stats.get(id)
-    if(s!==undefined)restingStats.push(s)
+   const entry=statById.get(beds[key]!)
+   if(entry&&entry.restRev!==restStatRev){
+    entry.restRev=restStatRev
+    if(entry.workRev===workStatRev)hasOverlap=true
+    restingStats.push(entry.s)
    }
   }
   const dormPositions=getDormPositions()
   for(let i=0;i<dormPositions.length;i++){
    const id=occs[dormPositions[i]!.id]
-   if(id&&!cachedRestingSet.has(id)){
-    cachedRestingSet.add(id)
-    if(!hasOverlap&&cachedWorkOccSet.has(id))hasOverlap=true
-    const s=stats.get(id)
-    if(s!==undefined)restingStats.push(s)
+   if(!id)continue
+   const entry=statById.get(id)
+   if(entry&&entry.restRev!==restStatRev){
+    entry.restRev=restStatRev
+    if(entry.workRev===workStatRev)hasOverlap=true
+    restingStats.push(entry.s)
    }
   }
   if(!occMapChanged&&!hasOverlap&&!hadWorkDormOverlap)return
@@ -3652,7 +3650,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   permPrimaryStats.length=0;workingEntries.length=0
   for(let i=0;i<workPosEntries.length;i++){
    const e=workPosEntries[i]!
-   if(hasOverlap&&cachedRestingSet.has(e.id))continue
+   if(hasOverlap&&e.restRev===restStatRev)continue
    if(e.isPermPrimary)permPrimaryStats.push(e.s)
    workingEntries.push(e)
   }
@@ -3682,6 +3680,25 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    stepLastOffset=offset;stepLastFrame=value
   }
   return value
+ }
+ // Each reported interval must keep its own maps. Between shifts copy the
+ // previous plain snapshot instead of enumerating the mutable runtime maps.
+ let segmentOccRev=-1,segmentBedRev=-1,segmentMoraleRev=-1
+ const recordSegment=(dt:number,frame:ProductionFrame,recycleEff:number)=>{
+  const rows=report.segments
+  const prev=steadyStateSynced?rows[rows.length-1]:undefined
+  const occupants={...(prev&&segmentOccRev===occMapRevision?prev.occupants:state.occupants)}
+  const bedOccupants={...(prev&&segmentBedRev===occupancyRevision?prev.bedOccupants:state.bedOccupants)}
+  let morale:Record<string,number>
+  if(prev&&segmentMoraleRev===moraleKeysRevision&&state.morale===trackedMorale){
+   morale={...prev.morale}
+   for(let i=0;i<cachedMoraleKeys.length;i++)morale[cachedMoraleKeys[i]!]=lastMoraleVals[i]!
+  }else morale={...state.morale}
+  segmentOccRev=occMapRevision;segmentBedRev=occupancyRevision;segmentMoraleRev=moraleKeysRevision
+  const efficiencyPercent:Record<string,number>={}
+  for(const id in frame.evaluations)efficiencyPercent[id]=frame.evaluations[id]!.efficiencyPercent
+  if(frame.config.facilities.recycle)efficiencyPercent.recycle=recycleEff
+  rows.push({start:state.time,end:state.time+dt,occupants,bedOccupants,morale,efficiencyPercent})
  }
  let cachedNextAction=NaN
  while(state.time<total&&!backupFailed){
@@ -3806,7 +3823,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     entry.team.hours+=dt
    }
    report.observedHours+=dt
-   if(options.recordSegments)report.segments.push({start:state.time,end:state.time+dt,occupants:{...state.occupants},bedOccupants:{...state.bedOccupants},morale:{...state.morale},efficiencyPercent:efficiencies(midFrame)})
+   if(options.recordSegments)recordSegment(dt,midFrame,recycleEff)
   }
   // The production frame shortcut can reuse start-of-interval morale; clues need the true midpoint.
   observeReceptionClues(dt,undefined,stepDerivs)

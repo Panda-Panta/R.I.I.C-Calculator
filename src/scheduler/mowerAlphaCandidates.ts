@@ -35,7 +35,7 @@ function isFullDynamicOp(data:MowerSchedulingData,op:MowerOperatorState|undefine
  return !data.isFreeRoomExcludedName(name)
 }
 
-function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded:ReadonlySet<string>=EMPTY_STRING_SET,currentResidents:ReadonlySet<string>=EMPTY_STRING_SET,recoveringOnly=false){
+function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded:ReadonlySet<string>=EMPTY_STRING_SET,currentResidents:ReadonlySet<string>=EMPTY_STRING_SET,recoveringOnly=false,registeredOnly=false){
  // Candidate state is fixed during this synchronous pass; rebuild keys on every call.
  const tiers=new Map<string,number>(),moods=new Map<string,number>()
  const tier=(name:string):number=>{let value=tiers.get(name);if(value===undefined){value=alphaRestingTier(data,name);tiers.set(name,value)}return value}
@@ -95,7 +95,7 @@ function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded:Read
  const defaultUnknown:string[]=[]
  let fullDefaultSet:Set<string>|undefined
  const unregistered=data.unregisteredIdleNames,uLen=unregistered.length
- if(uLen>0){
+ if(!registeredOnly&&uLen>0){
   const dormEstimates=data.dormMoodEstimates,hasEstimates=dormEstimates.size>0
   const hasRestingPriority=data.restingPriorityNames.length>0
   const hasStandbyListed=data.standbyNames.length>0
@@ -165,6 +165,11 @@ function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded:Read
 }
 export function mowerAlphaDormCandidates(data:MowerSchedulingData,excluded:ReadonlySet<string>=EMPTY_STRING_SET,currentResidents:ReadonlySet<string>=EMPTY_STRING_SET){
  return mowerAlphaDormCandidatesInternal(data,excluded,currentResidents,false)
+}
+// Peer timestamps exist only for registered operators. Unregistered cards have
+// independent sort keys, so omitting them preserves the stable order of all peers.
+export function mowerRegisteredDormPeers(data:MowerSchedulingData):string[]{
+ return mowerAlphaDormCandidatesInternal(data,EMPTY_STRING_SET,EMPTY_STRING_SET,false,true).filling
 }
 function hasKeys(obj:Record<string,unknown>):boolean {
  for(const _ in obj)return true

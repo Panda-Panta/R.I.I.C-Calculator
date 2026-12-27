@@ -1,3 +1,5 @@
+import type { ScheduleSegment } from '../simulator/scheduleSimulation'
+import { appendSegmentRun, packSegmentRun, type SegmentRun } from './segmentRun'
 import type { CalculationBridgeResult } from './calculationBridge'
 import type { TimelineDataset } from './timeline/timelineModel'
 
@@ -7,6 +9,7 @@ export interface CalculationResultPayload {
 }
 
 type CalculationDataRecord =
+  | SegmentRun
   | { kind: 'value'; key: string | null; value: unknown }
   | { kind: 'open'; key: string | null; container: 'array' | 'object'; entries: number; length?: number }
   | { kind: 'string'; key: string | null; length: number }
@@ -50,7 +53,22 @@ function dataCost(value: unknown, budget: number, ancestors = new Set<object>(),
   return cost
 }
 
-function * recordsFor(value: unknown, key: string | null, budget: number, ancestors = new Set<object>()): Generator<CalculationDataRecord> {
+// The run header contains only fixed fields, one ordinary snapshot and a
+// bounded block of doubles. Arbitrary binary values still use dataCost's rejection.
+// Reserve the envelope of a run including its two empty slot maps.
+const RUN_HEADER_BYTES = dataCost({ kind: 'segment-run', index: 0, count: 0, values: null, work: {}, beds: {}, first: null }, Infinity)
+function changeCost(offset: number, slots: Record<string, string>, budget: number) {
+  return 16 + String(offset).length * 6 + dataCost(slots, budget)
+}
+const runFields = ['kind', 'index', 'count', 'first', 'values', 'work', 'beds']
+function recordCost(record: CalculationDataRecord, budget: number) {
+  if (record.kind !== 'segment-run') return dataCost(record, budget)
+  if (!(record.values instanceof ArrayBuffer) || Object.keys(record).length !== runFields.length || !runFields.every(key => own(record, key))) throw failure('时间段分块结构无效')
+  const bytes = record.values.byteLength
+  return bytes > budget ? bytes : bytes + dataCost({ ...record, values: null }, budget - bytes)
+}
+
+function * recordsFor(value: unknown, key: string | null, budget: number, segments: ScheduleSegment[] | undefined, ancestors = new Set<object>()): Generator<CalculationDataRecord> {
   const valueRecord: CalculationDataRecord = { kind: 'value', key, value }
   if (dataCost(valueRecord, budget) <= budget) {
     yield valueRecord
@@ -69,7 +87,22 @@ function * recordsFor(value: unknown, key: string | null, budget: number, ancest
   ancestors.add(value)
   const keys = Object.keys(value)
   yield { kind: 'open', key, container: Array.isArray(value) ? 'array' : 'object', entries: keys.length, ...(Array.isArray(value) ? { length: value.length } : {}) }
-  for (const childKey of keys) yield * recordsFor((value as Record<string, unknown>)[childKey], childKey, budget, ancestors)
+  // Only the actual dense simulation array uses packed samples. Unknown rows
+  // and custom fields fall back to the general lossless format.
+  const dense = key === 'segments' && value === segments && Array.isArray(segments) && keys.length === segments.length && keys.every((k, i) => k === String(i))
+  for (let i = 0; i < keys.length; i++) {
+    const childKey = keys[i]!
+    if (dense && i + 1 < segments.length) {
+      const available = budget - RUN_HEADER_BYTES - dataCost(segments[i], budget)
+      const run = available > 0 ? packSegmentRun(segments, i, available, changeCost) : undefined
+      if (run) {
+        yield run
+        i += run.count - 1
+        continue
+      }
+    }
+    yield * recordsFor((value as Record<string, unknown>)[childKey], childKey, budget, segments, ancestors)
+  }
   yield { kind: 'close' }
   ancestors.delete(value)
 }
@@ -119,8 +152,8 @@ export function createCalculationResultSender(send: (message: CalculationResultM
       records = []
       cost = ENVELOPE_BYTES
     }
-    for (const record of recordsFor(payload, null, maxChunkBytes - ENVELOPE_BYTES)) {
-      const size = dataCost(record, maxChunkBytes - ENVELOPE_BYTES)
+    for (const record of recordsFor(payload, null, maxChunkBytes - ENVELOPE_BYTES, payload.result.simulationReport?.segments)) {
+      const size = recordCost(record, maxChunkBytes - ENVELOPE_BYTES)
       if (size > maxChunkBytes - ENVELOPE_BYTES) throw failure('单个报告字段超过分块预算')
       if (cost + size > maxChunkBytes) await flush()
       records.push(record)
@@ -132,7 +165,7 @@ export function createCalculationResultSender(send: (message: CalculationResultM
   return { acknowledge, sendResult }
 }
 
-type ContainerFrame = { kind: 'container'; value: Record<string, unknown> | unknown[]; expected: number; received: number }
+type ContainerFrame = { kind: 'container'; key: string | null; value: Record<string, unknown> | unknown[]; expected: number; received: number }
 type TextFrame = { kind: 'text'; key: string | null; expected: number; received: number; parts: string[] }
 
 /** Assemble into the final data tree, retaining no second report or complete JSON string. */
@@ -160,13 +193,18 @@ export function createCalculationResultReceiver() {
   }
   function consume(record: CalculationDataRecord): void {
     if (record.kind === 'value') assign(record.key, record.value)
-    else if (record.kind === 'open') {
+    else if (record.kind === 'segment-run') {
+      const frame = stack[stack.length - 1]
+      if (frame?.kind !== 'container' || frame.key !== 'segments' || !Array.isArray(frame.value) || frame.expected !== frame.value.length) throw failure('时间段分块层级无效')
+      appendSegmentRun(frame.value, frame.received, record)
+      frame.received += record.count
+    } else if (record.kind === 'open') {
       if (stack.length >= MAX_DEPTH || !Number.isSafeInteger(record.entries) || record.entries < 0) throw failure('报告容器计数无效')
       if (record.container !== 'array' && record.container !== 'object') throw failure('报告容器类型无效')
       if (record.container === 'array' && (!Number.isSafeInteger(record.length) || record.length! < 0 || record.length! > 0xffffffff)) throw failure('报告数组长度无效')
       const value: Record<string, unknown> | unknown[] = record.container === 'array' ? new Array(record.length) : {}
       assign(record.key, value)
-      stack.push({ kind: 'container', value, expected: record.entries, received: 0 })
+      stack.push({ kind: 'container', key: record.key, value, expected: record.entries, received: 0 })
     } else if (record.kind === 'string') {
       if (stack[stack.length - 1]?.kind === 'text' || stack.length >= MAX_DEPTH || !Number.isSafeInteger(record.length) || record.length < 0) throw failure('报告文本长度或层级无效')
       stack.push({ kind: 'text', key: record.key, expected: record.length, received: 0, parts: [] })
@@ -208,7 +246,7 @@ export function createCalculationResultReceiver() {
         if (message.sequence !== chunks || !Array.isArray(message.records) || !message.records.length) throw failure('报告分块序号不连续或分块为空')
         let cost = ENVELOPE_BYTES
         for (const record of message.records) {
-          cost += dataCost(record, maxChunkBytes - cost)
+          cost += recordCost(record, maxChunkBytes - cost)
           if (cost > maxChunkBytes) throw failure('报告分块超过预算')
           consume(record)
         }

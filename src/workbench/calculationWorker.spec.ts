@@ -69,3 +69,32 @@ it('reports a failed chunk send without announcing completion', async () => {
   expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', error: 'chunk send failed' })
   expect(worker.postMessage.mock.calls.some(([message]) => message.type === 'complete' || message.type === 'result-end')).toBe(false)
 })
+
+it('transfers only the packed numbers and publishes all original snapshots after acknowledgement', async () => {
+  const segments = Array.from({ length: 1024 }, (_, i) => ({
+    start: i, end: i + 1, occupants: { slot: '砾' }, bedOccupants: { bed: i % 2 ? '芬' : '香草' },
+    morale: { 砾: i / 100 }, efficiencyPercent: { room: 12.5 },
+  }))
+  const result = { success: true, simulationReport: { segments } }
+  const before = structuredClone(result)
+  bridge.mockReturnValue(result)
+  timeline.mockReturnValue(null)
+  const receiver = createCalculationResultReceiver()
+  let transferred = 0, complete
+  worker.postMessage.mockImplementation((message: CalculationWorkerMessage, options?: { transfer: ArrayBuffer[] }) => {
+    if (message.type === 'progress') return
+    if (message.type === 'error') throw Error(message.error)
+    const copy = structuredClone(message, options)
+    for (const buffer of options?.transfer ?? []) {
+      expect(buffer.byteLength).toBe(0)
+      transferred++
+    }
+    const received = receiver.accept(copy)
+    if (received.complete) complete = received.complete
+    if (received.acknowledge !== undefined) queueMicrotask(() => worker.onmessage!({ data: { type: 'result-ack', sequence: received.acknowledge } } as MessageEvent))
+  })
+  await worker.onmessage!({ data: { workspace: {}, options: {} } } as MessageEvent)
+  expect(transferred).toBeGreaterThan(0)
+  expect(result).toStrictEqual(before)
+  expect(complete).toStrictEqual({ result: before, timelineData: null })
+})

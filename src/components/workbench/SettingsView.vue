@@ -149,8 +149,6 @@ function updateRestingThreshold(event: Event): void {
         <span>暖机增长: <strong>整小时跳变</strong></span>
         <span class="dot">·</span>
         <span>跑单方式: <strong>理想收益（换人参与排班）</strong></span>
-        <span class="dot">·</span>
-        <span>产出口径: <strong>在“计算产出”中设置初始库存；启用后按库存结算</strong></span>
       </div>
     </section>
 
