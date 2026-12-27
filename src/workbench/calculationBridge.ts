@@ -14,6 +14,7 @@ import { virtualGoldEquivalent } from '../rules/orderValue'
 import { normalizeProductionWeights } from '../domain/productionWeights'
 import { receptionClueMetrics } from './mowerReportMetrics'
 import type { ScheduleSimulationOptions, ScheduleSimulationReport, ScheduleSimulationProgress } from '../simulator/scheduleSimulation'
+import type { SegmentTimelineIndex } from '../simulator/segmentTimelineIndex'
 
 export type CalculationEngineKind = 'legacy' | 'simulation'
 
@@ -289,6 +290,7 @@ export function runCalculationBridge(
   workspace: RosterWorkspace,
   optionsOrBaseConfig?: CalculationBridgeOptions | AppConfig,
   onProgress?: (progress: ScheduleSimulationProgress) => void,
+  timeline?: SegmentTimelineIndex,
 ): CalculationBridgeResult {
   const options: CalculationBridgeOptions = (optionsOrBaseConfig && 'schemaVersion' in optionsOrBaseConfig)
     ? { baseConfig: optionsOrBaseConfig, engine: 'legacy' }
@@ -332,6 +334,7 @@ export function runCalculationBridge(
       },
       options.simulationAssumptions ?? {},
       onProgress,
+      timeline,
     )
 
     if (simBridge.report?.success && simBridge.report.production?.success) {

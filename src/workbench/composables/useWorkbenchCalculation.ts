@@ -11,6 +11,8 @@ import { createCalculationBottleneckTracker, type CalculationBottleneckSummary, 
 import type { SimulationActivity } from '../../simulator/simulationActivity'
 import { createCalculationResultReceiver } from '../calculationResultTransport'
 
+const WORKER_IDLE_MS = 45_000
+
 export interface CalculationSilence {
   seconds: number
   lastProgressSeconds: number | null
@@ -28,6 +30,8 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
   let bottleneckTracker: ReturnType<typeof createCalculationBottleneckTracker> | undefined
   let calculationStarted = 0
   let calculationWorker: Worker | null = null
+  let lastRequestId = 0
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
   let calculationTimer: ReturnType<typeof setInterval> | undefined
   const calculationTiming = computed(() => {
     const seconds = Math.floor(calculationElapsed.value)
@@ -40,7 +44,30 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
     return `已用 ${elapsed} · 约剩余 ${remaining < 60 ? `${remaining} 秒` : `${Math.ceil(remaining / 60)} 分钟`}`
   })
 
-  function stopCalculation(outcome?: CalculationOutcome): void {
+  function releaseWorker(): void {
+    clearTimeout(idleTimer)
+    idleTimer = undefined
+    const worker = calculationWorker
+    calculationWorker = null
+    if (!worker) return
+    worker.onmessage = null
+    worker.onerror = null
+    worker.onmessageerror = null
+    worker.terminate()
+  }
+
+  function parkWorker(worker: Worker): void {
+    // Replace all per-run closures so neither the timer nor the idle worker
+    // retains the old receiver, inputs or report. Unexpected traffic retires it.
+    const retire = (): void => { if (idleTimer === timer) releaseWorker() }
+    const timer = setTimeout(retire, WORKER_IDLE_MS)
+    idleTimer = timer
+    worker.onmessage = retire
+    worker.onerror = retire
+    worker.onmessageerror = retire
+  }
+
+  function stopCalculation(outcome?: CalculationOutcome, reusable = false): void {
     if (outcome && bottleneckTracker) {
       calculationBottleneckSummary.value = bottleneckTracker.finish({
         outcome, elapsedSeconds: (performance.now() - calculationStarted) / 1000,
@@ -48,14 +75,8 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
       })
     }
     bottleneckTracker = undefined
-    const worker = calculationWorker
-    calculationWorker = null
-    if (worker) {
-      worker.onmessage = null
-      worker.onerror = null
-      worker.onmessageerror = null
-    }
-    worker?.terminate()
+    if (outcome === 'completed' && reusable && calculationWorker) parkWorker(calculationWorker)
+    else releaseWorker()
     clearInterval(calculationTimer)
     calculationTimer = undefined
     isCalculating.value = false
@@ -190,17 +211,23 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
         },
       }
 
-      const worker = new Worker(new URL('../calculationWorker.ts', import.meta.url), { type: 'module' })
+      const reused = calculationWorker !== null
+      const worker = calculationWorker ?? new Worker(new URL('../calculationWorker.ts', import.meta.url), { type: 'module' })
+      clearTimeout(idleTimer)
+      idleTimer = undefined
       calculationWorker = worker
+      const requestId = ++lastRequestId
+      const current = () => calculationWorker === worker && lastRequestId === requestId && idleTimer === undefined
       const receiver = createCalculationResultReceiver()
       const fail = (message: string) => {
-        if (calculationWorker !== worker) return
+        if (!current()) return
         calculationError.value = message
         stopCalculation('failed')
       }
       worker.onmessage = (event: MessageEvent<CalculationWorkerMessage>) => {
-        if (calculationWorker !== worker) return
+        if (!current()) return
         const message = event.data
+        if (message.requestId !== requestId && (reused || message.requestId !== undefined)) return
         if (message.type === 'progress') {
           lastProgressAt = performance.now()
           receivedProgress = true
@@ -216,7 +243,9 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
             lastProgressAt = performance.now()
             receivedProgress = true
             calculationSilence.value = null
-            if (received.acknowledge !== undefined) worker.postMessage({ type: 'result-ack', sequence: received.acknowledge })
+            if (received.acknowledge !== undefined) worker.postMessage({
+              type: 'result-ack', sequence: received.acknowledge, ...(message.requestId !== undefined ? { requestId } : {}),
+            })
             if (!received.complete) {
               const progress = { label: '正在整理计算结果…', fraction: .99 }
               bottleneckTracker?.observe(progress, (lastProgressAt - started) / 1000)
@@ -228,13 +257,13 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
             timelineData.value = timeline
             if (result.success && result.report) calculationReport.value = result.report
             else calculationError.value = result.error ?? '收益计算未成功完成'
-            stopCalculation(result.success && result.report ? 'completed' : 'failed')
+            stopCalculation(result.success && result.report ? 'completed' : 'failed', message.requestId === requestId)
           } catch (error) { fail(error instanceof Error ? error.message : String(error)) }
         }
       }
       worker.onerror = event => fail(`产出计算失败：${event.message || '后台任务执行失败'}`)
       worker.onmessageerror = () => fail('产出计算报告传输失败，请重试。')
-      worker.postMessage(JSON.parse(JSON.stringify({ workspace: toRaw(store.workspace), options })))
+      worker.postMessage(JSON.parse(JSON.stringify({ workspace: toRaw(store.workspace), options, requestId })))
     } catch (error) {
       calculationError.value = `无法启动后台计算：${error instanceof Error ? error.message : String(error)}`
       stopCalculation('failed')

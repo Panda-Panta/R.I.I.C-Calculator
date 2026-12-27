@@ -98,3 +98,46 @@ it('transfers only the packed numbers and publishes all original snapshots after
   expect(result).toStrictEqual(before)
   expect(complete).toStrictEqual({ result: before, timelineData: null })
 })
+
+it('sends fresh chunk streams on consecutive requests and ignores ACKs from the previous stream', async () => {
+  for (const requestId of [1, 2]) {
+    const result = { success: true, report: { detail: String(requestId).repeat(100_000) } }
+    bridge.mockReturnValueOnce(result)
+    const receiver = createCalculationResultReceiver()
+    let complete
+    const sequences: number[] = []
+    worker.postMessage.mockImplementation((message: CalculationWorkerMessage) => {
+      expect(message.requestId).toBe(requestId)
+      if (message.type === 'progress') return
+      if (message.type === 'error') throw new Error(message.error)
+      const received = receiver.accept(message)
+      if (received.complete) complete = received.complete
+      if (message.type !== 'result-chunk') return
+      sequences.push(message.sequence)
+      const ack = (id: number) => worker.onmessage!({ data: { type: 'result-ack', requestId: id, sequence: message.sequence } } as MessageEvent)
+      queueMicrotask(() => {
+        if (requestId === 2) void ack(1)
+        void ack(requestId)
+      })
+    })
+    const workspace = { name: 'plan-' + requestId }
+    const options = { simulationOptions: { sampleHours: requestId * 24 } }
+    await worker.onmessage!({ data: { requestId, workspace, options } } as MessageEvent)
+    expect(bridge).toHaveBeenLastCalledWith(workspace, options, expect.any(Function), expect.objectContaining({ append: expect.any(Function) }))
+    expect(sequences.length).toBeGreaterThan(1)
+    expect(sequences[0]).toBe(0)
+    expect(complete).toEqual({ result, timelineData: null })
+  }
+})
+
+it('rejects overlapping requests and duplicate IDs without running the bridge again', async () => {
+  bridge.mockReturnValue({ success: true, report: {} })
+  const request = (requestId: number) => worker.onmessage!({ data: { requestId, workspace: {}, options: {} } } as MessageEvent)
+  const first = request(1)
+  await request(2)
+  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', requestId: 2, error: '后台计算请求重复或无效' })
+  await first
+  await request(1)
+  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', requestId: 1, error: '后台计算请求重复或无效' })
+  expect(bridge).toHaveBeenCalledOnce()
+})

@@ -1,6 +1,7 @@
 import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
 import type { SimulationAssumptions } from '../scheduler/types'
 import { simulateSchedule, type ScheduleSimulationOptions, type ScheduleSimulationReport, type ScheduleSimulationProgress } from '../simulator/scheduleSimulation'
+import type { SegmentTimelineIndex } from '../simulator/segmentTimelineIndex'
 import type { RosterWorkspace } from '../domain/roster'
 import { validateRosterWorkspace } from './validate'
 import { normalizeProductionWeights } from '../domain/productionWeights'
@@ -46,6 +47,7 @@ export function runScheduleSimulationBridge(
   options: ScheduleSimulationOptions = {},
   assumptions: Partial<SimulationAssumptions> = {},
   onProgress?: (progress: ScheduleSimulationProgress) => void,
+  timeline?: SegmentTimelineIndex,
 ): { report: ScheduleSimulationReport | null; error?: string } {
   const cleanWorkspace: RosterWorkspace = cloneJsonSafeValue(workspace)
   const cleanOptions: ScheduleSimulationOptions = { schedulingModel: 'mower-alpha', ...cloneJsonSafeValue(options) }
@@ -61,7 +63,7 @@ export function runScheduleSimulationBridge(
 
   try {
     cleanOptions.productionWeights = normalizeProductionWeights(options.productionWeights ?? workspace.productionWeights)
-    const report = simulateSchedule(compileRosterSchedule(cleanWorkspace, cleanAssumptions), cleanOptions, onProgress)
+    const report = simulateSchedule(compileRosterSchedule(cleanWorkspace, cleanAssumptions), cleanOptions, onProgress, undefined, timeline)
     return { report }
   } catch (error) {
     return {

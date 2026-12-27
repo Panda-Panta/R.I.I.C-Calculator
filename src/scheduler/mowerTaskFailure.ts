@@ -524,6 +524,19 @@ function isFailureCacheValid(
  if(task.type!==c.taskType||task.metadata!==c.taskMetadata||task.derivedCorrection!==c.derivedCorrection)return false
  if(!sameStringArray(failure.rooms,c.rooms))return false
  if(!sameStringArray(task.coordinationRequestNames,c.coordReqNames))return false
+ const watchedOps=c.watchedOps,watchedStamps=c.watchedStamps,watchedOpRooms=c.watchedOpRooms
+ const wLen=watchedOps.length
+ let hasPredToClear=false
+ for(let i=0;i<wLen;i++){
+  const op=watchedOps[i]!
+  if(c.hasCoordDeps&&op.room!==watchedOpRooms[i])return false
+  if(op.moodIsPrediction){
+   if(watchedStamps[i]!==null)hasPredToClear=true
+  }else{
+   const stamp=op.timeStampMicros??null
+   if(stamp!==watchedStamps[i])return false
+  }
+ }
  if(!planMatches(task.plan,c.taskPlan))return false
  if(!kvMatches(task.groupShiftExpected,c.expected))return false
  if(!kvMatches(task.groupShiftTransitions,c.transitions))return false
@@ -628,19 +641,6 @@ function isFailureCacheValid(
   if(rIdx!==cachedReserving.length)return false
  }
 
- const watchedOps=c.watchedOps,watchedStamps=c.watchedStamps,watchedOpRooms=c.watchedOpRooms
- const wLen=watchedOps.length
- let hasPredToClear=false
- for(let i=0;i<wLen;i++){
-  const op=watchedOps[i]!
-  if(c.hasCoordDeps&&op.room!==watchedOpRooms[i])return false
-  if(op.moodIsPrediction){
-   if(watchedStamps[i]!==null)hasPredToClear=true
-  }else{
-   const stamp=op.timeStampMicros??null
-   if(stamp!==watchedStamps[i])return false
-  }
- }
  if(hasPredToClear){
   const obs=failure.snapshot.observations,watchedNames=c.watchedNames
   for(let i=0;i<wLen;i++){
@@ -701,11 +701,28 @@ export function resumeMowerFailedTasks(state:RuntimeState,data:MowerSchedulingDa
   // A prediction replacing a measurement does not constitute new evidence.
   const obs=failure.snapshot.observations,opMap=data.operators
   for(const name in obs)if(opMap[name]?.moodIsPrediction)obs[name]![2]=null
-  const {snap,cache}=buildSnapshotAndCache(state,data,task,failure.rooms)
-  if(snapshotsEqual(snap,failure.snapshot)){
-   cache.snapshotRef=failure.snapshot
-   failureCache.set(failure,cache)
-   continue
+  // A changed entry alone proves inequality, whether it is still watched
+  // or would disappear from the rebuilt snapshot. Replaced operators and
+  // uncached failures take the full comparison path.
+  let observedChange=false
+  if(cached&&cached.snapshotRef===failure.snapshot&&cached.opsRef===data.operatorList()){
+   for(let j=0;j<cached.watchedOps.length;j++){
+    const op=cached.watchedOps[j]!,name=cached.watchedNames[j]!,before=obs[name]
+    if(!before||op.name!==name||opMap[name]!==op)continue
+    const stamp=op.moodIsPrediction?null:op.timeStampMicros??null
+    if(op.currentRoom!==before[0]||op.currentIndex!==before[1]||stamp!==before[2]){
+     observedChange=true
+     break
+    }
+   }
+  }
+  if(!observedChange){
+   const {snap,cache}=buildSnapshotAndCache(state,data,task,failure.rooms)
+   if(snapshotsEqual(snap,failure.snapshot)){
+    cache.snapshotRef=failure.snapshot
+    failureCache.set(failure,cache)
+    continue
+   }
   }
   refreshMowerDerivedCorrection(data,task,tasks)
   delete task.executionFailure;task.coordinationDependencyWait=false;task.executionRetained=true;changed=true

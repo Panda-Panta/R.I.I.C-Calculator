@@ -17,15 +17,31 @@ export function mowerHasMeasuredDormDeparture(data:MowerSchedulingData,op:MowerO
   !observed.includes(op.name)&&hasRestingMood(op,data.nowMicros)&&!op.moodIsPrediction&&(op.mood>=op.upperLimit||task.strictMoodLimit&&op.restMoodLimit&&task.metadata===op.name&&(task.moodLimit===undefined||task.moodLimit===op.upperLimit))
 }
 /** Actual get_agent_from_room input expansion; FIA reads only explicitly passed indexes. */
-export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:MowerTask,requested:number[]=[]):number[] {
- const indexes=[...requested]
- if(room.startsWith('dorm')&&task?.type!==T.FIAMMETTA)for(const [index,name] of (data.plan[room]??[]).entries())if(name==='Free'||data.operators[name]?.nativeName==='菲亚梅塔')indexes.push(index)
- return [...new Set(indexes)]
+export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:MowerTask,requested?:readonly number[]):number[]
+export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task:MowerTask|undefined,requested:readonly number[],compact:true):number|number[]
+export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:MowerTask,requested:readonly number[]=[],compact=false):number|number[] {
+ const row=data.plan[room]
+ // Device observations only test membership. Keep ordered, unbounded lists for other callers.
+ const indexes=compact&&(row?.length??5)<=30?undefined:[...requested]
+ let mask=0
+ if(!indexes)for(let i=0;i<requested.length;i++){
+  const index=requested[i]!
+  if(index>=0&&index<30&&Number.isInteger(index))mask|=1<<index
+ }
+ if(row&&room.startsWith('dorm')&&task?.type!==T.FIAMMETTA)for(let index=0;index<row.length;index++){
+  const name=row[index]!
+  if(name==='Free'||data.operators[name]?.nativeName==='菲亚梅塔'){
+   if(indexes)indexes.push(index)
+   else mask|=1<<index
+  }
+ }
+ return indexes?[...new Set(indexes)]:mask
 }
-export function shouldMowerReadMood(data:MowerSchedulingData,name:string,room:string,index:number,indexes:number[],task?:MowerTask,firstTask?:MowerTask):boolean {
+export function shouldMowerReadMood(data:MowerSchedulingData,name:string,room:string,index:number,indexes:number[]|boolean,task?:MowerTask,firstTask?:MowerTask):boolean {
  const op=data.operators[name]!
- if(room.startsWith('dorm')&&task?.type===T.FIAMMETTA)return (op.nativeName==='菲亚梅塔'||task.metadata===name)&&indexes.includes(index)
- return op.needToRefresh(data.nowMicros,2,room)||firstTask?.type===T.SHIFT_ON||indexes.includes(index)
+ const requested=typeof indexes==='boolean'?indexes:indexes.includes(index)
+ if(room.startsWith('dorm')&&task?.type===T.FIAMMETTA)return (op.nativeName==='菲亚梅塔'||task.metadata===name)&&requested
+ return op.needToRefresh(data.nowMicros,2,room)||firstTask?.type===T.SHIFT_ON||requested
 }
 /** The native SQLite decorator discards the inner return when update_time is false. */
 export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:number,room:string,index:number,updateTime=false,trueExhaustRooms:ReadonlySet<string>=EMPTY_STRING_SET,onRoomChanged?:(op:MowerOperatorState,startedWorking:boolean)=>void):number|undefined {

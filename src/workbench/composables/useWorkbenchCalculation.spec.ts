@@ -46,7 +46,7 @@ async function chunkedResult() {
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'performance'] })
   localStorage.clear()
   workers.length = 0
   vi.stubGlobal('Worker', TestWorker)
@@ -371,4 +371,85 @@ it('terminates an incomplete transfer when the roster changes or the component u
   expect(workers[1]!.terminate).toHaveBeenCalledOnce()
   expect(workers[1]!.onmessage).toBeNull()
   expect(session.calculationReport.value).toBeNull()
+})
+
+function finishFirstRun() {
+  start()
+  const worker = workers[0]!
+  const requestId = worker.postMessage.mock.calls[0]![0].requestId as number
+  const callback = worker.onmessage!
+  const fail = worker.onerror!
+  const report = calculate(createDefaultConfig())
+  callback({ data: { type: 'complete', requestId, result: { success: true, report }, timelineData: null } } as MessageEvent<CalculationWorkerMessage>)
+  expect(session.calculationReport.value).toEqual(report)
+  expect(worker.terminate).not.toHaveBeenCalled()
+  return { worker, requestId, callback, fail }
+}
+
+it('reuses only the worker, sending the new inputs and accepting only the new stream', async () => {
+  const { payload, messages } = await chunkedResult()
+  const { worker, requestId, callback, fail } = finishFirstRun()
+  const idleError = worker.onmessageerror!
+  vi.advanceTimersByTime(44_999)
+  store.workspace.name = 'new roster'
+  session.simSettings.value.sampleDays = 5
+  session.simSettings.value.seed = 123
+  start()
+  start()
+  expect(workers).toHaveLength(1)
+  expect(worker.postMessage).toHaveBeenCalledTimes(2)
+  const request = worker.postMessage.mock.calls[1]![0]
+  expect(request.requestId).not.toBe(requestId)
+  expect(request.workspace.name).toBe('new roster')
+  expect(request.options.simulationOptions).toMatchObject({ sampleHours: 120, production: { seed: 123 } })
+
+  vi.advanceTimersByTime(1)
+  idleError()
+  fail({ message: 'obsolete' } as ErrorEvent)
+  callback({ data: { type: 'error', requestId, error: 'obsolete' } } as MessageEvent<CalculationWorkerMessage>)
+  worker.onmessage!({ data: { type: 'complete', requestId, ...payload } } as MessageEvent<CalculationWorkerMessage>)
+  expect(worker.terminate).not.toHaveBeenCalled()
+  expect(session.calculationReport.value).toBeNull()
+  expect(session.calculationError.value).toBeNull()
+  expect(session.isCalculating.value).toBe(true)
+  for (const message of messages) worker.onmessage!({ data: { ...message, requestId: request.requestId } } as MessageEvent<CalculationWorkerMessage>)
+  expect(worker.postMessage.mock.calls.slice(2).map(([message]) => message)).toEqual(
+    messages.filter(message => message.type === 'result-chunk').map(message => ({ type: 'result-ack', sequence: message.sequence, requestId: request.requestId })),
+  )
+  expect(session.calculationReport.value).toEqual(payload.result.report)
+  expect(session.timelineData.value).toEqual(payload.timelineData)
+  vi.advanceTimersByTime(44_999)
+  expect(worker.terminate).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(worker.terminate).toHaveBeenCalledOnce()
+  expect(worker.onmessage).toBeNull()
+  expect(vi.getTimerCount()).toBe(0)
+  start()
+  expect(workers).toHaveLength(2)
+})
+
+it.each(['error', 'messageerror', 'reported-error', 'unmount'])('releases an idle worker on %s without losing the report', kind => {
+  const { worker, requestId } = finishFirstRun()
+  const report = session.calculationReport.value
+  if (kind === 'error') worker.onerror!({ message: 'idle failure' } as ErrorEvent)
+  else if (kind === 'messageerror') worker.onmessageerror!()
+  else if (kind === 'reported-error') worker.onmessage!({ data: { type: 'error', requestId, error: 'late failure' } } as MessageEvent<CalculationWorkerMessage>)
+  else wrapper.unmount()
+  expect(worker.terminate).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+  expect(session.calculationError.value).toBeNull()
+  expect(session.calculationReport.value).toBe(report)
+})
+
+it.each(['abort', 'change', 'failure', 'unmount'])('immediately releases a reused worker on %s', kind => {
+  const { worker } = finishFirstRun()
+  start()
+  expect(workers).toHaveLength(1)
+  if (kind === 'abort') api.handleAbortCalculation()
+  else if (kind === 'change') store.workspace.name = 'changed'
+  else if (kind === 'failure') worker.onmessageerror!()
+  else wrapper.unmount()
+  expect(worker.terminate).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+  expect(session.isCalculating.value).toBe(false)
 })

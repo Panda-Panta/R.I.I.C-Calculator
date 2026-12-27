@@ -47,25 +47,13 @@ function hasAutoFreeBed(data:MowerSchedulingData):boolean {
  return false
 }
 /** In-place equivalent of `projectMowerArrangements(projected, [plan])` for a private simulation clone. */
-function projectPlanInPlace(projected:MowerSchedulingData,plan:MowerTaskPlan):void {
+function projectPlanInPlace(projected:MowerSchedulingData,plan:MowerTaskPlan,groupTransitions:Record<string,boolean>):void {
  const alpha=projected.alpha
  const ops=projected.operatorList()
  const opMap=projected.operators
  const dorms=projected.dorms
  const groupDorms=projected.groupDorms
  if(hasOwnKeys(projected.pendingGroupTransitions))projected.pendingGroupTransitions={}
- if(alpha){
-  for(let i=0;i<ops.length;i++){
-   const op=ops[i]!,cr=op.currentRoom
-   if(cr!==op.dormMoodFallback){
-    if(op.dormMoodFallback)op.dormMoodFallback=''
-    if(hasOwnKeys(op.dormMoodPeers))op.dormMoodPeers={}
-   }
-   if(cr&&op.restMoodReleaseLimit!==undefined)op.restMoodReleaseLimit=undefined
-   if(op.temporaryDormFill&&(!cr||!isDormRoom(cr)))op.temporaryDormFill=false
-  }
- }
- const groupTransitions=mowerArrangementGroupTransitions(projected,plan)
  let timerPos:Map<string,[string,number]>|undefined
  let timerTime:Map<string,number|undefined>|undefined
  for(let i=0;i<dorms.length;i++){
@@ -83,9 +71,16 @@ function projectPlanInPlace(projected:MowerSchedulingData,plan:MowerTaskPlan):vo
   }
  }
  for(let i=0;i<ops.length;i++){
-  const op=ops[i]!,idx=op.currentIndex
+  const op=ops[i]!,idx=op.currentIndex,room=op.currentRoom
+  if(alpha){
+   if(room!==op.dormMoodFallback){
+    if(op.dormMoodFallback)op.dormMoodFallback=''
+    if(hasOwnKeys(op.dormMoodPeers))op.dormMoodPeers={}
+   }
+   if(room&&op.restMoodReleaseLimit!==undefined)op.restMoodReleaseLimit=undefined
+   if(op.temporaryDormFill&&!isDormRoom(room))op.temporaryDormFill=false
+  }
   if(idx<0)continue
-  const room=op.currentRoom
   if(Object.prototype.hasOwnProperty.call(plan,room)){
    const row=plan[room]!
    if(idx<row.length&&row[idx]!=='Current'){
@@ -107,7 +102,7 @@ function projectPlanInPlace(projected:MowerSchedulingData,plan:MowerTaskPlan):vo
  }
  if(alpha){
   commitMowerGroupShifts(projected,groupTransitions)
-  for(let i=0;i<ops.length;i++){const op=ops[i]!;if(!op.isResting())op.temporaryDormFill=false}
+  for(let i=0;i<ops.length;i++){const op=ops[i]!;if(op.temporaryDormFill&&!op.isResting())op.temporaryDormFill=false}
  }
  const posIdx=projected._getValidPosIndex(),byRoom=posIdx.byRoom,epoch=posIdx.epoch
  for(let i=0;i<dorms.length;i++){
@@ -171,6 +166,8 @@ function dormRebalanceSignature(data:MowerSchedulingData):string {
 }
 
 export interface MowerShiftModel {
+ /** Identity of the no-backup swap, invalidated if a caller replaces swap. */
+ emptyPlanSwap?:MowerShiftModel['swap']
  count:number
  exhaustRoomContext?(data:MowerSchedulingData):MowerExhaustRoomContext
  observationNames?:readonly string[]
@@ -774,7 +771,9 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   const returnTransitions=mowerArrangementGroupTransitions(simulation,returnPlan)
   for(const group in returnTransitions)if(!returnTransitions[group]&&simulation.groupIsResting(group))returningGroups.add(group)
   initialCorrection=false
-  projectPlanInPlace(simulation,step.plan)
+  // Initial correction can use a narrower return plan than the actual step.
+  const stepTransitions=returnPlan===step.plan?returnTransitions:mowerArrangementGroupTransitions(simulation,step.plan)
+  projectPlanInPlace(simulation,step.plan,stepTransitions)
   if(positions)recordMowerDormAdmissions(simulation,step,positions)
   for(const room in step.plan){
    const names=step.plan[room]!,fillRow=step.dormFillPlan[room]

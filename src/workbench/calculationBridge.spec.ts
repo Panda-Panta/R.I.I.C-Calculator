@@ -1,8 +1,65 @@
 import { describe, expect, it } from 'vitest'
+import { SegmentTimelineIndex } from '../simulator/segmentTimelineIndex'
+import { buildTimelineData } from './timeline/timelineModel'
 import { createDefaultWorkspace } from './defaults'
 import { runCalculationBridge, simulationReportToCalculationReport } from './calculationBridge'
 
 describe('runCalculationBridge engine options', () => {
+  it.each(['mower-default', 'mower-alpha'] as const)('indexes the same %s timeline without dropping report segments', schedulingModel => {
+    const workspace = createDefaultWorkspace()
+    const room = workspace.mainPlan.facilities.room_1_1
+    room.level = 1
+    room.slots = [{ occupant: { kind: 'operator', operatorId: '砾' }, groupId: null, replacements: ['芬'] }]
+    const dorm = workspace.mainPlan.facilities.dormitory_1
+    dorm.level = 1
+    dorm.slots = [{ occupant: { kind: 'free' }, groupId: null, replacements: [] }]
+    const index = new SegmentTimelineIndex()
+    const result = runCalculationBridge(workspace, {
+      engine: 'simulation',
+      simulationOptions: {
+        schedulingModel, sampleHours: 48, warmupHours: 1.125, maxStepHours: .25, recordSegments: true,
+        production: { outputMode: 'potential', runOrderMode: 'ideal', droneTarget: 'none', seed: 42 },
+      },
+    }, undefined, index)
+    expect(result.success, result.error).toBe(true)
+    const report = result.simulationReport!
+    const rows = report.segments
+    const timeline = index.forTimeline(report)
+    expect(timeline.segments.length).toBeLessThan(rows.length)
+    expect(new Set(rows.map(row => row.occupants.room_1_1_0)).size).toBeGreaterThan(1)
+    expect(timeline.segments[0]).toBe(rows[0])
+    expect(timeline.segments[timeline.segments.length - 1]).toBe(rows[rows.length - 1])
+    expect(buildTimelineData(timeline)).toStrictEqual(buildTimelineData(report))
+    expect(report.segments).toBe(rows)
+    const other = { ...report, segments: rows.slice() }
+    expect(index.forTimeline(other)).toBe(other)
+  })
+
+  it('retains the exact exhaustion boundary inside a long shift after warmup', () => {
+    const workspace = createDefaultWorkspace()
+    workspace.mainPlan.facilities.room_1_1.slots = [
+      { occupant: { kind: 'operator', operatorId: '砾' }, groupId: null, replacements: [] },
+    ]
+    workspace.mainPlan.conf.workaholic = ['砾']
+    const index = new SegmentTimelineIndex()
+    const result = runCalculationBridge(workspace, {
+      engine: 'simulation',
+      simulationOptions: {
+        warmupHours: .25, sampleHours: 12, maxStepHours: .125, recordSegments: true,
+        consumptionOverrides: { char_237_gravel: 5 },
+        production: { outputMode: 'potential', runOrderMode: 'ideal', droneTarget: 'none', seed: 42 },
+      },
+    }, undefined, index)
+    expect(result.success, result.error).toBe(true)
+    const report = result.simulationReport!
+    const data = buildTimelineData(index.forTimeline(report))
+    expect(data).toStrictEqual(buildTimelineData(report))
+    const intervals = data.operatorTracks.find(t => t.operatorId === 'char_237_gravel')!.intervals
+    expect(intervals.map(t => t.status)).toEqual(['working', 'exhausted'])
+    expect(intervals[1]!.start).toBeCloseTo(24 / 5 - .25, 8)
+    expect(intervals[1]!.end).toBe(12)
+  })
+
   it('defaults to legacy engine and returns a valid report', () => {
     const ws = createDefaultWorkspace()
     const result = runCalculationBridge(ws)
