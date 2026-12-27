@@ -59,8 +59,9 @@ export function useWorkbenchPersistence(store: ReturnType<typeof useRosterWorkbe
       if (rawSim) {
         const parsedSim = JSON.parse(rawSim)
         if (parsedSim?.sampleDays) {
-          // Retire the local training-plan choice without discarding other preferences.
+          // Ignore retired fields without discarding other calculation preferences.
           delete parsedSim.masteryPlanPresent
+          delete parsedSim.initialInventory
           let productionWeights = normalizeProductionWeights()
           try { productionWeights = normalizeProductionWeights(parsedSim.productionWeights) } catch { /* retain defaults for invalid saved coefficients */ }
           simSettings.value = { ...defaultSimSettings, ...parsedSim, productionWeights }

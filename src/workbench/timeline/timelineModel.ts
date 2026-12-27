@@ -1,5 +1,5 @@
 import { getOperatorName, getRoomDisplayName, getOperatorAvatarUrl } from '../operatorHelpers'
-import type { ScheduleSimulationReport } from '../../simulator/scheduleSimulation'
+import type { ScheduleSegment, ScheduleSimulationReport, SimulatedOperator } from '../../simulator/scheduleSimulation'
 import type { RuntimeEvent } from '../../scheduler/rosterRuntime'
 
 export interface TimelineInterval {
@@ -82,6 +82,190 @@ function resolveRoomType(roomId: string, rawType?: string): string {
   return 'manufacture'
 }
 
+// Only reports with missing slot definitions need a discovery pass. Even a
+// zero-length segment can introduce a key, including an unoccupied slot.
+function inferMissingSlots(facilities: FacilityTrack[], segments: ScheduleSegment[]) {
+  const missing = facilities.filter(facility => !facility.slots.length)
+  if (!missing.length) return
+
+  const workKeys = new Set<string>()
+  const bedKeys = new Set<string>()
+  for (const segment of segments) {
+    for (const key of Object.keys(segment.occupants)) workKeys.add(key)
+    for (const key of Object.keys(segment.bedOccupants)) bedKeys.add(key)
+  }
+  const allKeys = new Set([...workKeys, ...bedKeys])
+  for (const facility of missing) {
+    const isDorm = facility.roomType === 'dormitory'
+    const prefix = facility.roomId + '_'
+    const keys = [...(isDorm ? allKeys : workKeys)].filter(key => key.startsWith(prefix)).sort()
+    facility.slots = keys.map((slotKey, slotIndex) => ({
+      slotKey, slotIndex, role: isDorm ? 'free-rest' : 'work', intervals: [],
+    }))
+  }
+}
+
+function intervalStatus(occupied: boolean, resting: boolean, morale?: number): TimelineInterval['status'] {
+  if (!occupied) return 'idle'
+  if (resting) return 'resting'
+  return morale !== undefined && morale <= 0 ? 'exhausted' : 'working'
+}
+
+function extendInterval(interval: TimelineInterval, end: number, morale?: number) {
+  interval.end = end
+  interval.duration = end - interval.start
+  if (morale !== undefined) interval.endMorale = morale
+}
+
+function appendFacilityIntervals(facility: FacilityTrack, seg: ScheduleSegment, start: number, end: number) {
+  const isDorm = facility.roomType === 'dormitory'
+  for (const slot of facility.slots) {
+    const { slotKey, intervals } = slot
+    const opId = seg.occupants[slotKey] || (isDorm && seg.bedOccupants[slotKey]) || ''
+    const morale = opId ? seg.morale?.[opId] : undefined
+    const status = intervalStatus(!!opId, isDorm, morale)
+    const current = intervals[intervals.length - 1]
+    if (current && current.operatorId === opId && current.status === status) {
+      extendInterval(current, end, morale)
+      continue
+    }
+
+    intervals.push({
+      id: `${slotKey}_${start}`,
+      start,
+      end,
+      duration: end - start,
+      operatorId: opId,
+      operatorName: opId ? getOperatorName(opId) : '',
+      avatarUrl: opId ? getOperatorAvatarUrl(opId) : '',
+      roomId: facility.roomId,
+      roomName: facility.roomName,
+      roomType: facility.roomType,
+      slotIndex: slot.slotIndex,
+      slotKey,
+      isDormitory: isDorm,
+      startMorale: morale,
+      endMorale: morale,
+      efficiencyPercent: seg.efficiencyPercent?.[facility.roomId],
+      status,
+    })
+  }
+}
+
+type Location = Pick<TimelineInterval, 'slotKey' | 'roomId' | 'isDormitory' | 'roomType' | 'roomName'>
+type OperatorState = { track: OperatorTrack; location: Location | undefined }
+
+function appendOperatorInterval(
+  { track, location }: OperatorState, seg: ScheduleSegment, start: number, end: number,
+) {
+  const { operatorId, intervals } = track
+  const roomId = location?.roomId ?? ''
+  const morale = seg.morale?.[operatorId]
+  const resting = location?.isDormitory || location?.roomType === 'dormitory'
+  const status = intervalStatus(!!location?.slotKey, resting, morale)
+  const current = intervals[intervals.length - 1]
+  // A move within one room keeps the original slot and starting efficiency.
+  if (current && current.roomId === roomId && current.status === status) {
+    extendInterval(current, end, morale)
+    return
+  }
+
+  intervals.push({
+    id: `op_${operatorId}_${start}`,
+    start,
+    end,
+    duration: end - start,
+    operatorId,
+    operatorName: track.operatorName,
+    avatarUrl: track.avatarUrl,
+    roomId,
+    roomName: location?.roomName ?? '闲置待机',
+    roomType: location?.roomType ?? '',
+    slotIndex: 0,
+    slotKey: location?.slotKey ?? '',
+    isDormitory: location?.isDormitory ?? false,
+    startMorale: morale,
+    endMorale: morale,
+    efficiencyPercent: roomId ? seg.efficiencyPercent?.[roomId] : undefined,
+    status,
+  })
+}
+
+function buildIntervals(
+  segments: ScheduleSegment[], warmupHours: number, facilities: FacilityTrack[],
+  operators: SimulatedOperator[],
+): OperatorTrack[] {
+  inferMissingSlots(facilities, segments)
+  const states = new Map<string, OperatorState>()
+  const workSlots = new Map<string, Location>()
+  const beds = new Map<string, Location>()
+
+  function register(operatorId: string, op?: SimulatedOperator): OperatorState {
+    const track: OperatorTrack = {
+      operatorId,
+      operatorName: op?.operatorName || getOperatorName(operatorId),
+      avatarUrl: getOperatorAvatarUrl(operatorId),
+      workHours: op ? op.workHours : 0,
+      restHours: op ? op.restHours : 0,
+      idleHours: op ? op.idleHours : 0,
+      exhaustedHours: op ? op.exhaustedHours : 0,
+      workFraction: op ? op.workFraction : 0,
+      intervals: [],
+    }
+    const state = { track, location: undefined }
+    states.set(operatorId, state)
+    return state
+  }
+
+  function locate(occupants: Record<string, string>, isDormitory: boolean, index: number, valid: boolean) {
+    const slots = isDormitory ? beds : workSlots
+    for (const slotKey of Object.keys(occupants)) {
+      const id = occupants[slotKey]
+      if (!id) continue
+      let state = states.get(id)
+      if (!state) {
+        // An unlisted operator was idle until first seen. Replay only that
+        // operator's prefix so sparse morale readings are retained exactly.
+        state = register(id)
+        for (let i = 0; i < index; i++) {
+          const prev = segments[i]!
+          const start = Math.max(0, prev.start - warmupHours)
+          const end = Math.max(0, prev.end - warmupHours)
+          if (end <= start) continue
+          appendOperatorInterval(state, prev, start, end)
+        }
+      }
+      if (!valid || state.location) continue
+      let location = slots.get(slotKey)
+      if (!location) {
+        const roomId = slotKey.replace(/_\d+$/, '')
+        const roomType = resolveRoomType(roomId)
+        location = { slotKey, roomId, roomType, roomName: getRoomDisplayName(roomId, roomType), isDormitory }
+        slots.set(slotKey, location)
+      }
+      state.location = location
+    }
+  }
+
+  for (const op of operators) register(op.operatorId, op)
+  for (let index = 0; index < segments.length; index++) {
+    const seg = segments[index]!
+    const start = Math.max(0, seg.start - warmupHours)
+    const end = Math.max(0, seg.end - warmupHours)
+    const valid = !(end <= start)
+    // First occurrence wins, with regular occupants taking precedence over beds.
+    locate(seg.occupants, false, index, valid)
+    locate(seg.bedOccupants, true, index, valid)
+    if (!valid) continue
+    for (const facility of facilities) appendFacilityIntervals(facility, seg, start, end)
+    for (const state of states.values()) {
+      appendOperatorInterval(state, seg, start, end)
+      state.location = undefined
+    }
+  }
+  return Array.from(states.values(), state => state.track)
+}
+
 /**
  * Builds a structured, merged timeline dataset from a simulation report.
  * Merges contiguous raw segments with identical occupancy into coherent intervals.
@@ -94,7 +278,7 @@ export function buildTimelineData(report: ScheduleSimulationReport): TimelineDat
   const segments = report.segments ?? []
   const schedule = report.inputs?.schedule
 
-  // 1. Gather all rooms and their slot configurations
+  // Gather all rooms and their slot configurations
   const roomTracksMap = new Map<string, FacilityTrack>()
 
   if (schedule?.rooms) {
@@ -135,245 +319,9 @@ export function buildTimelineData(report: ScheduleSimulationReport): TimelineDat
     }
   }
 
-  // 2. Map segments into slot intervals (Facility View)
-  if (segments.length > 0) {
-    // Process each facility track and its slots
-    for (const facility of roomTracksMap.values()) {
-      const isDorm = facility.roomType === 'dormitory'
+  const operatorTracks = buildIntervals(segments, warmupHours, [...roomTracksMap.values()], report.operators ?? [])
 
-      // If slots were not pre-populated, infer from segment keys
-      if (facility.slots.length === 0) {
-        const slotKeyPrefix = `${facility.roomId}_`
-        const slotKeys = new Set<string>()
-        for (const seg of segments) {
-          const dict = isDorm ? { ...seg.occupants, ...seg.bedOccupants } : seg.occupants
-          for (const k of Object.keys(dict)) {
-            if (k.startsWith(slotKeyPrefix)) slotKeys.add(k)
-          }
-        }
-        const sortedKeys = Array.from(slotKeys).sort()
-        facility.slots = sortedKeys.map((k, idx) => ({
-          slotKey: k,
-          slotIndex: idx,
-          role: isDorm ? 'free-rest' : 'work',
-          intervals: [],
-        }))
-      }
-
-      for (const slot of facility.slots) {
-        let currentInterval: TimelineInterval | null = null
-
-        for (const seg of segments) {
-          // Normalize time relative to observation start
-          const segStart = Math.max(0, seg.start - warmupHours)
-          const segEnd = Math.max(0, seg.end - warmupHours)
-          if (segEnd <= segStart) continue
-
-          // Occupant in this slot
-          const opId = (seg.occupants[slot.slotKey] || (isDorm ? seg.bedOccupants[slot.slotKey] : '')) || ''
-          const opName = opId ? getOperatorName(opId) : ''
-          const currentMorale = opId ? seg.morale?.[opId] : undefined
-          const eff = seg.efficiencyPercent?.[facility.roomId]
-
-          let status: TimelineInterval['status'] = 'idle'
-          if (opId) {
-            if (isDorm) {
-              status = 'resting'
-            } else if (currentMorale !== undefined && currentMorale <= 0) {
-              status = 'exhausted'
-            } else {
-              status = 'working'
-            }
-          }
-
-          if (
-            currentInterval &&
-            currentInterval.operatorId === opId &&
-            currentInterval.status === status
-          ) {
-            // Extend existing interval
-            currentInterval.end = segEnd
-            currentInterval.duration = segEnd - currentInterval.start
-            if (currentMorale !== undefined) {
-              currentInterval.endMorale = currentMorale
-            }
-          } else {
-            // Finish previous
-            if (currentInterval) {
-              slot.intervals.push(currentInterval)
-            }
-            // Start new interval
-            currentInterval = {
-              id: `${slot.slotKey}_${segStart}`,
-              start: segStart,
-              end: segEnd,
-              duration: segEnd - segStart,
-              operatorId: opId,
-              operatorName: opName,
-              avatarUrl: opId ? getOperatorAvatarUrl(opId) : '',
-              roomId: facility.roomId,
-              roomName: facility.roomName,
-              roomType: facility.roomType,
-              slotIndex: slot.slotIndex,
-              slotKey: slot.slotKey,
-              isDormitory: isDorm,
-              startMorale: currentMorale,
-              endMorale: currentMorale,
-              efficiencyPercent: eff,
-              status,
-            }
-          }
-        }
-
-        if (currentInterval) {
-          slot.intervals.push(currentInterval)
-        }
-      }
-    }
-  }
-
-  // 3. Build Operator View Tracks
-  const operatorTracksMap = new Map<string, OperatorTrack>()
-
-  // Register known operators from report
-  if (report.operators) {
-    for (const op of report.operators) {
-      const charId = op.operatorId
-      const name = op.operatorName || getOperatorName(charId)
-      operatorTracksMap.set(charId, {
-        operatorId: charId,
-        operatorName: name,
-        avatarUrl: getOperatorAvatarUrl(charId),
-        workHours: op.workHours,
-        restHours: op.restHours,
-        idleHours: op.idleHours,
-        exhaustedHours: op.exhaustedHours,
-        workFraction: op.workFraction,
-        intervals: [],
-      })
-    }
-  }
-
-  // Build continuous operator intervals across time
-  if (segments.length > 0) {
-    const allOperatorIds = new Set<string>()
-    for (const opId of operatorTracksMap.keys()) allOperatorIds.add(opId)
-    // Index physical locations once per segment instead of rescanning every
-    // occupied slot for every operator. Shared slot details keep this compact.
-    type Location = { slotKey: string; roomId: string; isDorm: boolean; roomType: string; roomName: string }
-    const slotDetails = new Map<string, Location>()
-    const segmentLocations = segments.map(seg => {
-      const locations = new Map<string, Location>()
-      for (const [occupants, isDorm] of [[seg.occupants, false], [seg.bedOccupants, true]] as const) {
-        for (const [key, id] of Object.entries(occupants)) {
-          if (!id) continue
-          allOperatorIds.add(id)
-          // Preserve the original first-match order, including work before beds.
-          if (locations.has(id)) continue
-          const cacheKey = `${isDorm}:${key}`
-          let location = slotDetails.get(cacheKey)
-          if (!location) {
-            const roomId = key.replace(/_\d+$/, '')
-            const roomType = resolveRoomType(roomId)
-            location = { slotKey: key, roomId, isDorm, roomType, roomName: getRoomDisplayName(roomId, roomType) }
-            slotDetails.set(cacheKey, location)
-          }
-          locations.set(id, location)
-        }
-      }
-      return locations
-    })
-
-    for (const opId of allOperatorIds) {
-      let track = operatorTracksMap.get(opId)
-      if (!track) {
-        track = {
-          operatorId: opId,
-          operatorName: getOperatorName(opId),
-          avatarUrl: getOperatorAvatarUrl(opId),
-          workHours: 0,
-          restHours: 0,
-          idleHours: 0,
-          exhaustedHours: 0,
-          workFraction: 0,
-          intervals: [],
-        }
-        operatorTracksMap.set(opId, track)
-      }
-
-      let currentInterval: TimelineInterval | null = null
-
-      for (const [segmentIndex, seg] of segments.entries()) {
-        const segStart = Math.max(0, seg.start - warmupHours)
-        const segEnd = Math.max(0, seg.end - warmupHours)
-        if (segEnd <= segStart) continue
-
-        // Determine where op is located in this segment
-        const location = segmentLocations[segmentIndex]!.get(opId)
-        const locatedRoomId = location?.roomId ?? ''
-        const locatedSlotKey = location?.slotKey ?? ''
-        const isDorm = location?.isDorm ?? false
-
-        const currentMorale = seg.morale?.[opId]
-        const rType = location?.roomType ?? ''
-        const rName = location?.roomName ?? '闲置待机'
-
-        let status: TimelineInterval['status'] = 'idle'
-        if (locatedSlotKey) {
-          if (isDorm || rType === 'dormitory') {
-            status = 'resting'
-          } else if (currentMorale !== undefined && currentMorale <= 0) {
-            status = 'exhausted'
-          } else {
-            status = 'working'
-          }
-        }
-
-        const eff = locatedRoomId ? seg.efficiencyPercent?.[locatedRoomId] : undefined
-
-        if (
-          currentInterval &&
-          currentInterval.status === status &&
-          currentInterval.roomId === locatedRoomId
-        ) {
-          currentInterval.end = segEnd
-          currentInterval.duration = segEnd - currentInterval.start
-          if (currentMorale !== undefined) {
-            currentInterval.endMorale = currentMorale
-          }
-        } else {
-          if (currentInterval) {
-            track.intervals.push(currentInterval)
-          }
-          currentInterval = {
-            id: `op_${opId}_${segStart}`,
-            start: segStart,
-            end: segEnd,
-            duration: segEnd - segStart,
-            operatorId: opId,
-            operatorName: track.operatorName,
-            avatarUrl: track.avatarUrl,
-            roomId: locatedRoomId,
-            roomName: rName,
-            roomType: rType,
-            slotIndex: 0,
-            slotKey: locatedSlotKey,
-            isDormitory: isDorm,
-            startMorale: currentMorale,
-            endMorale: currentMorale,
-            efficiencyPercent: eff,
-            status,
-          }
-        }
-      }
-
-      if (currentInterval) {
-        track.intervals.push(currentInterval)
-      }
-    }
-  }
-
-  // 4. Format Discrete Marker Events
+  // Format Discrete Marker Events
   const events: TimelineMarkerEvent[] = []
   const rawEvents = (report.events ?? []) as RuntimeEvent[]
 
@@ -445,7 +393,7 @@ export function buildTimelineData(report: ScheduleSimulationReport): TimelineDat
     return a.roomId.localeCompare(b.roomId)
   })
 
-  const sortedOperators = Array.from(operatorTracksMap.values()).sort((a, b) => {
+  const sortedOperators = operatorTracks.sort((a, b) => {
     // Sort by work fraction descending
     if (b.workFraction !== a.workFraction) return b.workFraction - a.workFraction
     return a.operatorName.localeCompare(b.operatorName, 'zh-CN')

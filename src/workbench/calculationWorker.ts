@@ -12,7 +12,15 @@ export type CalculationWorkerMessage =
 
 export type CalculationWorkerRequest = { workspace: RosterWorkspace; options: CalculationBridgeOptions } | CalculationResultAcknowledgement
 
-const send = (message: CalculationWorkerMessage) => self.postMessage(message)
+const send = (message: CalculationWorkerMessage) => {
+  if (message.type === 'result-chunk') {
+    // Only these newly allocated buffers are disposable. Keep the report intact.
+    const transfer: ArrayBuffer[] = []
+    for (const record of message.records) if (record.kind === 'segment-run') transfer.push(record.values)
+    if (transfer.length) return self.postMessage(message, { transfer })
+  }
+  self.postMessage(message)
+}
 const sender = createCalculationResultSender(send)
 let started = false
 self.onmessage = async (event: MessageEvent<CalculationWorkerRequest>) => {

@@ -32,6 +32,21 @@ function expectConserved(report: ScheduleSimulationReport) {
 }
 
 describe('inventory backup conditions on the shared alpha production clock', () => {
+  it('uses a zero opening balance when only a group trigger reads stock', () => {
+    const schedule = inventorySchedule('True', 'gold', 'exp3')
+    const { compatibility } = schedule.sourceWorkspace
+    compatibility.unrecognizedFields.backup_groups = [{ id: 'stock', name: '库存组', trigger: "op_data.inventory_count('赤金') >= 1" }]
+    Object.assign(compatibility.backupPlans[0]!, { group_ids: ['stock'] })
+    const report = simulateSchedule(schedule, {
+      schedulingModel: 'mower-alpha', sampleHours: 4,
+      production: { outputMode: 'potential', droneTarget: 'none', collectionIntervalHours: 1 },
+    })
+    expectConserved(report)
+    expect(report.production!.assumptions).toMatchObject({ outputMode: 'settled', inventoryMode: 'finite' })
+    expect(report.production!.ledger.initial.gold).toBe(0)
+    expect(report.events.some(e => e.type === 'backup-plan')).toBe(true)
+  })
+
   it('enters above the high threshold, stays on the actual rock recipe, and exits after consuming the low threshold', () => {
     const schedule = inventorySchedule("op_data.inventory_count('固源岩') > 3 or (op_data.inventory_count('固源岩') > 0 and op_data.facility_product('room_1_1') == 'orirock')")
     const report = simulateSchedule(schedule, {

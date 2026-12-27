@@ -29,7 +29,7 @@ import {mowerPlanEntries} from './mowerPlanOrder'
 import {initializeMowerAlphaMoodLimits} from './mowerMoodLimits'
 import {scheduleMowerTasks,protectMowerSupportSwaps,type MowerTaskSchedulingOptions} from './mowerTaskScheduling'
 import {deferMowerAlphaDorm} from './mowerAlphaTaskProtection'
-import {mowerAlphaDormCandidates,planMowerAlphaDormFill} from './mowerAlphaCandidates'
+import {mowerRegisteredDormPeers,planMowerAlphaDormFill} from './mowerAlphaCandidates'
 import {fillMowerAlphaEmptyDorms} from './mowerAlphaDormPlanning'
 import {deferMowerArrangementRetry} from './mowerArrangementRetry'
 import {mowerRefreshTradingSpec,refreshMowerRunOrderTime} from './mowerRunOrderRefresh'
@@ -1351,7 +1351,6 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
  }
  const firstTask=findFirstTask(queue,data.adjustForRunOrders===false)
  const onRoomChanged=getPerfOnRoomChanged(s,source,perf)
- const idleSet=getValidAvailableIdleEntry(s.config.availableIdleOperators)?.set
  // Pre-identify departing operators from the O(1) position index when collision-free.
  const preView=data._getValidPosIndex()
  let fastDepartMode=0 // 0 = fallback full scan, 1 = zero departures, 2 = single departure
@@ -1380,7 +1379,7 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
  for(let index=0;index<names.length;index++){
   const name=names[index]!
   let op=data.operators[name]
-  if(!op&&name&&idleSet?.has(name)){
+  if(!op&&name&&getValidAvailableIdleEntry(s.config.availableIdleOperators)?.set.has(name)){
    const rules=s.config.mowerSourceRules!
    if(s.morale[name]===undefined){s.morale[name]=mowerInitialMorale(name,s.config.initialMorale?.[name]??24);bumpMowerMoraleEpoch(s)}
    markPhysicalDirty(source)
@@ -1793,10 +1792,13 @@ function buildFreeCandidatePool(s:RuntimeState,data:MowerSchedulingData,forbidde
 }
 function recordMowerAlphaDormCard(s:RuntimeState,data:MowerSchedulingData,task:MowerTask,room:string,name:string):void {
  if(!data.alpha||!room.startsWith('dorm'))return
- const peers=mowerAlphaDormCandidates(data).filling
+ const peers=mowerRegisteredDormPeers(data)
  if(s.morale[name]===undefined){s.morale[name]=mowerInitialMorale(name,s.config.initialMorale?.[name]??24);bumpMowerMoraleEpoch(s)}
  const op=data.operators[name]??=new MowerOperatorState({alpha:true,name,nativeName:OPERATOR_MAP.get(name)?.name??name})
- op.dormMoodFallback=room;op.dormMoodPeers=Object.fromEntries(peers.filter(n=>n!==name&&data.operators[n]).map(n=>[n,data.operators[n]!.timeStampMicros]))
+ op.dormMoodFallback=room
+ const times:Record<string,unknown>=Object.create(null)
+ for(const peer of peers)if(peer!==name)times[peer]=data.operators[peer]!.timeStampMicros
+ op.dormMoodPeers=times
  ;(task.idleDormSearchNames[room]??=[]).push(name)
 }
 /** Resolve each Free against the complete in-flight row, including earlier concrete picks. */
@@ -1943,10 +1945,13 @@ function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[
  const perf=existingPerf??getSourcePerf(source)
  if(data.alpha)prepareMowerGroupExecutionTargets(data,task)
  // refresh_current_room uses cached positions when all requested slots are known.
- const requested:number[]=[]
- for(let i=0;i<names.length;i++)if(names[i]==='Current')requested.push(i)
- if(data.currentRoom(room,false,requested)===undefined)observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,source,perf)
- const current=data.currentRoom(room,true)!,fia=s.config.fiammetta?.operatorId
+ let current=data.currentRoom(room,true)!
+ for(let i=0;i<current.length;i++)if(!current[i]&&names[i]==='Current'){
+  observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,undefined,undefined,EMPTY_STRING_SET,source,perf)
+  current=data.currentRoom(room,true)!
+  break
+ }
+ const fia=s.config.fiammetta?.operatorId
  const resolved=new Array<string>(names.length)
  for(let i=0;i<names.length;i++){
   const name=names[i]!
@@ -1983,7 +1988,8 @@ function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[
  const resumingRecovery=isDormRoom&&task.dormRecoveryRestore.includes(room)
  const canEnsureRecovery=isDormRoom&&task.type!==T.FIAMMETTA
  let recoveryOrdered=canEnsureRecovery?runEnsureDormRecovery(s,rates,source,perf,task,room,resolved):false
- const afterRecovery=data.currentRoom(room,true)!
+ // Only a temporary recovery arrangement can change the observed positions here.
+ const afterRecovery=recoveryOrdered?data.currentRoom(room,true)!:current
  if(stringArraysEqual(resolved,afterRecovery)){
   if(data.alpha&&isDormRoom&&!fiaArrangement&&getTime)observeRoom(s,rates,room,task,collectRefreshDormIndexes(data,room,resolved),undefined,undefined,EMPTY_STRING_SET,source,perf)
   return restoration
@@ -2643,13 +2649,15 @@ function previewMowerShiftTask(s:RuntimeState,rates:RuntimeRates,source:MowerSou
   if(!normalizeMowerSharedArrangement(previewRules,task.plan,task.groupShiftTransitions,task.backupExplicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
   if(!task.arrangementStarted){
    const forced=mowerHeldRestGroups(previewRules,true),working=mowerForcedWorkGroups(previewRules)
-   const projected=mowerArrangementGroupTransitions(previewRules,task.plan)
-   if(working.size)for(const group of working){
-    if(task.groupShiftTransitions[group]??projected[group])throw new MowerShiftPreviewError('副表要求整组强制上班，等待副表退出')
+   if(working.size||forced.size){
+    const projected=mowerArrangementGroupTransitions(previewRules,task.plan)
+    for(const group of working){
+     if(task.groupShiftTransitions[group]??projected[group])throw new MowerShiftPreviewError('副表要求整组强制上班，等待副表退出')
+    }
+    const blocked=Object.entries(projected)
+     .filter(([group,resting])=>!resting&&data.groupIsResting(group)&&forced.has(group)).map(([group])=>group)
+    if(blocked.length)throw new MowerForcedRestBlocked(blocked)
    }
-   const blocked=Object.entries(projected)
-    .filter(([group,resting])=>!resting&&data.groupIsResting(group)&&forced.has(group)).map(([group])=>group)
-   if(blocked.length)throw new MowerForcedRestBlocked(blocked)
   }
   assertMowerGroupPredecessors(source,task,previewRules)
   previewNoop=!hasOwnKeys(task.plan)

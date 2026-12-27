@@ -38,6 +38,30 @@ describe('time-dependent Mower schedule simulation',()=>{
   expect(report.inputs.options.schedulingModel).toBe(schedulingModel)
   expect(options).toEqual(before)
  })
+ it.each(['mower-default','mower-alpha'] as const)('keeps %s snapshots independent across shift and dorm changes',schedulingModel=>{
+  const schedule=scenario('砾','芬')
+  const options={schedulingModel,sampleHours:48,maxStepHours:.25,production:{outputMode:'potential',runOrderMode:'ideal',droneTarget:'none',seed:42} as const}
+  const {segments,operators,rooms,production,events}=simulateSchedule(schedule,{...options,recordSegments:true})
+  const reference=simulateSchedule(schedule,options)
+  expect(production?.success).toBe(true)
+  expect({operators,rooms,production,events}).toEqual({operators:reference.operators,rooms:reference.rooms,production:reference.production,events:reference.events})
+  expect(segments[0]!.start).toBe(0)
+  expect(segments[segments.length-1]!.end).toBeCloseTo(48,8)
+  expect(new Set(segments.map(row=>JSON.stringify(row.occupants))).size).toBeGreaterThan(1)
+  expect(new Set(segments.map(row=>JSON.stringify(row.bedOccupants))).size).toBeGreaterThan(1)
+  for(const key of ['occupants','bedOccupants','morale','efficiencyPercent'] as const){
+   expect(new Set(segments.map(row=>row[key])).size).toBe(segments.length)
+  }
+  const i=segments.findIndex((row,j)=>j>0&&row.morale[id('砾')]!<segments[j-1]!.morale[id('砾')]!)
+  expect(i).toBeGreaterThan(0)
+  const first=segments[i-1]!,next=segments[i]!
+  expect(first.end).toBe(next.start)
+  expect(first.morale[id('砾')]!).toBeGreaterThan(next.morale[id('砾')]!)
+  const before=JSON.stringify(next)
+  first.morale[id('砾')]=0
+  first.occupants[Object.keys(first.occupants)[0]!]='other'
+  expect(JSON.stringify(next)).toBe(before)
+ })
  it('rejects an unknown scheduling model instead of silently choosing an algorithm',()=>{
   // @ts-expect-error Imported report options can contain an invalid model.
   expect(()=>simulateSchedule(scenario(),{schedulingModel:'unknown'})).toThrow('Invalid scheduling model')

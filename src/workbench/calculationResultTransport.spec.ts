@@ -173,3 +173,81 @@ it('rejects a container closed before all entries arrive and overlong text parts
   text.accept({ type: 'result-start', version: 1, maxChunkBytes: 4096 })
   expect(() => text.accept({ type: 'result-chunk', sequence: 0, records: [{ kind: 'string', key: null, length: 1 }, { kind: 'text', value: 'too long' }] })).toThrow('文本分片越界')
 })
+
+function segmentReport() {
+  const payload = report()
+  const segments = Array.from({ length: 320 }, (_, i) => ({
+    start: i / 3600, end: (i + 1) / 3600,
+    occupants: { a: i < 152 ? '砾' : '芬' }, bedOccupants: { b: i < 155 ? '芬' : '砾' },
+    morale: { ['__proto__']: 4, ...(i < 202 ? { 砾: i / 7, 芬: 24 } : { 芬: 24, 砾: i / 7 }) },
+    efficiencyPercent: { facility: i === 1 ? -0 : i === 2 ? NaN : i === 3 ? Infinity : i / 3 },
+  }))
+  Object.assign(payload.result, { simulationReport: { segments } })
+  return { payload, segments }
+}
+
+it('packs only matching snapshots and restores ordered, independent rows within the wire budget', async () => {
+  const { payload, segments } = segmentReport()
+  Object.assign(segments[87]!, { extra: 'keep me' })
+  const receiver = createCalculationResultReceiver()
+  let completed: CalculationResultPayload | undefined
+  let packed = 0
+  for (const message of await capture(payload, 16384)) {
+    let bytes = new TextEncoder().encode(JSON.stringify(message)).length
+    if (message.type === 'result-chunk') for (const record of message.records) {
+      if (record.kind !== 'segment-run') continue
+      bytes += record.values.byteLength
+      packed += record.count
+      expect(record.count).toBeLessThanOrEqual(128)
+    }
+    expect(bytes).toBeLessThanOrEqual(16384)
+    completed = receiver.accept(message).complete ?? completed
+  }
+  expect(packed).toBeGreaterThan(300)
+  expect(completed).toStrictEqual(payload)
+  expect(JSON.stringify(completed)).toBe(JSON.stringify(payload))
+  const restored = completed!.result.simulationReport!.segments
+  for (const key of ['occupants', 'bedOccupants', 'morale', 'efficiencyPercent'] as const) {
+    expect(new Set(restored.map(row => row[key])).size).toBe(segments.length)
+  }
+  expect(Object.is(restored[1]!.efficiencyPercent.facility, -0)).toBe(true)
+  expect(restored[1]!.morale['__proto__']).toBe(4)
+  restored[0]!.morale['砾'] = 42
+  expect(restored[1]!.morale['砾']).toBe(1 / 7)
+  expect(segments[0]!.morale['砾']).toBe(0)
+})
+
+it('preserves holes and noncanonical segment fields with the ordinary transport', async () => {
+  const { payload, segments } = segmentReport()
+  delete segments[7]
+  Object.assign(segments[8]!.morale, { future: null })
+  const receiver = createCalculationResultReceiver()
+  let completed: CalculationResultPayload | undefined
+  for (const message of await capture(payload)) {
+    if (message.type === 'result-chunk') expect(message.records.some(r => r.kind === 'segment-run')).toBe(false)
+    completed = receiver.accept(message).complete ?? completed
+  }
+  expect(completed).toStrictEqual(payload)
+})
+
+it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed'] as const)('rejects a corrupted segment %s before acknowledging it', async kind => {
+  const receiver = createCalculationResultReceiver()
+  for (const message of await capture(segmentReport().payload, 16384)) {
+    const run = message.type === 'result-chunk' && message.records.find(r => r.kind === 'segment-run')
+    if (!run || run.kind !== 'segment-run') {
+      receiver.accept(message)
+      continue
+    }
+    if (kind === 'index') run.index++
+    if (kind === 'count') run.count = 129
+    if (kind === 'buffer') run.values = run.values.slice(1)
+    if (kind === 'oversized') run.values = new ArrayBuffer(16384)
+    if (kind === 'header') Object.assign(run, { extra: true })
+    if (kind === 'offset') run.work[run.count] = {}
+    if (kind === 'bad-bed') Object.assign(run.beds, { 1: { slot: 7 } })
+    expect(() => receiver.accept(message)).toThrow(/时间段分块|超过预算/)
+    expect(() => receiver.accept(message)).toThrow('已结束')
+    return
+  }
+  throw new Error('Expected a packed segment run')
+})
