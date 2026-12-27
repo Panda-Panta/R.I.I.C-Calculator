@@ -45,11 +45,16 @@ export function getOrderDistribution(level: number, quality: QualityRule = 'norm
 }
 
 export function selectBaseOrder(distribution: BaseOrderChoice[], choice: number): BaseOrderChoice {
+  return structuredClone(selectBaseOrderView(distribution, choice))
+}
+
+/** Borrow a distribution entry when the caller already snapshots the selected order. */
+export function selectBaseOrderView(distribution: readonly BaseOrderChoice[], choice: number): Readonly<BaseOrderChoice> {
   if (!Number.isFinite(choice) || choice < 0 || choice >= 1) throw new Error('Order choice must be in [0,1)')
   let cumulative = 0
   for (const item of distribution) {
     cumulative += item.probability
-    if (choice < cumulative - 1e-12) return structuredClone(item)
+    if (choice < cumulative - 1e-12) return item
   }
   throw new Error('Order distribution does not cover choice')
 }

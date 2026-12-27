@@ -399,29 +399,46 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:string[],existing:st
 export function mowerResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions={}):MowerTaskPlan {
  return resting(data,queue,options,false)
 }
+function highRestingOperator(data:MowerSchedulingData,op:MowerOperatorState):boolean {
+ return op.isHigh()&&!op.room.startsWith('dorm')&&!(op.group&&data.canStandby(op))&&(op.hasNormalShift||op.independentRest)
+}
+function ordinaryRestAllowed(op:MowerOperatorState,mastery:boolean):boolean {
+ return !op.workaholic&&!op.isResting()&&!op.exhaustRequire&&op.currentRoom!=='factory'&&op.room!=='factory'&&!(mastery&&(op.room==='train'||op.currentRoom==='train'))
+}
+function atRestThreshold(op:MowerOperatorState,mood:number,policy:MowerSchedulingData['policy']):boolean {
+ if(op.customMoodLimit?mood>=op.upperLimit:op.upperLimit-mood<2)return false
+ const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)+op.lowerLimit
+ return mood<=(op.customMoodLimit?threshold:Math.floor(threshold))
+}
+/** The common negative pass needs no sorted list. A positive pass still ranks all
+ * workers, including those that can affect capacity without taking a bed. */
+function hasOrdinaryRestCandidate(data:MowerSchedulingData,ops:readonly MowerOperatorState[],mastery:boolean):boolean {
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(!highRestingOperator(data,op)||!ordinaryRestAllowed(op,mastery))continue
+  const mood=mowerDormCandidateMood(data,op.name)
+  if(mood!==undefined&&atRestThreshold(op,mood,data.policy))return true
+ }
+ return false
+}
 function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean):MowerTaskPlan {
  if(data.policy.experimentalDormLogic)throw new Error('Experimental ordinary resting requires its source port')
  const isAlpha=data.alpha,now=data.nowMicros,ops=data.operatorList()
  if(isAlpha){
-  const highOps:MowerOperatorState[]=[],highMoods:(number|undefined)[]=[]
   const hasActiveMastery=!!options.hasActiveMastery,policy=data.policy
-  let anyCandidate=false
+  if(!hasOrdinaryRestCandidate(data,ops,hasActiveMastery)){
+   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
+   return {}
+  }
+  const highOps:MowerOperatorState[]=[],highMoods:(number|undefined)[]=[]
   for(let i=0;i<ops.length;i++){
    const op=ops[i]!
-   if((op.room.charCodeAt(0)===100&&op.room.startsWith('dorm'))||!op.isHigh())continue
-   if(op.group&&data.canStandby(op)||!op.hasNormalShift&&!op.independentRest)continue
-   const mood=mowerDormCandidateMood(data,op.name)
+   if(!highRestingOperator(data,op))continue
    highOps.push(op)
-   highMoods.push(mood)
-   if(!anyCandidate&&mood!==undefined&&!op.workaholic&&!op.isResting()&&!op.exhaustRequire&&op.currentRoom!=='factory'&&op.room!=='factory'&&!(hasActiveMastery&&(op.room==='train'||op.currentRoom==='train'))){
-    if(!(op.customMoodLimit?mood>=op.upperLimit:op.upperLimit-mood<2)){
-     const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)+op.lowerLimit
-     if(mood<=(op.customMoodLimit?threshold:Math.floor(threshold)))anyCandidate=true
-    }
-   }
+   highMoods.push(mowerDormCandidateMood(data,op.name))
   }
+  // Metadata can change observations. Keep the original pre-metadata snapshot.
   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
-  if(!anyCandidate)return {}
   const moods=new Map<string,number|undefined>()
   for(let i=0;i<highOps.length;i++)moods.set(highOps[i]!.name,highMoods[i])
   if(highOps.length>1)highOps.sort((a,b)=>{
@@ -506,12 +523,7 @@ function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRest
    if(mood===undefined||(hasResProd&&reservedProd.has(op.name))||(hasReturning&&returningSet!.has(op.name))||(hasReturningGroups&&returningGroupsSet!.has(op.group))||(returningMemberGroups&&op.group&&returningMemberGroups.has(op.group))||replacements.includes(op.name))continue
    const tier=alphaRestingTier(data,op.name)
    if(tier===7)continue
-   const canRestBasics=!(op.workaholic||op.isResting()||op.exhaustRequire||op.currentRoom==='factory'||op.room==='factory'||(hasActiveMastery&&(op.room==='train'||op.currentRoom==='train'))||(op.customMoodLimit?mood>=op.upperLimit:op.upperLimit-mood<2))
-   let thresholdPassed=false
-   if(canRestBasics){
-    const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)+op.lowerLimit
-    thresholdPassed=mood<=(op.customMoodLimit?threshold:Math.floor(threshold))
-   }
+   const thresholdPassed=ordinaryRestAllowed(op,hasActiveMastery)&&atRestThreshold(op,mood,policy)
    if(!op.workshop){
     if(highDone){
      if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue

@@ -10,7 +10,7 @@ import type {RiicGlobalContext} from '../engine/globalContext'
 import {evaluateTradeOrderCapacity} from '../engine/orderCapacity'
 import type {CompiledSchedule} from '../scheduler/types'
 import type {RuntimeState} from '../scheduler/rosterRuntime'
-import {getOrderDistribution,selectBaseOrder,type SpecialCapture,type OrderMode} from '../rules/orderRules'
+import {getOrderDistribution,selectBaseOrderView,type SpecialCapture,type OrderMode} from '../rules/orderRules'
 import {startOrder,advanceOrder,finishOrder,type ActiveOrder} from './orderTimeline'
 import {createLedger,type ResourceAmounts,type ResourceKind} from './resourceLedger'
 import {createDroneState,spendDrones} from './droneTimeline'
@@ -461,7 +461,13 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    }
    const orderMode:OrderMode=t.product==='orundum'?'orundum':c.pepe?'pepe':c.closure?'closure':'gold'
    if(orderMode==='pepe'&&target==='trading')diagnostic('PEPE_DRONE_UNVERIFIED',`${t.roomId}：佩佩订单无人机加速未核实；保留无人机库存，不计加速`)
-   try{const base=selectBaseOrder(getOrderDistribution(room.level,frame.evaluations[t.roomId]!.quality,orderMode),rng(t));t.active=startOrder({id:`${t.roomId}:${t.completedOrders+1}`,startedAt:state.time,base});record('order-started',{roomId:t.roomId,orderId:t.active.id})}
+   try{
+    // Validate the distribution before drawing. startOrder owns the snapshot.
+    const distribution=getOrderDistribution(room.level,frame.evaluations[t.roomId]!.quality,orderMode)
+    const base=selectBaseOrderView(distribution,rng(t))
+    t.active=startOrder({id:`${t.roomId}:${t.completedOrders+1}`,startedAt:state.time,base})
+    record('order-started',{roomId:t.roomId,orderId:t.active.id})
+   }
    catch(error){t.disabled=true;unsupported('ORDER_DISTRIBUTION_UNSUPPORTED',`${t.roomId}：${String(error)}`)}
   }}
  }

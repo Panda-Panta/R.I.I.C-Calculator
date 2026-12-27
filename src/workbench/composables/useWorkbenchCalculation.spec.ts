@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
-import { computed, defineComponent, h } from 'vue'
+import { computed, defineComponent, h, watch } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { useWorkbenchCalculation } from './useWorkbenchCalculation'
 import { createWorkbenchSession } from '../session'
@@ -159,6 +159,39 @@ it('detects missing initial progress after 15 seconds without terminating the wo
   expect(session.isCalculating.value).toBe(true)
 })
 
+it.each(['saved', 'reactive'] as const)('isolates Jaye overrides and reads current %s inventory again on reuse', source => {
+  const storageKey = 'arcinc-operator-inventory-v1'
+  const inventory = session.operatorInventory.value
+  inventory.valid = true
+  inventory.entries = [{ operator: '孑', elitePhase: 2, level: 70 }]
+  const persisted = JSON.stringify({ enabled: true, text: '孑,2,60' })
+  if (source === 'saved') localStorage.setItem(storageKey, persisted)
+  const config = { droneTarget: 'none' as const, droneTradingRoomId: '', useOperatorInventory: true }
+  api.handleConfirmCalculation({ ...config, jayeElite0: true })
+  const worker = workers[0]!
+  const first = worker.postMessage.mock.calls[0]![0]
+  expect(structuredClone(first).options.simulationOptions.operatorInventory).toEqual([{ operator: '孑', elitePhase: 0, level: 1 }])
+  expect(inventory.entries[0]!.elitePhase).toBe(2)
+  expect(localStorage.getItem(storageKey)).toBe(source === 'saved' ? persisted : null)
+  worker.onmessage!({ data: { requestId: first.requestId, type: 'complete', result: { success: true, report: calculate(createDefaultConfig()) } } } as MessageEvent<CalculationWorkerMessage>)
+  if (source === 'saved') localStorage.setItem(storageKey, JSON.stringify({ enabled: true, text: '孑,2,40' }))
+  else inventory.entries[0]!.level = 30
+  api.handleConfirmCalculation({ ...config, jayeElite0: false })
+  expect(workers).toHaveLength(1)
+  const second = worker.postMessage.mock.calls[1]![0]
+  expect(second.options.simulationOptions.operatorInventory).toEqual([{ operator: '孑', elitePhase: 2, level: source === 'saved' ? 40 : 30 }])
+  expect(first.options.simulationOptions.operatorInventory[0].level).toBe(1)
+})
+
+it('rejects invalid saved levels before applying any Jaye override', () => {
+  localStorage.setItem('arcinc-operator-inventory-v1', JSON.stringify({ enabled: true, text: '孑,2,99' }))
+  const timers = vi.getTimerCount()
+  api.handleConfirmCalculation({ droneTarget: 'none', droneTradingRoomId: '', useOperatorInventory: true, jayeElite0: true })
+  expect(workers).toHaveLength(0)
+  expect(session.calculationError.value).toContain('干员库配置无效')
+  expect(vi.getTimerCount()).toBe(timers)
+})
+
 it('retains last progress time, suppresses ETA for slow and silent work, and recovers on a new message', () => {
   start()
   vi.advanceTimersByTime(2000)
@@ -311,6 +344,33 @@ it('treats arriving report chunks as heartbeats while retaining the last schedul
   expect(api.calculationBottleneckSummary.value).toMatchObject({ outcome: 'completed', latest: { activity: slow } })
   expect(api.calculationBottleneckSummary.value?.silence).toBeUndefined()
   expect(api.calculationBottleneckSummary.value?.progressLabel).toBe('正在整理计算结果…')
+})
+
+it('keeps each heartbeat observable but refreshes the toolbar only on a change in displayed progress', async () => {
+  const { messages } = await chunkedResult()
+  start()
+  const worker = workers[0]!
+  const observed = vi.fn(), displayed = vi.fn()
+  const stopObserving = watch(api.calculationProgress, observed, { flush: 'sync' })
+  const stopDisplaying = watch(api.calculationDisplayProgress, displayed, { flush: 'sync' })
+  for (const message of messages.slice(0, -1)) {
+    worker.onmessage!({ data: message } as MessageEvent<CalculationWorkerMessage>)
+    expect(api.calculationDisplayProgress.value).toEqual({ label: '正在整理计算结果…', fraction: .99 })
+  }
+  expect(observed).toHaveBeenCalledTimes(messages.length - 1)
+  expect(displayed).toHaveBeenCalledOnce()
+  expect(worker.postMessage).toHaveBeenCalledTimes(1 + messages.filter(message => message.type === 'result-chunk').length)
+  worker.onmessage!({ data: messages[messages.length - 1]! } as MessageEvent<CalculationWorkerMessage>)
+  expect(api.calculationDisplayProgress.value).toBeNull()
+  expect(displayed).toHaveBeenCalledTimes(2)
+  start()
+  workers[1]!.progress(slow)
+  workers[1]!.progress({ ...slow, capturedHours: 10 })
+  expect(api.calculationDisplayProgress.value?.activity?.capturedHours).toBe(10)
+  api.handleAbortCalculation()
+  expect(api.calculationDisplayProgress.value).toBeNull()
+  stopObserving()
+  stopDisplaying()
 })
 
 it('discards a cancelled partial tree and excludes captured callbacks from that worker after restart', async () => {

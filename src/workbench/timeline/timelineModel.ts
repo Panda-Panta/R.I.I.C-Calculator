@@ -117,12 +117,15 @@ function extendInterval(interval: TimelineInterval, end: number, morale?: number
   if (morale !== undefined) interval.endMorale = morale
 }
 
-function appendFacilityIntervals(facility: FacilityTrack, seg: ScheduleSegment, start: number, end: number) {
-  const isDorm = facility.roomType === 'dormitory'
-  for (const slot of facility.slots) {
+type FacilitySlot = { facility: FacilityTrack; slot: SlotTrack; work: Location; bed?: Location }
+
+function appendFacilityIntervals(slots: FacilitySlot[], index: number, seg: ScheduleSegment, start: number, end: number) {
+  for (const { facility, slot, work, bed } of slots) {
+    const isDorm = bed !== undefined
     const { slotKey, intervals } = slot
-    const opId = seg.occupants[slotKey] || (isDorm && seg.bedOccupants[slotKey]) || ''
-    const morale = opId ? seg.morale?.[opId] : undefined
+    const operator = work.index === index ? work.operator : bed?.index === index ? bed.operator : undefined
+    const opId = operator?.track.operatorId ?? ''
+    const morale = operator?.morale
     const status = intervalStatus(!!opId, isDorm, morale)
     const current = intervals[intervals.length - 1]
     if (current && current.operatorId === opId && current.status === status) {
@@ -136,8 +139,8 @@ function appendFacilityIntervals(facility: FacilityTrack, seg: ScheduleSegment, 
       end,
       duration: end - start,
       operatorId: opId,
-      operatorName: opId ? getOperatorName(opId) : '',
-      avatarUrl: opId ? getOperatorAvatarUrl(opId) : '',
+      operatorName: operator?.name ?? '',
+      avatarUrl: operator?.track.avatarUrl ?? '',
       roomId: facility.roomId,
       roomName: facility.roomName,
       roomType: facility.roomType,
@@ -152,15 +155,20 @@ function appendFacilityIntervals(facility: FacilityTrack, seg: ScheduleSegment, 
   }
 }
 
-type Location = Pick<TimelineInterval, 'slotKey' | 'roomId' | 'isDormitory' | 'roomType' | 'roomName'>
-type OperatorState = { track: OperatorTrack; location: Location | undefined }
+type Location = Pick<TimelineInterval, 'slotKey' | 'roomId' | 'isDormitory' | 'roomType' | 'roomName'> & {
+  index: number
+  operator: OperatorState | undefined
+}
+type OperatorState = { track: OperatorTrack; name: string; location: Location | undefined; morale: number | undefined }
 
 function appendOperatorInterval(
-  { track, location }: OperatorState, seg: ScheduleSegment, start: number, end: number,
+  state: OperatorState, seg: ScheduleSegment, start: number, end: number,
 ) {
+  const { track, location } = state
   const { operatorId, intervals } = track
   const roomId = location?.roomId ?? ''
   const morale = seg.morale?.[operatorId]
+  state.morale = morale
   const resting = location?.isDormitory || location?.roomType === 'dormitory'
   const status = intervalStatus(!!location?.slotKey, resting, morale)
   const current = intervals[intervals.length - 1]
@@ -200,10 +208,31 @@ function buildIntervals(
   const workSlots = new Map<string, Location>()
   const beds = new Map<string, Location>()
 
+  function ensureLocation(slots: Map<string, Location>, slotKey: string, isDormitory: boolean) {
+    let location = slots.get(slotKey)
+    if (!location) {
+      const roomId = slotKey.replace(/_\d+$/, '')
+      const roomType = resolveRoomType(roomId)
+      location = {
+        slotKey, roomId, roomType, roomName: getRoomDisplayName(roomId, roomType), isDormitory,
+        index: -1, operator: undefined,
+      }
+      slots.set(slotKey, location)
+    }
+    return location
+  }
+
+  const facilitySlots = facilities.flatMap(facility => facility.slots.map(slot => ({
+    facility, slot,
+    work: ensureLocation(workSlots, slot.slotKey, false),
+    bed: facility.roomType === 'dormitory' ? ensureLocation(beds, slot.slotKey, true) : undefined,
+  })))
+
   function register(operatorId: string, op?: SimulatedOperator): OperatorState {
+    const name = getOperatorName(operatorId)
     const track: OperatorTrack = {
       operatorId,
-      operatorName: op?.operatorName || getOperatorName(operatorId),
+      operatorName: op?.operatorName || name,
       avatarUrl: getOperatorAvatarUrl(operatorId),
       workHours: op ? op.workHours : 0,
       restHours: op ? op.restHours : 0,
@@ -212,7 +241,7 @@ function buildIntervals(
       workFraction: op ? op.workFraction : 0,
       intervals: [],
     }
-    const state = { track, location: undefined }
+    const state = { track, name, location: undefined, morale: undefined }
     states.set(operatorId, state)
     return state
   }
@@ -235,15 +264,13 @@ function buildIntervals(
           appendOperatorInterval(state, prev, start, end)
         }
       }
-      if (!valid || state.location) continue
-      let location = slots.get(slotKey)
-      if (!location) {
-        const roomId = slotKey.replace(/_\d+$/, '')
-        const roomType = resolveRoomType(roomId)
-        location = { slotKey, roomId, roomType, roomName: getRoomDisplayName(roomId, roomType), isDormitory }
-        slots.set(slotKey, location)
-      }
-      state.location = location
+      if (!valid) continue
+      // The operator track takes the first location. Every facility slot keeps
+      // its own occupant, including transient duplicates during arrangements.
+      const location = ensureLocation(slots, slotKey, isDormitory)
+      location.index = index
+      location.operator = state
+      state.location ??= location
     }
   }
 
@@ -257,11 +284,12 @@ function buildIntervals(
     locate(seg.occupants, false, index, valid)
     locate(seg.bedOccupants, true, index, valid)
     if (!valid) continue
-    for (const facility of facilities) appendFacilityIntervals(facility, seg, start, end)
     for (const state of states.values()) {
       appendOperatorInterval(state, seg, start, end)
       state.location = undefined
     }
+    // Facility tracks use the current sample, including missing morale values.
+    appendFacilityIntervals(facilitySlots, index, seg, start, end)
   }
   return Array.from(states.values(), state => state.track)
 }

@@ -699,6 +699,35 @@ export function nextRosterActionHours(s: RuntimeState, rates: RuntimeRates, prep
   if (fia) { const rate=deriv(fia);const t=(24-(s.morale[fia] ?? 24))/rate;if (rate>0 && t>MORALE_EPSILON) next=Math.min(next,t) }
   return next
 }
+/** Pass a cache only for a forward-moving native calendar. projectPublicState
+ * replaces its return map. Legacy schedulers and external clocks can edit it. */
+export function capRosterDeadlines(s: RuntimeState, cap: number, cache?: { snapshot?: RuntimeState['returnDeadlines']; at: number }): number {
+  let next = cap
+  const time = s.time
+  if (s.nextPlanningTime !== undefined) {
+    const dt = s.nextPlanningTime - time
+    if (dt > MORALE_EPSILON && dt < next) next = dt
+  }
+  if (s.nextFiammettaCheckTime !== undefined) {
+    const dt = s.nextFiammettaCheckTime - time
+    if (dt > MORALE_EPSILON && dt < next) next = dt
+  }
+  const deadlines = s.returnDeadlines
+  if (!deadlines) return next
+  if (cache?.snapshot === deadlines) {
+    const dt = cache.at - time
+    if (dt > MORALE_EPSILON) return dt < next ? dt : next
+  }
+  // Cache the absolute deadline even if the current step ends earlier.
+  let at = Infinity
+  for (const k in deadlines) {
+    const deadline = deadlines[k]!
+    if (deadline - time > MORALE_EPSILON && deadline < at) at = deadline
+  }
+  if (cache) { cache.snapshot = deadlines; cache.at = at }
+  const dt = at - time
+  return dt < next ? dt : next
+}
 export function nextRosterEventHours(s: RuntimeState, rates: RuntimeRates, includePlanning = true, preparedDerivatives?:Readonly<Record<string,number>>, cap = Infinity): number {
   if (includePlanning && s.config.mowerPolicy && !s.config.mowerSourcePlan) updateMowerReturnDeadlines(s, rates)
   let next = cap
@@ -707,22 +736,7 @@ export function nextRosterEventHours(s: RuntimeState, rates: RuntimeRates, inclu
       const action = nextRosterActionHours(s, rates, preparedDerivatives)
       if (action < next) next = action
     }
-    const time = s.time
-    if (s.nextPlanningTime !== undefined) {
-      const dt = s.nextPlanningTime - time
-      if (dt > MORALE_EPSILON && dt < next) next = dt
-    }
-    if (s.nextFiammettaCheckTime !== undefined) {
-      const dt = s.nextFiammettaCheckTime - time
-      if (dt > MORALE_EPSILON && dt < next) next = dt
-    }
-    const deadlines = s.returnDeadlines
-    if (deadlines) {
-      for (const k in deadlines) {
-        const dt = deadlines[k]! - time
-        if (dt > MORALE_EPSILON && dt < next) next = dt
-      }
-    }
+    next = capRosterDeadlines(s, next)
   }
   return nextRosterMoraleEventHours(s, rates, next, preparedDerivatives)
 }

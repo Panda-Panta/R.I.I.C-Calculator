@@ -46,7 +46,8 @@ self.onmessage = async (event: MessageEvent<CalculationWorkerRequest>) => {
     return
   }
   lastRequestId = requestId ?? 0
-  const sender = createCalculationResultSender(send)
+  // This worker retains exclusive ownership of the report until the last ACK.
+  const sender = createCalculationResultSender(send, { prepareNext: true })
   activeSender = sender
   try {
     send({ type: 'progress', progress: { label: '正在准备排班与干员数据…', fraction: 0 } })

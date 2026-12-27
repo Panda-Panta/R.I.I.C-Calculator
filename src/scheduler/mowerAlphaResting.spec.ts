@@ -168,3 +168,27 @@ describe('group standby morale does not drive shifts',()=>{
  })
 
 })
+
+describe('alpha ordinary rest eligibility',()=>{
+ it.each([
+  {customMoodLimit:false,mood:15.5,eligible:false},
+  {customMoodLimit:false,mood:15,eligible:true},
+  {customMoodLimit:true,mood:15.5,eligible:true},
+  {customMoodLimit:true,mood:15.500001,eligible:false},
+ ])('checks a group-specific fractional threshold $mood, custom=$customMoodLimit',({customMoodLimit,mood,eligible})=>{
+  const A=new MowerOperatorState({name:'A',room:'work',index:0,group:'g',replacement:['R'],operatorType:'high',restingPriority:'high',currentRoom:'work',currentIndex:0,mood,timeStampMicros:0,customMoodLimit})
+  const R=new MowerOperatorState({name:'R',mood:24,timeStampMicros:0})
+  const data=new MowerSchedulingData({alpha:true,operators:{A,R},plan:{work:['A'],dormitory_1:['Free']},dorms:[new MowerDormState(['dormitory_1',0])],nowMicros:0,policy:{restingThreshold:.35,groupRestingThresholds:{g:15.5/24}}})
+  const plan=mowerResting(data,new MowerTaskQueue())
+  expect(plan.work).toEqual(eligible?['R']:undefined)
+ })
+ it('rechecks the same operator after its estimate expires or is renewed',()=>{
+  const A=new MowerOperatorState({name:'A',room:'work',index:0,replacement:['R'],operatorType:'high',currentRoom:'work',currentIndex:0,mood:23,timeStampMicros:0})
+  const R=new MowerOperatorState({name:'R',mood:24,timeStampMicros:0})
+  const data=new MowerSchedulingData({alpha:true,operators:{A,R},plan:{work:['A'],dormitory_1:['Free']},dorms:[new MowerDormState(['dormitory_1',0])],nowMicros:3_600_000_001,dormMoodEstimates:new Map([['A',[1,1]]])})
+  const queue=new MowerTaskQueue()
+  expect(mowerResting(data,queue)).toEqual({})
+  data.dormMoodEstimates.set('A',[1,2])
+  expect(mowerResting(data,queue).work).toEqual(['R'])
+ })
+})

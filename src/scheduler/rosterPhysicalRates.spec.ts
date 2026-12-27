@@ -1,10 +1,32 @@
 import {describe,expect,it} from 'vitest'
-import {advanceRoster,createRosterRuntime,currentMoraleDerivatives,moraleDerivative,nextRosterEventHours} from './rosterRuntime'
-import {nextRosterMoraleEventHours} from './rosterMorale'
+import {advanceRoster,capRosterDeadlines,createRosterRuntime,currentMoraleDerivatives,MORALE_EPSILON,moraleDerivative,nextRosterEventHours} from './rosterRuntime'
+import {activeMoraleRatesCache,createActiveMoraleDerivatives,nextRosterMoraleEventHours} from './rosterMorale'
 
 const rates={workRate:()=>1,recoveryRate:()=>2}
 
 describe('physical morale boundaries and planner deadlines',()=>{
+ it('keeps only a future native return deadline and always checks the live planning and Fiammetta timers',()=>{
+  const state=createRosterRuntime({positions:[],beds:[],mowerSourcePlan:{}})
+  const cache={at:Infinity}
+  const returns={late:4,first:1,near:1+MORALE_EPSILON/2}
+  state.returnDeadlines=returns
+  expect(capRosterDeadlines(state,.25,cache)).toBe(.25)
+  state.time=.25
+  expect(capRosterDeadlines(state,10,cache)).toBe(.75)
+  state.nextPlanningTime=.75
+  expect(capRosterDeadlines(state,10,cache)).toBe(.5)
+  state.nextFiammettaCheckTime=.5
+  expect(capRosterDeadlines(state,10,cache)).toBe(.25)
+  state.time=1
+  expect(capRosterDeadlines(state,10,cache)).toBe(3)
+  state.returnDeadlines={earlier:1.125}
+  expect(capRosterDeadlines(state,10,cache)).toBe(.125)
+  state.returnDeadlines={}
+  expect(capRosterDeadlines(state,10,cache)).toBe(10)
+  state.returnDeadlines=returns
+  expect(capRosterDeadlines(state,10,cache)).toBe(3)
+ })
+
  it('keeps the earlier planning boundary while using prepared physical derivatives unchanged',()=>{
   const state=createRosterRuntime({positions:[{id:'work',roomId:'room_1_1',primary:'A',candidates:[]}],beds:[],initialMorale:{A:12}})
   state.nextPlanningTime=.25
@@ -88,4 +110,35 @@ describe('physical dorm residents across backup slot role changes',()=>{
   advanceRoster(state,1,boostedRates)
   expect(state.morale.Fia).toBe(22)
  })
+})
+
+it('refreshes zero and departed rates while a split interval still holds its original active order',()=>{
+ const state=createRosterRuntime({
+  positions:[{id:'a',roomId:'room_1_1',primary:'A',candidates:[]},{id:'b',roomId:'room_1_2',primary:'B',candidates:[]}],
+  beds:[{id:'bed',roomId:'dormitory_1',vip:true}],
+  initialMorale:{A:12,B:10,C:8,Fia:16},idleOperators:['C'],fiammetta:{operatorId:'Fia',orderedTargets:[]},
+ })
+ const scratch={byId:Object.create(null) as Record<string,number>,placed:[] as string[]}
+ state.bedOccupants.bed='C'
+ const first=createActiveMoraleDerivatives(state,{A:0,B:2},{C:3},undefined,true,scratch)
+ const pending=activeMoraleRatesCache.get(first)!
+ expect(first.A).toBe(0)
+ expect(pending.ids).toEqual(['C','B'])
+ // During a transfer the same resident can be visible at work and in bed.
+ state.bedOccupants.bed='Fia'
+ state.occupants.b='Fia'
+ const next=createActiveMoraleDerivatives(state,{A:1.5,Fia:4},{Fia:9},undefined,true,scratch)
+ expect(next.B).toBeUndefined()
+ expect(next.C).toBeUndefined()
+ expect(activeMoraleRatesCache.get(next)).toMatchObject({ids:['Fia','A'],rates:[2,-1.5]})
+ expect(pending).toMatchObject({ids:['C','B'],rates:[3,-2]})
+ advanceRoster(state,1,rates,next)
+ expect(state.morale).toMatchObject({A:10.5,B:10,C:8,Fia:18})
+})
+
+it('still rejects a non-finite derivative on an unchanged physical assignment',()=>{
+ const state=createRosterRuntime({positions:[{id:'work',roomId:'room_1_1',primary:'A',candidates:[]}],beds:[],initialMorale:{A:12}})
+ const scratch={byId:Object.create(null) as Record<string,number>,placed:[] as string[]}
+ createActiveMoraleDerivatives(state,{A:1},{},undefined,true,scratch)
+ expect(()=>createActiveMoraleDerivatives(state,{A:NaN},{},undefined,true,scratch)).toThrow('Non-finite morale rate: A')
 })

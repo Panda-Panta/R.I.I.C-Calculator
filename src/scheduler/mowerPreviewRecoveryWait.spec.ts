@@ -42,6 +42,25 @@ function fixture(explicitReturn=false,trigger?:string,precedingReturn=false){
  return {state,source,data,task,controller,bed}
 }
 describe('observed recovery behind an empty return preview',()=>{
+ it('clears temporary refresh rules when a preview is parked without prior rules',()=>{
+  const {source,task}=fixture()
+  const original=cloneMowerShiftTask(task)
+  task.plan={}
+  task.backupRefreshRules={A:{drained:true,trading:[false,[]]}}
+  expect(parkMowerPreviewRecovery(source,task,original,[task])).toBe(true)
+  expect(task.backupRefreshRules).toBeUndefined()
+  expect(task.plan).toEqual(original.plan)
+ })
+ it('keeps optional preview fields distinct from explicitly cleared values when cloning',()=>{
+  const task=new MowerTask()
+  for(const key of ['previewReturnVeto','backupRefreshRules'] as const){
+   expect(Object.prototype.hasOwnProperty.call(cloneMowerShiftTask(task),key)).toBe(false)
+   task[key]=undefined
+   const copy=cloneMowerShiftTask(task)
+   expect(Object.prototype.hasOwnProperty.call(copy,key)).toBe(true)
+   expect(copy[key]).toBeUndefined()
+  }
+ })
  it('parks the original return without a failure reservation, blocks duplicate returns and later completes it',()=>{
   const {state,source,data,task,controller}=fixture(),original=structuredClone(task.plan),time=task.timeMicros
   const evaluate=vi.spyOn(state.mowerShiftModel as Required<NonNullable<typeof state.mowerShiftModel>>,'select')

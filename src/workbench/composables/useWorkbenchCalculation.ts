@@ -24,6 +24,13 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
   const { simSettings, operatorInventory, isCalculating, isGeneratingRoster, calculationReport, calculationError, calculationStatus, simulationReport, timelineData } = session
   const calculationConfigOpen = ref(false)
   const calculationProgress = ref<CalculationProgress | null>(null)
+  // Keep each heartbeat observable. Repeated labels without activity need no toolbar update.
+  const calculationDisplayProgress = computed<CalculationProgress | null>(previous => {
+    const next = calculationProgress.value
+    if (previous && next && !previous.activity && !next.activity &&
+      previous.label === next.label && previous.fraction === next.fraction) return previous
+    return next
+  })
   const calculationElapsed = ref(0)
   const calculationSilence = ref<CalculationSilence | null>(null)
   const calculationBottleneckSummary = ref<CalculationBottleneckSummary | null>(null)
@@ -159,7 +166,8 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
         }
         if (inventory.enabled) {
           if (!inventory.valid) throw new Error('当前干员库配置无效，请修正或取消使用干员库配置。')
-          inventoryEntries = JSON.parse(JSON.stringify(toRaw(inventory.entries)))
+          // Parsing saved text creates fresh rows. Session rows need isolation before Jaye's override.
+          inventoryEntries = saved ? inventory.entries : JSON.parse(JSON.stringify(toRaw(inventory.entries)))
         }
       }
       if (simSettings.value.jayeElite0 && inventoryEntries) {
@@ -270,5 +278,5 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
     }
   }
 
-  return { calculationBottleneckSummary, calculationConfigOpen, calculationProgress, calculationTiming, calculationSilence, handleCalculate, handleConfirmCalculation, handleAbortCalculation }
+  return { calculationBottleneckSummary, calculationConfigOpen, calculationProgress, calculationDisplayProgress, calculationTiming, calculationSilence, handleCalculate, handleConfirmCalculation, handleAbortCalculation }
 }
