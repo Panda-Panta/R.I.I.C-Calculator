@@ -32,7 +32,8 @@ describe('Engine Protection & Calculation Equivalence', () => {
     // Hashes are normalized to LF.
     expect(fileSha256('engine/calculate.ts')).toBe('34739fc18ac6f96af10dda40d03e3b0fe92a698b8556dd4dfd905998ce345c4a')
     expect(fileSha256('engine/morale.ts')).toBe('4ece2100e5ed3de9a68eaaf77c96b7d35d63cf50cf55e37b7e3324a484ab69b1')
-    expect(fileSha256('engine/operatorRules.ts')).toBe('3e05e2259de584c8faed7f7689b866e2a0b3325d8d95a1a800ce22be40144d6f')
+    // 2026-12-27: Wild Mane's factory bonus requires Justice Knight's unlocked power plant skill.
+    expect(fileSha256('engine/operatorRules.ts')).toBe('de8d38b5fb5f4d661060f4ef47447702b04cc79943f7ee49968e6183baeda775')
   })
 
   it('produces deterministic baseline report for default configuration', () => {

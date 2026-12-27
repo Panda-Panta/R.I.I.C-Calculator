@@ -13,11 +13,11 @@ import { currentMoraleRates } from './morale'
 import { evaluateOperators } from './operatorRules'
 import { evaluateTradeOrderCapacity } from './orderCapacity'
 
-function config(provider: string, phase = 2) {
+function config(provider: string, phase = 2, level = 1) {
   const result = createDefaultConfig()
   result.rooms = []
   result.controlOperatorIds = []
-  result.operatorRecords = inventoryOperatorRecords(compileOperatorInventory([{ operator: provider, elitePhase: phase, level: 1 }]))
+  result.operatorRecords = inventoryOperatorRecords(compileOperatorInventory([{ operator: provider, elitePhase: phase, level }]))
   return result
 }
 function room(c: AppConfig, type: OutputRoom['type'], names: string[], roomId = 'target') {
@@ -210,6 +210,55 @@ it.each([0, 1, 2])('Hung E%s control recovery requires his unlocked second slot'
   expect(currentMoraleRates(c).rates[id('阿')]! - before).toBeCloseTo(phase === 2 ? .5 : 0, 10)
 })
 
+describe('Justice Knight supporting Wild Mane from a power plant', () => {
+  it.each([1, 29, 30])('uses the level %i skill list and keeps drone recovery', level => {
+    const c = config('正义骑士号', 0, level)
+    const target = room(c, 'manufacture', ['野鬃', '芬'])
+    const other = room(c, 'manufacture', ['砾'], 'other')
+    const before = evaluateOperators(target, c)
+    const otherBefore = evaluateOperators(other, c)
+    const power = room(c, 'power', ['正义骑士号'], 'power')
+    const after = evaluateOperators(target, c)
+    const extra = level === 30 ? 5 : 0
+    expect(after.efficiencyPercent - before.efficiencyPercent).toBe(extra)
+    expect(after.details.some(detail => detail.includes('正义骑士号'))).toBe(extra > 0)
+    expect(after.operatorContributions.find(op => op.operatorId === id('野鬃'))!.items
+      .filter(item => item.name.includes('正义骑士号')).map(item => item.value)).toEqual(extra ? [5] : [])
+    expect(evaluateOperators(other, c).efficiencyPercent).toBe(otherBefore.efficiencyPercent)
+    expect(contribution(c, power, '正义骑士号')).toBe(10)
+  })
+
+  it('does not duplicate support through Waai Fu or retain it when Wild Mane is exhausted', () => {
+    const c = config('正义骑士号', 0, 30)
+    c.controlOperatorIds = [id('薇薇安娜')]
+    const factory = room(c, 'manufacture', ['野鬃', '槐琥'])
+    const efficiency = () => evaluateOperators(factory, c).efficiencyPercent
+    const base = efficiency()
+    c.zeroMoraleOperatorIds = [id('野鬃')]
+    const exhausted = efficiency()
+    room(c, 'power', ['正义骑士号'], 'power')
+    expect(efficiency()).toBe(exhausted)
+    c.zeroMoraleOperatorIds = []
+    expect(efficiency()).toBe(base + 5)
+  })
+
+  it('keeps the default full skill, gated by location, morale and the provider skill', () => {
+    const c = config('野鬃', 0)
+    const target = room(c, 'manufacture', ['野鬃'])
+    const factory = () => evaluateOperators(target, c).efficiencyPercent
+    const base = factory()
+    const provider = room(c, 'trading', ['正义骑士号'], 'provider')
+    expect(factory()).toBe(base)
+    provider.type = 'power'
+    expect(factory()).toBe(base + 5)
+    c.zeroMoraleOperatorIds = [id('正义骑士号')]
+    expect(factory()).toBe(base)
+    c.zeroMoraleOperatorIds = []
+    removeSkill(c, '正义骑士号', 'power_prod_spd_P[000]')
+    expect(factory()).toBe(base)
+  })
+})
+
 function emptyWorkspace() {
   const ws = createDefaultWorkspace()
   for (const facility of Object.values(ws.mainPlan.facilities)) { facility.level = 0; facility.slots = [] }
@@ -218,6 +267,30 @@ function emptyWorkspace() {
 const slot = (name: string) => ({ occupant: { kind: 'operator' as const, operatorId: id(name) }, groupId: null, replacements: [] })
 
 describe.each(['mower-default', 'mower-alpha'] as const)('provider boundaries through %s simulation', schedulingModel => {
+  it.each([29, 30])('applies level %i Justice Knight only until exhaustion', level => {
+    const ws = emptyWorkspace()
+    const wild = id('野鬃'), knight = id('正义骑士号')
+    Object.assign(ws.mainPlan.facilities.room_1_1, { level: 3, type: 'manufacture', product: 'gold', slots: [slot('野鬃')] })
+    Object.assign(ws.mainPlan.facilities.room_3_3, { level: 3, type: 'power', slots: [slot('正义骑士号')] })
+    ws.mainPlan.conf.workaholic = [wild, knight]
+    const report = simulateSchedule(compileRosterSchedule(ws), {
+      schedulingModel, sampleHours: 9.4, recordSegments: true,
+      operatorInventory: [{ operator: '野鬃', elitePhase: 2, level: 80 }, { operator: '正义骑士号', elitePhase: 0, level }],
+      consumptionOverrides: { [wild]: 0, [knight]: 4 },
+      production: { outputMode: 'potential', droneTarget: 'none', seed: 42 },
+    })
+    expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
+    expect(report.operators.find(op => op.operatorId === knight)!.workHours).toBeCloseTo(6, 7)
+    // 9.4 h at 126% gives 11.844 hours of work. Six hours at +5 points
+    // adds 0.3 h at level 30, enough to finish a tenth 72-minute gold bar.
+    const bonus = level === 30 ? 5 : 0
+    expect(report.segments[0]!.efficiencyPercent.room_1_1).toBe(126 + bonus)
+    expect(report.segments[report.segments.length - 1]!.efficiencyPercent.room_1_1).toBe(126)
+    expect(report.rooms.find(r => r.roomId === 'room_1_1')!.efficiencyPercentHours)
+      .toBeCloseTo(126 * 9.4 + 6 * bonus, 6)
+    expect(report.production!.manufacturing[0]!.sampleCompletedItems).toBe(level === 30 ? 10 : 9)
+  })
+
   it('keeps control consumption unchanged when Chen works in reception', () => {
     const ws = emptyWorkspace()
     ws.mainPlan.facilities.central.level = 5

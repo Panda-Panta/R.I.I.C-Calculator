@@ -1,4 +1,4 @@
-import { operatorFor } from '../domain/operatorContext'
+import { hasOperatorSkill, operatorFor } from '../domain/operatorContext'
 import { temporalSkillBonus, type TimeContext } from './timeDependentSkills'
 import { evaluateHighestPhaseJaye } from './jayeRules'
 import { matchesRiicIdentity } from '../domain/riicIdentity'
@@ -249,6 +249,16 @@ function hasAutomationSkill(op: OperatorRecord): boolean {
 
 function activeInContext(id: string, config: AppConfig, activeOperatorIds?: Set<string>): boolean {
   return activeOperatorIds ? activeOperatorIds.has(id) : !config.zeroMoraleOperatorIds.includes(id)
+}
+
+/** The factory checks for Wild Mane. The provider also needs the unlocked power plant skill. */
+export function justiceKnightSupportsWildMane(config: AppConfig, activeOperatorIds?: Set<string>): boolean {
+  const id = 'char_4000_jnight'
+  if (!activeInContext(id, config, activeOperatorIds) || !hasOperatorSkill(config, id, 'power_prod_spd_P[000]')) return false
+  for (const room of config.rooms) {
+    if (room.type === 'power' && room.operatorIds.includes(id)) return true
+  }
+  return false
 }
 
 function roomClassCounts(operators: readonly OperatorRecord[]): SkillClassCounts {
@@ -585,26 +595,11 @@ function controlGlobalBonus(
         break
       }
     }
-    if (wildMane !== undefined) {
-      let justiceKnightActive = false
-      const rooms = config.rooms
-      for (let i = 0; i < rooms.length; i++) {
-        const item = rooms[i]!
-        if (
-          item.type === 'power' &&
-          item.operatorIds.includes('char_4000_jnight') &&
-          activeInContext('char_4000_jnight', config, activeOperatorIds)
-        ) {
-          justiceKnightActive = true
-          break
-        }
-      }
-      if (justiceKnightActive) {
-        bonus += 5
-        if (includeDetails) {
-          details.push('正义骑士号·“滴滴，启动！”：野鬃 +5%')
-          pushOpBonus(wildMane.charId, { name: '正义骑士号·“滴滴，启动！”', value: 5, detail: '野鬃 +5%' })
-        }
+    if (wildMane && justiceKnightSupportsWildMane(config, activeOperatorIds)) {
+      bonus += 5
+      if (includeDetails) {
+        details.push('正义骑士号·“滴滴，启动！”：野鬃 +5%')
+        pushOpBonus(wildMane.charId, { name: '正义骑士号·“滴滴，启动！”', value: 5, detail: '野鬃 +5%' })
       }
     }
 
