@@ -13,12 +13,12 @@ function report(extra: Record<string, unknown> = {}): CalculationResultPayload {
 }
 const large = () => report({ segments: Array.from({ length: 20 }, (_, index) => ({ index, text: '完整报告中文\u0000😀'.repeat(90) })) })
 
-async function capture(payload: CalculationResultPayload, maxChunkBytes = 4096) {
+async function capture(payload: CalculationResultPayload, maxChunkBytes = 4096, prepareNext = false) {
   const messages: CalculationResultMessage[] = []
   const sender = createCalculationResultSender(message => {
     messages.push(structuredClone(message))
     if (message.type === 'result-chunk') queueMicrotask(() => sender.acknowledge(message.sequence))
-  }, { maxChunkBytes })
+  }, { maxChunkBytes, prepareNext })
   await sender.sendResult(payload)
   return messages
 }
@@ -250,4 +250,150 @@ it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed']
     return
   }
   throw new Error('Expected a packed segment run')
+})
+
+it('prepares worker batches without posting a second one before acknowledgement', async () => {
+  const payload = large()
+  const expected = await capture(payload)
+  const messages: CalculationResultMessage[] = []
+  const sender = createCalculationResultSender(message => messages.push(structuredClone(message)), {
+    maxChunkBytes: 4096, prepareNext: true,
+  })
+  const pending = sender.sendResult(payload)
+  for (const chunk of expected) {
+    if (chunk.type !== 'result-chunk') continue
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(messages).toHaveLength(chunk.sequence + 2)
+    expect(messages[messages.length - 1]).toStrictEqual(chunk)
+    sender.acknowledge(chunk.sequence)
+  }
+  await pending
+  expect(messages).toStrictEqual(expected)
+})
+
+it('keeps worker-owned numeric columns and changed slot maps lossless across batches', async () => {
+  const { payload, segments } = segmentReport()
+  const values = [1, -0, -0, 0, Number.MIN_VALUE, NaN, NaN, Infinity, -Infinity, 1]
+  for (const [i, row] of segments.entries()) {
+    const n = values[i % values.length]!
+    Object.assign(row, {
+      occupants: i < 83 ? { a: '甲', b: '乙' } : { b: '乙', a: '甲' },
+      bedOccupants: i < 107 ? { 床: '甲' } : i < 256 ? {} : { 床: '乙' },
+      morale: { ['__proto__']: n, 甲: n, 乙: 24 },
+      efficiencyPercent: { facility: n },
+    })
+  }
+  // An unrecognised scalar must retain its type on the generic path.
+  Object.assign(segments[145]!.morale, { 甲: null })
+  const expected = await capture(payload, 8192)
+  const actual = await capture(payload, 8192, true)
+  expect(actual).toStrictEqual(expected)
+  const receiver = createCalculationResultReceiver()
+  let completed: CalculationResultPayload | undefined
+  for (const message of actual) completed = receiver.accept(message).complete ?? completed
+  expect(completed).toStrictEqual(payload)
+  const restored = completed!.result.simulationReport!.segments
+  expect(Object.keys(restored[83]!.occupants)).toEqual(['b', 'a'])
+  expect(Object.is(restored[2]!.morale['__proto__'], -0)).toBe(true)
+  expect(Object.is(restored[3]!.morale['__proto__'], 0)).toBe(true)
+  expect(restored[145]!.morale['甲']).toBeNull()
+  for (const field of ['occupants', 'bedOccupants', 'morale', 'efficiencyPercent'] as const) {
+    expect(new Set(restored.map(row => row[field])).size).toBe(segments.length)
+  }
+})
+
+it('does not publish a prepared batch if its predecessor is rejected', async () => {
+  const chunks: number[] = []
+  const sender = createCalculationResultSender(message => {
+    if (message.type === 'result-chunk') chunks.push(message.sequence)
+  }, { maxChunkBytes: 4096, prepareNext: true })
+  const pending = sender.sendResult(large())
+  expect(chunks).toEqual([0])
+  expect(() => sender.acknowledge(2)).toThrow(/确认序号不连续/)
+  await expect(pending).rejects.toThrow(/确认序号不连续/)
+  expect(chunks).toEqual([0])
+})
+
+it('keeps the await boundary for callers using the default sender', async () => {
+  const chunks: number[] = []
+  const sender = createCalculationResultSender(message => {
+    if (message.type === 'result-chunk') chunks.push(message.sequence)
+  }, { maxChunkBytes: 4096 })
+  const pending = sender.sendResult(large())
+  sender.acknowledge(0)
+  await Promise.resolve()
+  expect(chunks).toEqual([0])
+  await Promise.resolve()
+  expect(chunks).toEqual([0, 1])
+  expect(() => sender.acknowledge(99)).toThrow(/确认序号不连续/)
+  await expect(pending).rejects.toThrow(/确认序号不连续/)
+})
+
+it.each([false, true])('rejects a final ACK repeated between awaits (prepareNext=%s)', async prepareNext => {
+  const payload = report({ text: 'x'.repeat(2000) })
+  const chunks = (await capture(payload)).filter(m => m.type === 'result-chunk').length
+  const posted: string[] = []
+  const sender = createCalculationResultSender(message => {
+    posted.push(message.type)
+    if (message.type !== 'result-chunk') return
+    queueMicrotask(() => {
+      sender.acknowledge(message.sequence)
+      if (message.sequence === chunks - 1) queueMicrotask(() => {
+        expect(() => sender.acknowledge(message.sequence)).toThrow('确认序号不连续')
+      })
+    })
+  }, { maxChunkBytes: 4096, prepareNext })
+  await expect(sender.sendResult(payload)).rejects.toThrow('确认序号不连续')
+  expect(posted).not.toContain('result-end')
+})
+
+it('defers subsequent reads for ordinary callers until after their acknowledgement callback', async () => {
+  const payload = large()
+  const reads: number[] = []
+  let value = 0
+  let awaitingAck = false
+  Object.defineProperty(payload.timelineData!, 'totalHours', {
+    enumerable: true,
+    get() {
+      expect(awaitingAck).toBe(false)
+      reads.push(value)
+      return value
+    },
+  })
+  const receiver = createCalculationResultReceiver()
+  let completed: CalculationResultPayload | undefined
+  const sender = createCalculationResultSender(message => {
+    const received = receiver.accept(structuredClone(message))
+    if (received.complete) completed = received.complete
+    if (message.type !== 'result-chunk') return
+    awaitingAck = true
+    queueMicrotask(() => {
+      sender.acknowledge(message.sequence)
+      queueMicrotask(() => { awaitingAck = false; value = 72 })
+    })
+  }, { maxChunkBytes: 4096 })
+  await sender.sendResult(payload)
+  expect(completed!.timelineData!.totalHours).toBe(72)
+  expect(new Set(reads)).toEqual(new Set([72]))
+})
+
+it('waits for the current ACK before reporting a future encoding error', async () => {
+  const payload = report({ ...large().result.validation, ['超长未知键'.repeat(2000)]: true })
+  const posted: string[] = []
+  let checked = 0
+  const sender = createCalculationResultSender(message => {
+    posted.push(message.type)
+    if (message.type === 'result-chunk') {
+      const sequence = message.sequence
+      setTimeout(() => {
+        checked++
+        sender.acknowledge(sequence)
+      }, 0)
+    }
+  }, { maxChunkBytes: 4096, prepareNext: true })
+  await expect(sender.sendResult(payload)).rejects.toThrow('字段超过分块预算')
+  expect(checked).toBeGreaterThan(1)
+  expect(posted.filter(t => t === 'result-chunk')).toHaveLength(checked)
+  expect(posted).not.toContain('result-end')
 })

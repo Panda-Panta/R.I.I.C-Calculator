@@ -89,6 +89,29 @@ describe('timelineModel', () => {
     ])
   })
 
+  it('tracks every occupied slot while preserving operator priority and clearing stale beds and morale', () => {
+    const report = emptyReport()
+    report.inputs.schedule.rooms = []
+    report.rooms.push({ ...report.rooms[0]!, roomId: 'dorm_1', roomType: 'dormitory' })
+    report.segments = [
+      { start: 0, end: 1, occupants: { room_1_1_0: 'A', dorm_1_0: 'A' }, bedOccupants: { dorm_1_0: 'B' }, morale: { A: 0, B: 7 }, efficiencyPercent: {} },
+      { start: 1, end: 2, occupants: {}, bedOccupants: { dorm_1_0: 'B' }, morale: {}, efficiencyPercent: {} },
+      { start: 2, end: 3, occupants: { room_1_1_0: 'A' }, bedOccupants: {}, morale: {}, efficiencyPercent: {} },
+    ]
+    const data = buildTimelineData(report)
+    const dorm = data.facilityTracks.find(t => t.roomId === 'dorm_1')!.slots[0]!.intervals
+    expect(dorm).toMatchObject([
+      { operatorId: 'A', status: 'resting', startMorale: 0 },
+      { operatorId: 'B', status: 'resting', startMorale: undefined },
+      { operatorId: '', status: 'idle', startMorale: undefined },
+    ])
+    const work = data.facilityTracks.find(t => t.roomId === 'room_1_1')!.slots[0]!.intervals
+    expect(work.map(i => i.status)).toEqual(['exhausted', 'idle', 'working'])
+    const a = data.operatorTracks.find(t => t.operatorId === 'A')!
+    expect(a.intervals.map(i => i.status)).toEqual(['exhausted', 'idle', 'working'])
+    expect(a.intervals[2]!.startMorale).toBeUndefined()
+  })
+
   it('infers dormant and late slots and preserves idle morale before an unlisted operator appears', () => {
     const report = emptyReport()
     report.inputs.schedule.rooms = []

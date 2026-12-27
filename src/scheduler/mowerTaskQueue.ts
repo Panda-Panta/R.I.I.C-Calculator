@@ -47,7 +47,8 @@ export class MowerTask {
  initialStaffing=false
  correctionSkipDorm=false
  get retainsExecution():boolean{return !!this.executionFailure||this.executionRetained}
- previewReturnVeto?:{conditions:number[];names:string[]}
+ // The preview clears transient fields with delete. Leave them absent until needed.
+ declare previewReturnVeto?:{conditions:number[];names:string[]}
  groupShiftTransitions:Record<string,boolean>={}
  /** Explicit group arrangement targets remain until every real position is confirmed. */
  groupShiftExpected:Record<string,string>={}
@@ -69,7 +70,7 @@ export class MowerTask {
  declare backupGroupRequest?:MowerBackupGroupRequest
  declare waitingForcedRest?:string[]
  /** Old rules remain available only while this physical backup arrangement is unfinished. */
- backupRefreshRules?:Record<string,MowerBackupRefreshRule>
+ declare backupRefreshRules?:Record<string,MowerBackupRefreshRule>
  backupExplicitSlots:Set<string>=new Set()
  backupGroup?:BackupGroupState;backupShiftIntent?:MowerTaskPlan;backupShiftConditions?:boolean[];dormFillPlan:MowerTaskPlan={};simpleDormFill=false;arrangementRetryDueMicros?:number
  dormRecoveryRestore:string[]=[]
@@ -163,20 +164,17 @@ export class MowerTaskQueue {
  /** plan_metadata rebuilds these types; active arrangements and experimental locks retain identity. */
  removeDerived(experimental=false):void {
   const tasks=this.tasks,len=tasks.length
-  let keepCount=0
+  // Allocate only on the first removal. Prior readers keep the original array.
+  let kept:MowerTask[]|undefined
   for(let i=0;i<len;i++){
    const t=tasks[i]!
-   if(t.backupGroupRequest||t.retainsExecution||t.backupShiftActive||hasOwnKeys(t.groupShiftExpected)||(t.type!==MOWER_TASK_TYPES.SHIFT_ON&&t.type!==MOWER_TASK_TYPES.RELEASE_DORM)||(experimental&&t.productShiftLocked))keepCount++
+   if(t.backupGroupRequest||t.retainsExecution||t.backupShiftActive||hasOwnKeys(t.groupShiftExpected)||(t.type!==MOWER_TASK_TYPES.SHIFT_ON&&t.type!==MOWER_TASK_TYPES.RELEASE_DORM)||(experimental&&t.productShiftLocked)){
+    kept?.push(t)
+   }else{
+    kept??=tasks.slice(0,i)
+   }
   }
-  if(keepCount===len)return
-  if(keepCount===0){this.tasks=[];return}
-  const kept=new Array<MowerTask>(keepCount)
-  let w=0
-  for(let i=0;i<len;i++){
-   const t=tasks[i]!
-   if(t.backupGroupRequest||t.retainsExecution||t.backupShiftActive||hasOwnKeys(t.groupShiftExpected)||(t.type!==MOWER_TASK_TYPES.SHIFT_ON&&t.type!==MOWER_TASK_TYPES.RELEASE_DORM)||(experimental&&t.productShiftLocked))kept[w++]=t
-  }
-  this.tasks=kept
+  if(kept)this.tasks=kept
  }
  /** Default handle_error branch: any queued task strictly inside 2.5h suppresses a fallback. */
  ensureFallback(now:number,options:{adjustForRunOrders?:boolean}={}):MowerTask|undefined {

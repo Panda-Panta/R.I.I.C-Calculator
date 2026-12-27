@@ -99,6 +99,8 @@ export function createActiveMoraleDerivatives(
   recovery: Readonly<Record<string, number>>,
   moraleKeys?: readonly string[],
   skipUnsnappedScan = false,
+  // A simulation may own a lookup table valid only until the next fill.
+  scratch?: { byId: Record<string, number>; placed: string[] },
 ): Record<string, number> {
   const positions = s.config.positions
   const bedsList = s.config.beds
@@ -106,7 +108,14 @@ export function createActiveMoraleDerivatives(
   const bedOccupants = s.bedOccupants
   const fiaId = s.config.fiammetta?.operatorId
   const morale = s.morale
-  const derivatives: Record<string, number> = Object.create(null)
+  const derivatives: Record<string, number> = scratch?.byId ?? Object.create(null)
+  if (scratch) {
+    // Clear every previous placement, including zero-rate workers, without
+    // deleting dictionary slots. A split interval can still own the old IDs.
+    const slots: Partial<Record<string, number>> = scratch.byId
+    for (let i = 0; i < scratch.placed.length; i++) slots[scratch.placed[i]!] = undefined
+    scratch.placed.length = 0
+  }
   const activeIds: string[] = []
   const activeRates: number[] = []
   const unsnappedZeroIds: string[] = []
@@ -122,6 +131,7 @@ export function createActiveMoraleDerivatives(
       continue
     }
     const rate = id === fiaId ? 2 : (recovery[id] ?? 0)
+    scratch?.placed.push(id)
     if (rate !== 0) {
       if (!Number.isFinite(rate)) {
         if (hasMissingSeen) seenOperatorsScratch.clear()
@@ -148,6 +158,7 @@ export function createActiveMoraleDerivatives(
       continue
     }
     const rate = p.dormitory ? (id === fiaId ? 2 : (recovery[id] ?? 0)) : -(work[id] ?? 0)
+    scratch?.placed.push(id)
     if (rate !== 0) {
       if (!Number.isFinite(rate)) {
         if (hasMissingSeen) seenOperatorsScratch.clear()

@@ -171,3 +171,58 @@ it.each(['automatic','confirmed'] as const)('transfers %s single recovery after 
   expect(after!.indigo).toBeCloseTo(4,7)
   expect(after!.fang).toBeCloseTo(4.75,7)
 })
+
+function recoveryWorkspace(names:string[]){
+  const workspace=createDefaultWorkspace()
+  for(const room of Object.values(workspace.mainPlan.facilities)){room.level=0;room.slots=[]}
+  const dorm=workspace.mainPlan.facilities.dormitory_1
+  dorm.level=5
+  dorm.slots=names.map(operatorId=>({occupant:{kind:'operator' as const,operatorId},groupId:null,replacements:[]}))
+  return workspace
+}
+
+it.each(['mower-default','mower-alpha'] as const)('refreshes %s Lumen recovery on power exhaustion while keeping the selected recipient',schedulingModel=>{
+  const workspace=recoveryWorkspace(['流明','闪灵','芬','香草'])
+  const power=workspace.mainPlan.facilities.room_1_3
+  power.level=3
+  power.slots=[{occupant:{kind:'operator',operatorId:'承曦格雷伊'},groupId:null,replacements:[]}]
+  workspace.mainPlan.conf.workaholic=['承曦格雷伊']
+  const greyy=id('承曦格雷伊'),fang=id('芬'),vanilla=id('香草')
+  const schedule=compileRosterSchedule(workspace,{operatorMorale:{[greyy]:.5,[fang]:5,[vanilla]:5.1}})
+  const report=simulateSchedule(schedule,{schedulingModel,sampleHours:1,maxStepHours:.25,recordSegments:true,consumptionOverrides:{[greyy]:1}})
+  expect(report.success).toBe(true)
+  const exhausted=report.segments.find(segment=>segment.morale[greyy]===0)!
+  expect(exhausted.start).toBeCloseTo(.5,8)
+  expect(exhausted.morale[fang]).toBeCloseTo(7.5,8)
+  expect(exhausted.morale[vanilla]).toBeCloseTo(7.225,8)
+  // One physical plant remains. Fang keeps Shining's bonus despite passing Vanilla.
+  const recovery=.5*4.25+.5*4.2
+  expect(report.operators.find(op=>op.operatorId===fang)!.finalMorale).toBeCloseTo(5+recovery+.75,8)
+  expect(report.operators.find(op=>op.operatorId===vanilla)!.finalMorale).toBeCloseTo(5.1+recovery,8)
+})
+
+it.each(['闪灵','芬','香草'])('rechecks the automatic target when %s leaves and reenters the same observed bed',name=>{
+  const workspace=recoveryWorkspace(['闪灵','芬','香草'])
+  const fang=id('芬'),vanilla=id('香草')
+  const schedule=compileRosterSchedule(workspace,{operatorMorale:{[fang]:5,[vanilla]:5.1}})
+  const observed=vi.spyOn(recovery,'mowerConfirmedRecoveryTargets')
+  let reentry=0
+  const report=simulateSchedule(schedule,{schedulingModel:'mower-alpha',sampleHours:1,maxStepHours:.25},({elapsedHours})=>{
+    if(reentry||elapsedHours<.25)return
+    // Reproduce an intermediate Mower observation. Physical IDs and final
+    // coordinates stay identical. The recovery notification rechecks the position version.
+    const data=observed.mock.calls[observed.mock.calls.length - 1]![0]
+    const op=data.operators[id(name)]!,index=op.currentIndex
+    expect(index).toBeGreaterThanOrEqual(0)
+    op.currentIndex=-1
+    op.currentIndex=index
+    data.recoveryOrderVersion++
+    reentry=elapsedHours
+  })
+  expect(report.success).toBe(true)
+  expect(reentry).toBeGreaterThan(0)
+  expect(reentry).toBeLessThan(1)
+  const fangHours=name==='香草'?1:reentry
+  expect(report.operators.find(op=>op.operatorId===fang)!.finalMorale).toBeCloseTo(5+4+.75*fangHours,8)
+  expect(report.operators.find(op=>op.operatorId===vanilla)!.finalMorale).toBeCloseTo(5.1+4+.75*(1-fangHours),8)
+})

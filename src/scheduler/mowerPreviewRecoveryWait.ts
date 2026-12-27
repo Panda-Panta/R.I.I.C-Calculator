@@ -60,6 +60,8 @@ export function parkMowerPreviewRecovery(source:RecoveryWaitState,task:MowerTask
  const veto=task.previewReturnVeto
  if(!recovering.length&&!veto?.conditions.length)return false
  const reason=recovering.length?'recovery':'backup-veto'
+ // A private preview may have attached refresh rules not present at entry.
+ if(!Object.prototype.hasOwnProperty.call(original,'backupRefreshRules'))delete task.backupRefreshRules
  Object.assign(task,original);delete task.previewReturnVeto
  source.queue.tasks=pending.filter(candidate=>candidate!==task)
  const deadlines:Record<string,number>={}

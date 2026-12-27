@@ -26,11 +26,14 @@ function plain(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null
 }
 
-function sameKeys(value: object, keys: string[]): boolean {
-  const actual = Object.keys(value)
-  if (actual.length !== keys.length) return false
-  for (let i = 0; i < keys.length; i++) if (actual[i] !== keys[i]) return false
+function sameOrder(actual: string[], expected: string[]): boolean {
+  if (actual.length !== expected.length) return false
+  for (let i = 0; i < expected.length; i++) if (actual[i] !== expected[i]) return false
   return true
+}
+
+function sameKeys(value: object, keys: string[]): boolean {
+  return sameOrder(Object.keys(value), keys)
 }
 
 function canonical(row: ScheduleSegment): boolean {
@@ -47,35 +50,60 @@ function layout(row: ScheduleSegment) {
   return { work, beds, morale, efficiencies, width: 2 + morale.length + efficiencies.length }
 }
 
-function sameSlots(a: Slots, b: Slots, keys: string[]): boolean {
+function sameSlots(a: Slots, b: Slots, keys: string[], priorValues?: string[]): boolean {
   if (!sameKeys(b, keys)) return false
-  for (const k of keys) if (a[k] !== b[k]) return false
+  if (priorValues) return priorValues.length === keys.length && sameOrder(Object.values(b), priorValues)
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    if (a[key] !== b[key]) return false
+  }
+  return true
+}
+
+// For private worker data, Object.values follows the key order checked by
+// packSegmentRun. Ordinary callers can have accessors and keep per-key reads.
+function writeColumns(target: Float64Array, at: number, source: Record<string, number>, count: number): boolean {
+  const columns = Object.values(source)
+  if (columns.length !== count) return false
+  for (let i = 0; i < count; i++) {
+    const value = columns[i]
+    if (typeof value !== 'number') return false
+    target[at + i] = value
+  }
   return true
 }
 
 /** Fall back to the general transport for singletons, sparse or extended data. */
-export function packSegmentRun(rows: ScheduleSegment[], index: number, budget: number, changeCost: (offset: number, slots: Slots, budget: number) => number): SegmentRun | undefined {
+export function packSegmentRun(
+  rows: ScheduleSegment[], index: number, budget: number,
+  changeCost: (offset: number, slots: Slots, budget: number) => number,
+  workerOwned = false,
+): SegmentRun | undefined {
   const first = rows[index]!
   const keys = layout(first)
   if (!keys) return
   const { morale, efficiencies, width } = keys
   const work: SlotChanges = {}, beds: SlotChanges = {}
+  let workValues = workerOwned ? Object.values(first.occupants) : undefined
+  let bedValues = workerOwned ? Object.values(first.bedOccupants) : undefined
   const limit = Math.min(rows.length, index + maxRows)
   let end = index + 1
   while (end < limit) {
     const row = rows[end]!, last = rows[end - 1]!
     budget -= width * Float64Array.BYTES_PER_ELEMENT
     if (budget < 0 || !canonical(row) || !sameKeys(row.morale, morale) || !sameKeys(row.efficiencyPercent, efficiencies)) break
-    const workChanged = !sameSlots(last.occupants, row.occupants, keys.work)
-    const bedsChanged = !sameSlots(last.bedOccupants, row.bedOccupants, keys.beds)
+    const workChanged = !sameSlots(last.occupants, row.occupants, keys.work, workValues)
+    const bedsChanged = !sameSlots(last.bedOccupants, row.bedOccupants, keys.beds, bedValues)
     if (workChanged) {
       keys.work = Object.keys(row.occupants)
       if (!keys.work.every(k => typeof row.occupants[k] === 'string')) break
+      if (workerOwned) workValues = Object.values(row.occupants)
       budget -= changeCost(end - index, row.occupants, budget)
     }
     if (bedsChanged) {
       keys.beds = Object.keys(row.bedOccupants)
       if (!keys.beds.every(k => typeof row.bedOccupants[k] === 'string')) break
+      if (workerOwned) bedValues = Object.values(row.bedOccupants)
       budget -= changeCost(end - index, row.bedOccupants, budget)
     }
     if (budget < 0) break
@@ -90,6 +118,13 @@ export function packSegmentRun(rows: ScheduleSegment[], index: number, budget: n
     const row = rows[i]!
     values[at++] = row.start
     values[at++] = row.end
+    if (workerOwned) {
+      if (!writeColumns(values, at, row.morale, morale.length)) return
+      at += morale.length
+      if (!writeColumns(values, at, row.efficiencyPercent, efficiencies.length)) return
+      at += efficiencies.length
+      continue
+    }
     for (const k of morale) {
       const v = row.morale[k]
       if (typeof v !== 'number') return
@@ -114,6 +149,18 @@ function validChanges(changes: SlotChanges, count: number): boolean {
   return true
 }
 
+// Every packed row has the same ordered numeric keys. Start with a fresh
+// spread of the previous snapshot and only assign columns that changed.
+// The first numeric row has no predecessor in the buffer, so write it in full.
+function restoreColumns(previous: Record<string, number>, keys: string[], values: Float64Array, at: number, width: number) {
+  const next = { ...previous }
+  for (let i = 0; i < keys.length; i++, at++) {
+    const value = values[at]!
+    if (at < width || !Object.is(value, values[at - width])) next[keys[i]!] = value
+  }
+  return next
+}
+
 /** Recreate independent snapshots, including -0, NaN and all time boundaries. */
 export function appendSegmentRun(rows: unknown[], next: number, run: SegmentRun): void {
   const { index, count, values, first } = run
@@ -123,6 +170,7 @@ export function appendSegmentRun(rows: unknown[], next: number, run: SegmentRun)
     || values.byteLength !== (count - 1) * keys.width * Float64Array.BYTES_PER_ELEMENT) throw badRun()
   if (!validChanges(run.work, count) || !validChanges(run.beds, count)) throw badRun()
   let work = first.occupants, beds = first.bedOccupants
+  let morale = first.morale, efficiencyPercent = first.efficiencyPercent
   const numbers = new Float64Array(values)
   let at = 0
   for (let i = 0; i < count; i++) {
@@ -134,9 +182,10 @@ export function appendSegmentRun(rows: unknown[], next: number, run: SegmentRun)
     if (Object.prototype.hasOwnProperty.call(run.work, i)) work = run.work[i]!
     if (Object.prototype.hasOwnProperty.call(run.beds, i)) beds = run.beds[i]!
     const start = numbers[at++]!, end = numbers[at++]!
-    const morale = { ...first.morale }, efficiencyPercent = { ...first.efficiencyPercent }
-    for (const k of keys.morale) morale[k] = numbers[at++]!
-    for (const k of keys.efficiencies) efficiencyPercent[k] = numbers[at++]!
+    morale = restoreColumns(morale, keys.morale, numbers, at, keys.width)
+    at += keys.morale.length
+    efficiencyPercent = restoreColumns(efficiencyPercent, keys.efficiencies, numbers, at, keys.width)
+    at += keys.efficiencies.length
     rows[index + i] = { start, end, occupants: { ...work }, bedOccupants: { ...beds }, morale, efficiencyPercent }
   }
 }

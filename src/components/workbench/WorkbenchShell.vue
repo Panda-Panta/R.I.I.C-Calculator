@@ -80,7 +80,7 @@ const validationResult = computed<ValidationResult>(() => {
 })
 
 const { smartRosterConfigModalOpen, generationProgress, hasVerifiedIncumbent, handleAutoGenerate, handleConfirmSmartRosterConfig, handleAbortAutoGenerate } = useSmartRosterGeneration(store, session)
-const { calculationBottleneckSummary, calculationConfigOpen, calculationProgress, calculationTiming, calculationSilence, handleCalculate, handleConfirmCalculation, handleAbortCalculation } = useWorkbenchCalculation(store, session, validationResult)
+const { calculationBottleneckSummary, calculationConfigOpen, calculationDisplayProgress, calculationTiming, calculationSilence, handleCalculate, handleConfirmCalculation, handleAbortCalculation } = useWorkbenchCalculation(store, session, validationResult)
 const { handleInventoryChange, handleInventoryImported } = useWorkbenchPersistence(store, session)
 
 // Focus FacilityEditor when room selection changes
@@ -323,7 +323,7 @@ defineExpose({
           :generation-progress="generationProgress"
           :has-verified-incumbent="hasVerifiedIncumbent"
           :is-calculating="isCalculating"
-          :calculation-progress="calculationProgress"
+          :calculation-progress="calculationDisplayProgress"
           :calculation-timing="calculationTiming"
           :calculation-silence="calculationSilence"
           @abort-calculation="handleAbortCalculation"

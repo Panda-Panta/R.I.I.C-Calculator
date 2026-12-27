@@ -130,6 +130,25 @@ it('sends fresh chunk streams on consecutive requests and ignores ACKs from the 
   }
 })
 
+it('discards a prepared batch after a bad ACK and isolates the next request', async () => {
+  bridge.mockReturnValueOnce({ success: true, report: { text: '测'.repeat(200_000) } })
+  bridge.mockReturnValueOnce({ success: true, report: {} })
+  const posted: CalculationWorkerMessage[] = []
+  worker.postMessage.mockImplementation((message: CalculationWorkerMessage) => {
+    if (message.type !== 'progress') posted.push(message)
+    if (message.type === 'result-chunk') queueMicrotask(() => {
+      void worker.onmessage!({ data: { type: 'result-ack', requestId: 1, sequence: 9 } } as MessageEvent)
+    })
+  })
+  const request = (requestId: number) => worker.onmessage!({ data: { requestId, workspace: {}, options: {} } } as MessageEvent)
+  await request(1)
+  await request(2)
+  expect(posted.map(m => [m.requestId, m.type])).toEqual([
+    [1, 'result-start'], [1, 'result-chunk'], [1, 'error'], [2, 'complete'],
+  ])
+  expect(posted[2]).toMatchObject({ error: expect.stringContaining('确认序号不连续') })
+})
+
 it('rejects overlapping requests and duplicate IDs without running the bridge again', async () => {
   bridge.mockReturnValue({ success: true, report: {} })
   const request = (requestId: number) => worker.onmessage!({ data: { requestId, workspace: {}, options: {} } } as MessageEvent)

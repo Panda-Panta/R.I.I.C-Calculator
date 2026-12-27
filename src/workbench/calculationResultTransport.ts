@@ -32,24 +32,31 @@ const MAX_DEPTH = 128
 const failure = (detail: string) => new Error(`产出计算报告传输失败：${detail}`)
 const own = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key)
 
-/** Stop as soon as a subtree exceeds the budget; never stringify the complete report. */
-function dataCost(value: unknown, budget: number, ancestors = new Set<object>(), depth = 0): number {
+function scalarCost(value: unknown): number {
   if (typeof value === 'string') return 16 + value.length * 6
   if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') return 16
   if (typeof value === 'bigint') return 16 + String(value).length * 2
-  if (typeof value !== 'object') throw failure('报告包含不能传输的值')
-  if (depth > MAX_DEPTH || ancestors.has(value)) throw failure('报告层级过深或包含循环引用')
+  throw failure('报告包含不能传输的值')
+}
+
+/** Stop at the first over-budget subtree. Only containers need ancestor checks. */
+function dataCost(value: unknown, budget: number, ancestors: object[] = []): number {
+  if (value === null || typeof value !== 'object') return scalarCost(value)
+  if (ancestors.length > MAX_DEPTH || ancestors.includes(value)) throw failure('报告层级过深或包含循环引用')
   const prototype = Object.getPrototypeOf(value)
   if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) throw failure('报告包含不支持的数据类型')
-  ancestors.add(value)
+  ancestors.push(value)
   let cost = 32
   for (const key of Object.keys(value)) {
     cost += 16 + key.length * 6
     if (cost > budget) break
-    cost += dataCost((value as Record<string, unknown>)[key], budget - cost, ancestors, depth + 1)
+    const child = (value as Record<string, unknown>)[key]
+    cost += child !== null && typeof child === 'object'
+      ? dataCost(child, budget - cost, ancestors)
+      : scalarCost(child)
     if (cost > budget) break
   }
-  ancestors.delete(value)
+  ancestors.pop()
   return cost
 }
 
@@ -68,7 +75,15 @@ function recordCost(record: CalculationDataRecord, budget: number) {
   return bytes > budget ? bytes : bytes + dataCost({ ...record, values: null }, budget - bytes)
 }
 
-function * recordsFor(value: unknown, key: string | null, budget: number, segments: ScheduleSegment[] | undefined, ancestors = new Set<object>()): Generator<CalculationDataRecord> {
+interface EncodingContext {
+  budget: number
+  segments?: ScheduleSegment[]
+  workerOwned: boolean
+  ancestors: Set<object>
+}
+
+function * recordsFor(value: unknown, key: string | null, context: EncodingContext): Generator<CalculationDataRecord> {
+  const { budget, segments, ancestors, workerOwned } = context
   const valueRecord: CalculationDataRecord = { kind: 'value', key, value }
   if (dataCost(valueRecord, budget) <= budget) {
     yield valueRecord
@@ -94,21 +109,29 @@ function * recordsFor(value: unknown, key: string | null, budget: number, segmen
     const childKey = keys[i]!
     if (dense && i + 1 < segments.length) {
       const available = budget - RUN_HEADER_BYTES - dataCost(segments[i], budget)
-      const run = available > 0 ? packSegmentRun(segments, i, available, changeCost) : undefined
+      const run = available > 0 ? packSegmentRun(segments, i, available, changeCost, workerOwned) : undefined
       if (run) {
         yield run
         i += run.count - 1
         continue
       }
     }
-    yield * recordsFor((value as Record<string, unknown>)[childKey], childKey, budget, segments, ancestors)
+    yield * recordsFor((value as Record<string, unknown>)[childKey], childKey, context)
   }
   yield { kind: 'close' }
   ancestors.delete(value)
 }
 
-/** One acknowledged chunk at a time bounds both clone staging and the message queue. */
-export function createCalculationResultSender(send: (message: CalculationResultMessage) => void, options: { maxChunkBytes?: number } = {}) {
+/**
+ * Only one posted chunk can be awaiting acknowledgement. The worker owns
+ * its finished report and may prepare the next batch while the UI decodes.
+ * Leave prepareNext off unless the entire input is private plain data with
+ * no accessors or mutations. Ordinary callers keep their original read order.
+ */
+export function createCalculationResultSender(
+  send: (message: CalculationResultMessage) => void,
+  options: { maxChunkBytes?: number; prepareNext?: boolean } = {},
+) {
   const maxChunkBytes = options.maxChunkBytes ?? CALCULATION_RESULT_CHUNK_BYTES
   if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < MIN_CHUNK_BYTES || maxChunkBytes > CALCULATION_RESULT_CHUNK_BYTES) throw failure('分块预算无效')
   let used = false
@@ -136,30 +159,56 @@ export function createCalculationResultSender(send: (message: CalculationResultM
       return
     }
     send({ type: 'result-start', version: 1, maxChunkBytes })
+    const overlap = options.prepareNext === true
+    // Keep at most one prepared batch and the record that crossed its boundary.
+    function* batches(): Generator<CalculationDataRecord[], void> {
+      const budget = maxChunkBytes - ENVELOPE_BYTES
+      const context = { budget, segments: payload.result.simulationReport?.segments, ancestors: new Set<object>(), workerOwned: overlap }
+      let records: CalculationDataRecord[] = []
+      let cost = ENVELOPE_BYTES
+      for (const record of recordsFor(payload, null, context)) {
+        const size = recordCost(record, budget)
+        if (size > budget) throw failure('单个报告字段超过分块预算')
+        if (cost + size > maxChunkBytes) {
+          yield records
+          records = []
+          cost = ENVELOPE_BYTES
+        }
+        records.push(record)
+        cost += size
+      }
+      if (records.length) yield records
+    }
+    const stream = batches()
     let chunks = 0
     let recordCount = 0
-    let records: CalculationDataRecord[] = []
-    let cost = ENVELOPE_BYTES
-    const flush = async () => {
+    let next = stream.next()
+    const flush = async (records: CalculationDataRecord[]) => {
       if (failed) throw failed
-      const acknowledgement = new Promise<void>((resolve, reject) => { pending = { sequence: chunks, resolve, reject } })
+      const acknowledgement = new Promise<void>((resolve, reject) => {
+        pending = { sequence: chunks, resolve, reject }
+      })
       try { send({ type: 'result-chunk', sequence: chunks, records }) }
       catch (error) { pending = undefined; throw error }
+      if (overlap && !failed) {
+        try { next = stream.next() }
+        catch (error) {
+          await acknowledgement
+          if (failed) throw failed
+          throw error
+        }
+      }
       await acknowledgement
       if (failed) throw failed
       chunks++
       recordCount += records.length
-      records = []
-      cost = ENVELOPE_BYTES
     }
-    for (const record of recordsFor(payload, null, maxChunkBytes - ENVELOPE_BYTES, payload.result.simulationReport?.segments)) {
-      const size = recordCost(record, maxChunkBytes - ENVELOPE_BYTES)
-      if (size > maxChunkBytes - ENVELOPE_BYTES) throw failure('单个报告字段超过分块预算')
-      if (cost + size > maxChunkBytes) await flush()
-      records.push(record)
-      cost += size
+    while (!next.done) {
+      await flush(next.value)
+      // A duplicate ACK may arrive between flush resolving and this continuation.
+      if (failed) throw failed
+      if (!overlap) next = stream.next()
     }
-    if (records.length) await flush()
     send({ type: 'result-end', chunks, records: recordCount })
   }
   return { acknowledge, sendResult }

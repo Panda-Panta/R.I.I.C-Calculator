@@ -62,6 +62,30 @@ describe('time-dependent Mower schedule simulation',()=>{
   first.occupants[Object.keys(first.occupants)[0]!]='other'
   expect(JSON.stringify(next)).toBe(before)
  })
+ it('keeps idle morale stable while continuous warmup and exhaustion change adjacent snapshots',()=>{
+  const schedule=scenario('阿罗玛','斑点')
+  const active=id('阿罗玛'),idle=id('斑点')
+  schedule.restPools=[]
+  schedule.assumptions.operatorMorale[idle]=2
+  const result=simulateSchedule(schedule,{sampleHours:5.5,maxStepHours:.25,recordSegments:true,
+   warmupModel:'continuous',consumptionOverrides:{[active]:5}})
+  expect(result.success).toBe(true)
+  const {segments}=result
+  const first=segments[0]!,last=segments[segments.length-1]!
+  expect(first.morale[active]).toBe(24)
+  expect(last.morale[active]).toBe(0)
+  expect(last.efficiencyPercent.room_1_1).toBe(100)
+  const keys=Object.keys(first.morale)
+  for(const row of segments){
+   expect(Object.keys(row.morale)).toEqual(keys)
+   expect(row.morale[idle]).toBe(2)
+   expect(row.morale[active]).toBeCloseTo(Math.max(0,24-5*row.start),7)
+   if(row.morale[active]!>0)expect(row.efficiencyPercent.room_1_1).toBeCloseTo(126+row.start+row.end,7)
+  }
+  first.morale[idle]=0
+  expect(last.morale[idle]).toBe(2)
+  expect(result.operators.find(s=>s.operatorId===active)!.exhaustedHours).toBeCloseTo(.7,7)
+ })
  it.each(['mower-default','mower-alpha'] as const)('uses the physical %s room size after a vacant Current slot is filled',schedulingModel=>{
   const ws=createDefaultWorkspace()
   const {room_1_1:room,dormitory_1:dorm}=ws.mainPlan.facilities

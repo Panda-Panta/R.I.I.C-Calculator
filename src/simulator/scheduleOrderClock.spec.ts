@@ -4,6 +4,29 @@ import { compileRosterSchedule } from '../scheduler/compileRosterSchedule'
 import { simulateSchedule } from './scheduleSimulation'
 
 describe('theoretical order-clock calendar admission', () => {
+  it('sees an earlier in-place return deadline published by an external clock', () => {
+    const workspace = createDefaultWorkspace()
+    for (const room of Object.values(workspace.mainPlan.facilities)) { room.level = 0; room.slots = [] }
+    const step = 1 / 1024
+    const deadlines = { worker: 5 * step }
+    let changedAt: number | undefined
+    const report = simulateSchedule(compileRosterSchedule(workspace),
+      { schedulingModel: 'mower-alpha', sampleHours: 6 * step, maxStepHours: step, recordSegments: true }, undefined,
+      (_, state) => ({
+        rates: {}, advance() {},
+        settle() {
+          state.returnDeadlines = deadlines
+          if (state.time >= step && changedAt === undefined) {
+            changedAt = state.time
+            deadlines.worker = state.time + step / 2
+          }
+        },
+      }))
+    expect(report.success).toBe(true)
+    expect(changedAt).toBeDefined()
+    expect(report.segments.find(row => row.start === changedAt)?.end).toBe(deadlines.worker)
+  })
+
   it('splits at observation-host boundaries and settles at the advanced clock', () => {
     const workspace = createDefaultWorkspace()
     for (const room of Object.values(workspace.mainPlan.facilities)) { room.level = 0; room.slots = [] }

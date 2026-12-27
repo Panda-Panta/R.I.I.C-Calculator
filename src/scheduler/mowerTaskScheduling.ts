@@ -140,8 +140,31 @@ export function protectMowerSupportSwaps(tasks:MowerTask[],nowMicros:number,opti
  if(options.enableMastery===false)return
  return protectSwaps(tasks,nowMicros,options.runOrderDelayMinutes??5,options.executionMinutes??.75,options.configuredDelayMinutes??3,options.adjustForRunOrders!==false)
 }
+// Ideal alpha queues without protected jobs need only release merging and stable time order.
+function plainAlphaQueue(tasks:MowerTask[],options:MowerTaskSchedulingOptions):boolean {
+ if(options.executionMinutes!==undefined || options.runOrderDelayMinutes!==undefined || options.dormDurations!==undefined ||
+    (options.configuredDelayMinutes!==undefined && options.configuredDelayMinutes!==3)) return false
+ let release=false,sorted=true
+ for(let i=0;i<tasks.length;i++){
+  const t=tasks[i]!
+  if(!Number.isSafeInteger(t.timeMicros)||t.executionFailure||t.strictMoodLimit||t.type===T.SWAP_SUPPORT)return false
+  if(t.type===T.RELEASE_DORM)release=true
+  if(sorted&&i>0){
+   const prev=tasks[i-1]!
+   if(prev.timeMicros>t.timeMicros||prev.timeMicros===t.timeMicros&&isMowerRunOrderTask(prev)&&!isMowerRunOrderTask(t))sorted=false
+  }
+ }
+ if(release){
+  mergeMowerAlphaReleases(tasks,options.mergeIntervalMinutes??10,options)
+  sort(tasks)
+ }else if(!sorted){
+  tasks.sort((a,b)=>a.timeMicros-b.timeMicros||Number(isMowerRunOrderTask(a))-Number(isMowerRunOrderTask(b)))
+ }
+ return true
+}
 /** All mutations retain native task identities; I/O timings and maintenance are explicit inputs. */
 export function scheduleMowerTasks(tasks:MowerTask[],nowMicros:number,options:MowerTaskSchedulingOptions={}):[MowerTask,MowerTask]|undefined {
+ if(options.alpha&&options.adjustForRunOrders===false&&plainAlphaQueue(tasks,options))return
  const failed=tasks.filter(task=>task.executionFailure)
  if(failed.length){
   const active=tasks.filter(task=>!task.executionFailure),result=scheduleMowerTasks(active,nowMicros,options)

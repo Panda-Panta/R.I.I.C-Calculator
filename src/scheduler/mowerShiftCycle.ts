@@ -272,13 +272,14 @@ export function cloneMowerShiftTask(task:MowerTask):MowerTask {
  }
  if(task.replacementCheck!==undefined)copy.replacementCheck=structuredClone(task.replacementCheck)
  if(task.previewReturnVeto!==undefined)copy.previewReturnVeto={conditions:task.previewReturnVeto.conditions.slice(),names:task.previewReturnVeto.names.slice()}
+ else if(Object.prototype.hasOwnProperty.call(task,'previewReturnVeto'))copy.previewReturnVeto=undefined
  if(task.backupGroupRequest!==undefined)copy.backupGroupRequest={...task.backupGroupRequest}
  if(task.waitingForcedRest!==undefined)copy.waitingForcedRest=task.waitingForcedRest.slice()
  if(task.backupRefreshRules!==undefined){
   const rules:typeof task.backupRefreshRules={}
   for(const k in task.backupRefreshRules){const r=task.backupRefreshRules[k]!;rules[k]={drained:r.drained,trading:[r.trading[0],r.trading[1].slice()]}}
   copy.backupRefreshRules=rules
- }
+ }else if(Object.prototype.hasOwnProperty.call(task,'backupRefreshRules'))copy.backupRefreshRules=undefined
  if(task.backupGroup!==undefined)copy.backupGroup=task.backupGroup
  if(task.backupShiftIntent!==undefined)copy.backupShiftIntent=clonePlan(task.backupShiftIntent)
  if(task.backupShiftConditions!==undefined)copy.backupShiftConditions=task.backupShiftConditions.slice()
@@ -700,7 +701,10 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
  for(let pass=0;pass<64;pass++){
   prepareMowerShiftBackup(simulation,step,model,pending)
   // The step already owns its intent. Both completion paths below make a private working plan.
-  if(pass===0){intent=step.backupShiftIntent??step.plan;task.previewReturnVeto=step.previewReturnVeto}
+  if(pass===0){
+   intent=step.backupShiftIntent??step.plan
+   if(step.previewReturnVeto)task.previewReturnVeto=step.previewReturnVeto
+  }
   const conditions=step.backupShiftConditions??simulation.planConditions
   const prevSim=simulation
   simulation=model.swap(simulation,conditions,step.backupGroup)
@@ -788,15 +792,10 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    if(seen!.has(key))throw new MowerShiftPreviewError('完整换班预演出现循环，保留原任务，暂不执行换人')
    seen!.add(key)
   }
-  const pLen=pending.length
-  if(pLen){
-   const clonedTasks=new Array<MowerTask>(pLen)
-   for(let i=0;i<pLen;i++)clonedTasks[i]=cloneMowerShiftTask(pending[i]!)
-   localQueue.tasks=clonedTasks
-  }else{
-   localQueue.tasks=[]
-  }
-  const previousLocalTaskCount=pLen
+  const previousLocalTaskCount=pending.length
+  const clonedTasks:MowerTask[]=[]
+  for(let i=0;i<previousLocalTaskCount;i++)clonedTasks.push(cloneMowerShiftTask(pending[i]!))
+  localQueue.tasks=clonedTasks
   const rest=mowerResting(simulation,localQueue,restingOpts)
   // Native collects the appended suffix by its original length. Metadata may
   // remove an older task in the same pass; retain that exact classification boundary.

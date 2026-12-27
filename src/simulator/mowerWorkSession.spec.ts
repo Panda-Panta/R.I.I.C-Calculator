@@ -26,6 +26,35 @@ function slotTask(swap: boolean) {
 }
 
 describe('confirmed Mower work-position sessions', () => {
+  it.each(['hourly', 'continuous'] as const)('keeps interleaved %s skill boundaries across the sampling start', warmupModel => {
+    const workspace = createDefaultWorkspace()
+    const room = workspace.mainPlan.facilities.room_1_1
+    const names = ['阿罗玛', '机械师', '芬']
+    room.level = 3
+    room.product = 'exp'
+    room.slots = names.map(name => ({ occupant: { kind: 'operator', operatorId: id(name) }, groupId: null, replacements: [] }))
+    workspace.mainPlan.conf.workaholic = names.map(id)
+    const report = simulateSchedule(compileRosterSchedule(workspace, { idleOperators: [] }), {
+      warmupModel, warmupHours: .25, sampleHours: 1.5, maxStepHours: .4, recordSegments: true,
+      initialWorkHours: { [id('阿罗玛')]: 8.875, [id('机械师')]: 11.625, [id('芬')]: 4.375 },
+      consumptionOverrides: Object.fromEntries(names.map(name => [id(name), 0])),
+    })
+    expect(report.success, JSON.stringify(report.diagnostics)).toBe(true)
+    // The first Aroma hour falls in warmup. Mechanist unlocks at 12h, then Fang
+    // reaches 5h and Aroma reaches 10h, each at a different wall-clock time.
+    expect(report.segments[0]!.start).toBe(.25)
+    for (const at of [.375, .625, 1.125]) {
+      expect(report.segments.filter(row => row.start === at)).toHaveLength(1)
+    }
+    if (warmupModel === 'hourly') {
+      const gains = [.375, .625, 1.125].map(at => {
+        const i = report.segments.findIndex(row => row.start === at)
+        return report.segments[i]!.efficiencyPercent.room_1_1! - report.segments[i - 1]!.efficiencyPercent.room_1_1!
+      })
+      expect(gains).toEqual([10, 1, 2])
+    }
+  })
+
   it.each([
     { swap: true, expected: 178 },
     { swap: false, expected: 183 },

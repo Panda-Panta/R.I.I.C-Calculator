@@ -1,6 +1,7 @@
 import {describe,it,expect} from 'vitest'
 import {createRosterRuntime,settleRoster,advanceRoster,nextRosterActionHours,type RuntimeConfig} from './rosterRuntime'
 import {getMowerSourceRuntime,makeMowerSchedulingData,settleMowerSource} from './mowerSourceRuntime'
+import {MowerOperatorState} from './mowerOperatorState'
 import {mowerUpdateDetail} from './mowerObservations'
 import {alphaRestingTier} from './mowerAlphaDorm'
 import {MowerTask,MOWER_TASK_TYPES as T,toMowerMicros} from './mowerTaskQueue'
@@ -602,4 +603,122 @@ it.each([false,true])('checks the grouped quota when actual Free selection resol
  settleRoster(state,rates)
  expect(state.bedOccupants.dormitory_1_1).toBe('H1')
  expect(state.bedOccupants.dormitory_1_0??state.occupants.dormitory_1_0).toBe(alpha?idle:'Keeper')
+})
+
+describe.each([false,true])('planning mood observations, alpha=%s',alpha=>{
+ function planning(){
+  const config=fixture()
+  config.mowerAlpha=alpha
+  config.mowerRunLoopClock={minimumClockStepMicros:1,notificationSleepMicros:1_000_000}
+  config.positions=[
+   {id:'central_0',roomId:'central',primary:'A',candidates:[]},
+   {id:'meeting_0',roomId:'meeting',primary:'B',candidates:[]},
+  ]
+  config.beds=[]
+  config.initialMorale={A:18,B:20}
+  config.mowerSourcePlan={central:[{agent:'A',group:'',replacement:[]}],meeting:[{agent:'B',group:'',replacement:[]}]}
+  const state=createRosterRuntime(config)
+  state.time=6
+  const source=getMowerSourceRuntime(state),data=source.data
+  // Resume after initialization. Only the planning pass should read these rooms.
+  source.firstInit=source.initial=source.startupRunOrderCheckPending=false
+  // A task strictly before now prevents the outer clock adding a second wake.
+  source.queue.tasks[0]!.time=state.time-1/3600
+  const a=data.operators.A!,b=data.operators.B!
+  mowerUpdateDetail(data,'A',18,'central',0,true)
+  return {state,data,a,b}
+ }
+ it.each(['empty','old bucket','collision','negative index','fractional index','large index','fresh'])('checks the actual occupants of a requested room (%s)',kind=>{
+  const {state,data,a,b}=planning()
+  if(kind!=='empty'){
+   a.currentRoom='meeting'
+   if(kind==='old bucket'){
+    data._invalidatePositionIndex()
+    a.currentRoom='central'
+   }else if(kind!=='fresh'){
+    b.currentRoom='meeting'
+    b.currentIndex=kind==='collision'?0:kind==='negative index'?-1:kind==='fractional index'?0.5:5
+   }
+  }
+  settleMowerSource(state,rates)
+  expect(b.timeStampMicros).toBe(kind==='fresh'?undefined:data.nowMicros)
+  expect(b.mood).toBe(kind==='fresh'?24:20)
+ })
+ it.each([{nativeName:'歌蕾蒂娅',hours:.5},{nativeName:'见行者',hours:.5},{nativeName:'C',hours:2.5}])('uses the exact freshness boundary for $nativeName',({nativeName,hours})=>{
+  for(const newerBy of [0,1]){
+   const {state,data,b}=planning()
+   data.operators.C=new MowerOperatorState({name:'C',alpha,nativeName,currentRoom:'meeting',currentIndex:0,timeStampMicros:data.nowMicros-toMowerMicros(hours)+newerBy})
+   settleMowerSource(state,rates)
+   expect(b.timeStampMicros).toBe(newerBy===0?data.nowMicros:undefined)
+  }
+ })
+ it.each(['move','arrive without a slot','register','timestamp'])('rechecks the second room after a central timer read (%s)',kind=>{
+  const {state,data,a,b}=planning()
+  a.timeStampMicros=undefined
+  const resident=data.operators.C=new MowerOperatorState({name:'C',alpha,currentRoom:'meeting',currentIndex:0,timeStampMicros:data.nowMicros})
+  const reads:string[]=[]
+  settleMowerSource(state,{...rates,workRate:(name,room)=>{
+   reads.push(room)
+   if(room==='central'&&name==='A'){
+    if(kind==='move')resident.currentRoom='central'
+    if(kind==='arrive without a slot')b.currentRoom='meeting'
+    if(kind==='register')data.operators.D=new MowerOperatorState({name:'D',alpha,currentRoom:'meeting',currentIndex:-1})
+    if(kind==='timestamp')resident.timeStampMicros=undefined
+   }
+   return 1
+  }})
+  expect(reads).toEqual(['central'])
+  expect(b.timeStampMicros).toBe(data.nowMicros)
+  expect(b.mood).toBe(20)
+ })
+})
+
+it('reads both sides of a temporary single-target dorm order and refreshes the final timers',()=>{
+ const config=fixture()
+ config.mowerAlpha=true
+ config.mowerSingleRecoverySkillNames=['K1']
+ config.mowerDeviceTiming={roomReturnMicros:500_000}
+ config.mowerTaskScheduling={adjustForRunOrders:false}
+ config.positions=config.positions.filter(p=>p.id!=='dormitory_1_3')
+ config.beds.unshift({id:'dormitory_1_3',roomId:'dormitory_1',vip:true})
+ config.mowerSourcePlan!.dormitory_1![3]={agent:'Free',group:'',replacement:[]}
+ config.idleOperators=['X','Y']
+ config.initialMorale={A:8,R:24,X:12,Y:16}
+ const s=createRosterRuntime(config),source=getMowerSourceRuntime(s),data=source.data
+ source.firstInit=source.initial=source.startupRunOrderCheckPending=false
+ s.occupants.room_1_1_0='R'
+ s.bedOccupants={dormitory_1_3:'X',dormitory_1_4:'A'}
+ mowerUpdateDetail(data,'R',24,'room_1_1',0,true)
+ for(const [i,name] of ['K1','K2','K3','X','A'].entries())mowerUpdateDetail(data,name,s.morale[name]!,'dormitory_1',i,true)
+ const list=['K1','K2','K3','A','Y']
+ const task=new MowerTask({plan:{dormitory_1:list}})
+ source.queue.tasks=[task]
+ const reads:string[]=[]
+ settleMowerSource(s,{...rates,recoveryRate:(name,_room,state)=>{
+  const beds=state.bedOccupants
+  reads.push([name,beds.dormitory_1_3,beds.dormitory_1_4].join('/'))
+  return beds.dormitory_1_4==='Y'?4:2
+ }})
+ expect(reads).toEqual(['X/X/A','A/X/A','A/A/','A/A/','A/A/Y','Y/A/Y'])
+ expect(source.execution?.wakeMicros).toBe(500_000)
+ expect(data.operators.X!.currentRoom).toBe('')
+ expect(data.operators.A!.dormRecoveryIndex).toBe(3)
+ expect(data.currentRoom('dormitory_1')).toEqual(['K1','K2','K3','A','Y'])
+ expect(data.getDormByName('A')?.[1].timeMicros).toBe(toMowerMicros(4))
+ expect(data.getDormByName('Y')?.[1].timeMicros).toBe(toMowerMicros(2))
+})
+
+it('retains the explicit Free timer when a Fiammetta task restores a dorm without Fiammetta',()=>{
+ const config=fixture()
+ config.mowerAlpha=true
+ config.mowerDeviceTiming={roomReturnMicros:500_000}
+ const s=createRosterRuntime(config),source=getMowerSourceRuntime(s),data=source.data
+ source.firstInit=source.initial=source.startupRunOrderCheckPending=false
+ s.bedOccupants.dormitory_1_4='R'
+ for(const [i,name] of ['K1','K2','K3','K4','R'].entries())mowerUpdateDetail(data,name,24,'dormitory_1',i,true)
+ s.morale.R=12
+ source.queue.tasks=[new MowerTask({type:T.FIAMMETTA,metadata:'R',plan:{dormitory_1:['K2','K1','K3','K4','R']}})]
+ settleMowerSource(s,rates)
+ expect(data.operators.R!.mood).toBe(12)
+ expect(data.getDormByName('R')?.[1].timeMicros).toBe(toMowerMicros(3))
 })

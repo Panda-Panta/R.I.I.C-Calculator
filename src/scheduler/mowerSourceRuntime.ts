@@ -1349,8 +1349,8 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
  perf.syncEpoch++
  const isDormRoom=room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
  const activeReadTimes=!isDormRoom&&readTimes.length===0?0:mowerRoomReadIndexes(data,room,task,readTimes,true)
- let hasDormInTaskPlan=false
- if(data.alpha&&task){
+ let hasDormInTaskPlan=!!(data.alpha&&task&&isDormRoom&&task.plan[room])
+ if(data.alpha&&task&&!hasDormInTaskPlan){
   const plan=task.plan
   for(const r in plan)if(r.length>0&&r.charCodeAt(0)===100&&r.startsWith('dorm')){hasDormInTaskPlan=true;break}
  }
@@ -1402,7 +1402,7 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
    shouldMowerReadMood(data,name,room,index,timerRequested,task,firstTask)
   const prevRoom=op.currentRoom,prevIndex=op.currentIndex
   const displayedMood=read?s.morale[name]!:timerRequested?op.currentMood(data.nowMicros):undefined
-  const missing=mowerUpdateDetail(data,name,read?s.morale[name]!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,onRoomChanged)
+  const missing=mowerUpdateDetail(data,name,read?displayedMood!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,onRoomChanged)
   if(read)op.moodIsPrediction=false
   if(read&&departing&&!isDormRoom)(measuredWorkDepartures??=new Set()).add(name)
   // A high operator can only clear a previous temporary admission.
@@ -1479,9 +1479,12 @@ function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSo
  const perf=existingPerf??getSourcePerf(source),rm=perf.readMood
  if(rm&&rm.data===data&&rm.syncEpoch===perf.syncEpoch&&rm.posEpoch===data.posMutationEpoch&&rm.lastTrain===source.lastTrainMoodReadMicros&&rm.opCount===ops.length&&nowMicros<=rm.nextStaleMicros)return false
  let rooms:Set<string>|undefined
+ const positions=data.posMutationEpoch
+ let indexed=true
  let nextStaleMicros=Infinity
  for(let i=0;i<ops.length;i++){
   const o=ops[i]!
+  if(o.currentRoom&&(!Number.isInteger(o.currentIndex)||o.currentIndex<0||o.currentIndex>=5))indexed=false
   if(!o.room)continue
   const native=o.nativeName
   const limit=(native==='歌蕾蒂娅'||native==='见行者')?HALF_HOUR_MICROS:TWO_HOUR_MICROS
@@ -1513,11 +1516,16 @@ function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSo
  let observedAny=false
  for(const room of rooms){
   if(room==='train'){const last=source.lastTrainMoodReadMicros;if(last!==undefined&&nowMicros-last<TWO_HALF_HOUR_MICROS)continue}
-  const curOps=data.operatorList()
+  // The test below only asks whether every current occupant is fresh.
+  // An observation can move operators, so recheck membership for each room.
+  const list=data.operatorList()
+  const view=indexed&&list===ops&&positions===data.posMutationEpoch?data._getValidPosIndex():undefined
+  const bucket=view&&!view.hasCollision?view.byRoom[room]:undefined
+  const curOps=view&&bucket&&bucket.epoch===view.epoch?bucket.first:list
   let hasCurrent=false,allFresh=true
   for(let i=0;i<curOps.length;i++){
-   const o=curOps[i]!
-   if(o.currentRoom!==room)continue
+   const o=curOps[i]
+   if(!o||o.currentRoom!==room)continue
    hasCurrent=true
    const native=o.nativeName
    const limit=(native==='歌蕾蒂娅'||native==='见行者')?HALF_HOUR_MICROS:TWO_HALF_HOUR_MICROS
@@ -1870,9 +1878,10 @@ function takeMowerFreeCardFromPool(data:MowerSchedulingData,pool:FreeCandidatePo
  }
  return undefined
 }
-function selectConcreteNames(s:RuntimeState,room:string,names:string[],task:MowerTask,preserve=false,existingSource?:MowerSourceRuntime):string[] {
- const {data}=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),selected=names.slice()
- prepareMowerDormSelection(data,selected,room,preserve,false,task)
+/** Resolve a private recovery row in place. The final task plan is kept separate. */
+function selectRecoveryNames(s:RuntimeState,room:string,selected:string[],task:MowerTask,source:MowerSourceRuntime):string[] {
+ const {data}=source.config===s.config?source:getMowerSourceRuntime(s)
+ prepareMowerDormSelection(data,selected,room,true,false,task)
  if(!namesContains(selected,'Free'))return selected
  const trainee=data.currentOperator('train',0)?.name
  const pool=buildFreeCandidatePool(s,data,buildArrangeForbidden(s,selected,task,trainee),true)
@@ -1882,23 +1891,25 @@ function selectConcreteNames(s:RuntimeState,room:string,names:string[],task:Mowe
  }
  return selected
 }
-function collectRefreshDormIndexes(data:MowerSchedulingData,room:string,resolved:readonly string[]):number[] {
+function collectRefreshDormIndexes(data:MowerSchedulingData,room:string,resolved:readonly string[],task:MowerTask):readonly number[] {
  invalidateMowerDormTime(data,room)
- const indexes:number[]=[]
+ // mowerRoomReadIndexes already requests every Free slot except on Fia tasks.
+ const automatic=task.type===T.FIAMMETTA?undefined:data.plan[room]
+ let indexes:number[]|undefined
  const dorms=data.dorms,groupDorms=data.groupDorms
  for(let i=0;i<dorms.length;i++){
   const bed=dorms[i]!
   if(bed.position[0]!==room)continue
   const idx=bed.position[1],name=resolved[idx]
-  if(name&&data.recoveryDorm(bed,name))indexes.push(idx)
+  if(name&&automatic?.[idx]!=='Free'&&data._recoveryRegularOrGroupDorm(bed,name))(indexes??=[]).push(idx)
  }
  for(let i=0;i<groupDorms.length;i++){
   const bed=groupDorms[i]!
   if(bed.position[0]!==room)continue
   const idx=bed.position[1],name=resolved[idx]
-  if(name&&data.recoveryDorm(bed,name))indexes.push(idx)
+  if(name&&automatic?.[idx]!=='Free'&&data._recoveryGroupDormBed(bed,name))(indexes??=[]).push(idx)
  }
- return indexes
+ return indexes??EMPTY_NUMBER_ARRAY
 }
 function freePlanIndexes(data:MowerSchedulingData,room:string):number[] {
  const row=data.plan[room]!,out:number[]=[]
@@ -1923,9 +1934,12 @@ function runEnsureDormRecovery(s:RuntimeState,rates:RuntimeRates,source:MowerSou
  const data=source.data
  return ensureMowerDormRecovery(data,source.queue,task,room,resolved,{
   arrangeTemporary:retained=>{
-   const selected=selectConcreteNames(s,room,retained,task,true,source)
-   retained.splice(0,retained.length,...selected)
-   const confirmed=[...selected,...Array(data.plan[room]!.length-selected.length).fill('')]
+   const selected=selectRecoveryNames(s,room,retained,task,source)
+   // Only the observation requires a full row. Confirming a short list clears
+   // the trailing beds instead of writing empty occupants into those slots.
+   const length=data.plan[room]!.length
+   const confirmed=selected.length===length?selected:selected.slice()
+   while(confirmed.length<length)confirmed.push('')
    // Observe departures before temporary single-target ordering removes them.
    // Completion is valid only after observing this exact intermediate roster.
    observeRoom(s,rates,room,task,EMPTY_NUMBER_ARRAY,confirmed,undefined,EMPTY_STRING_SET,source,perf)
@@ -1999,13 +2013,14 @@ function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[
  // Native admission resolves the final roster before recovery ordering and no-op detection.
  const isDormRoom=room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
  if(isDormRoom){prepareMowerDormSelection(data,resolved,room,false,false,task);relocateMowerGroupTargets(task,room,resolved);enforceMowerGroupTargets(data,task,room,resolved);if(!stringArraysEqual(names,resolved)){names.splice(0,names.length,...resolved);perf.planMutEpoch++}}
+ const refreshDorm=data.alpha&&isDormRoom&&!fiaArrangement
  const resumingRecovery=isDormRoom&&task.dormRecoveryRestore.includes(room)
  const canEnsureRecovery=isDormRoom&&task.type!==T.FIAMMETTA
  let recoveryOrdered=canEnsureRecovery?runEnsureDormRecovery(s,rates,source,perf,task,room,resolved):false
  // Only a temporary recovery arrangement can change the observed positions here.
  const afterRecovery=recoveryOrdered?data.currentRoom(room,true)!:current
  if(stringArraysEqual(resolved,afterRecovery)){
-  if(data.alpha&&isDormRoom&&!fiaArrangement&&getTime)observeRoom(s,rates,room,task,collectRefreshDormIndexes(data,room,resolved),undefined,undefined,EMPTY_STRING_SET,source,perf)
+  if(refreshDorm&&getTime)observeRoom(s,rates,room,task,collectRefreshDormIndexes(data,room,resolved,task),undefined,undefined,EMPTY_STRING_SET,source,perf)
   return restoration
  }
  // Native get_agent_from_room(departing_plan) reads departures before selection.
@@ -2014,7 +2029,8 @@ function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[
   fiammettaCharge=true
   restoration=sharedRestoration
  }
- let readTimes=recoveryOrdered?freePlanIndexes(data,room):mowerArrangementReadIndexes(data,room,resolved,getTime,task)
+ // Alpha rebuilds these timers from the confirmed dorm roster below.
+ let readTimes=refreshDorm?EMPTY_NUMBER_ARRAY:recoveryOrdered?freePlanIndexes(data,room):mowerArrangementReadIndexes(data,room,resolved,getTime,task)
  // Default get_free_list; the UI chooses eligible idle cards in ascending physical mood.
  // Account-specific tie order is the provided roster registration order.
  let traineeLoaded=false,trainee:string|undefined
@@ -2055,7 +2071,7 @@ function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[
   while(recoveryOrdered){
    const prepared=resolved.slice();prepareMowerDormSelection(data,prepared,room,true,false,task);enforceMowerGroupTargets(data,task,room,prepared)
    if(stringArraysEqual(prepared,resolved))break
-   const selected=selectConcreteNames(s,room,prepared,task,true,source)
+   const selected=selectRecoveryNames(s,room,prepared.slice(),task,source)
    for(let index=0;index<prepared.length;index++)if(prepared[index]==='Free')recordMowerAlphaDormCard(s,data,task,room,selected[index]!)
    resolved.splice(0,resolved.length,...selected);names.splice(0,names.length,...resolved)
    recoveryOrdered=runEnsureDormRecovery(s,rates,source,perf,task,room,resolved)
@@ -2073,7 +2089,7 @@ function arrangeRoom(s:RuntimeState,rates:RuntimeRates,room:string,names:string[
  }
  confirmPhysicalRoom(s,room,resolved,source,perf)
 
- observeRoom(s,rates,room,task,data.alpha&&isDormRoom&&!fiaArrangement?collectRefreshDormIndexes(data,room,resolved):readTimes,undefined,undefined,observedWorkDepartures,source,perf)
+ observeRoom(s,rates,room,task,refreshDorm?collectRefreshDormIndexes(data,room,resolved,task):readTimes,undefined,undefined,observedWorkDepartures,source,perf)
  return restoration
 }
 /** Actual agent_arrange_room: four attempts, three back(0.5) retry boundaries. */

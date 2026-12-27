@@ -39,3 +39,53 @@ it('uses native scheduling before selecting the next task in the source run loop
  expect(down.timeMicros).toBe(101_000_000)
  expect(nextMowerSourceActionHours(state)).toBe(100/3600)
 })
+
+describe('ideal alpha queue without reservation windows',()=>{
+ it('dispatches ordinary work first at a tie, retaining stable order and identity',()=>{
+  const types=[T.REFRESH_TIME,T.RUN_ORDER,T.SHIFT_ON,T.NOT_SPECIFIC,T.SHIFT_OFF]
+  const tasks=types.map((type,i)=>new MowerTask({type,time:i===4?1:2,metadata:String(i)}))
+  const original=[...tasks]
+  const options={alpha:true,adjustForRunOrders:false}
+  expect(scheduleMowerTasks(tasks,0,options)).toBeUndefined()
+  expect(tasks.map(t=>original.indexOf(t))).toEqual([4,2,3,0,1])
+  const stable=[...tasks]
+  scheduleMowerTasks(tasks,0,options)
+  expect(tasks.every((t,i)=>t===stable[i])).toBe(true)
+ })
+ it('merges ordinary releases around ideal orders and leaves failed work last',()=>{
+  const failed=new MowerTask({time:-1,type:T.SHIFT_ON,plan:{work:['A']}})
+  failed.executionFailure={reason:'waiting',rooms:['work'],snapshot:{intent:'',observations:{}}}
+  const first=new MowerTask({time:1,type:T.RELEASE_DORM,metadata:'A',plan:{dormitory_1:['Free','Current']}})
+  const last=new MowerTask({time:1.1,type:T.RELEASE_DORM,metadata:'B',plan:{dormitory_1:['Current','Free']}})
+  const order=new MowerTask({time:last.time,type:T.REFRESH_TIME})
+  const queue=[failed,order,first,last],row=last.plan.dormitory_1
+  scheduleMowerTasks(queue,0,{alpha:true,adjustForRunOrders:false,configuredDelayMinutes:3})
+  expect(queue).toHaveLength(3)
+  expect(queue[0]).toBe(last)
+  expect(queue[1]).toBe(order)
+  expect(queue[2]).toBe(failed)
+  expect(last.plan.dormitory_1).toBe(row)
+  expect(last.releaseStartMicros).toBe(first.timeMicros)
+  expect(last.releaseDormTargets()).toEqual({A:['dormitory_1',0],B:['dormitory_1',1]})
+ })
+ it('respects strict releases and priority support swaps even under ideal orders',()=>{
+  const options={alpha:true,adjustForRunOrders:false}
+  const release=new MowerTask({time:1,type:T.RELEASE_DORM,strictMoodLimit:true,plan:{dormitory_1:['Free']}})
+  const due=release.timeMicros
+  scheduleMowerTasks([release],0,options)
+  expect(release.moodLimitDeadlineMicros).toBe(due)
+  expect(release.timeMicros).toBe(due-90_000_000)
+  const swap=new MowerTask({type:T.SWAP_SUPPORT})
+  const fill=new MowerTask({type:T.FILL_DORM,plan:{dormitory_1:['Free']}})
+  scheduleMowerTasks([fill,swap],0,options)
+  expect(fill.simpleDormFill).toBe(true)
+  expect(fill.timeMicros).toBe(1_000_000)
+ })
+ it.each([
+  {configuredDelayMinutes:1e12},{executionMinutes:1e12},{runOrderDelayMinutes:NaN},
+  {dormDurations:{dormitory_1:[1e12]}},{mergeIntervalMinutes:Infinity},
+ ])('keeps duration validation for custom configuration %j',options=>{
+  const tasks=[new MowerTask({type:T.FILL_DORM,plan:{dormitory_1:['Free']}}),new MowerTask({type:T.RELEASE_DORM}),new MowerTask({type:T.SHIFT_ON,plan:{work:['A']}})]
+  expect(()=>scheduleMowerTasks(tasks,0,{alpha:true,adjustForRunOrders:false,...options})).toThrow(/Invalid Mower task time/)
+ })
+})

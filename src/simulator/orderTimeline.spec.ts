@@ -1,8 +1,32 @@
 import { describe, expect, it } from 'vitest'
-import { getOrderDistribution } from '../rules/orderRules'
+import { getOrderDistribution, selectBaseOrder, selectBaseOrderView } from '../rules/orderRules'
 import { advanceOrder, finishOrder, startOrder } from './orderTimeline'
 
 describe('order acquisition timeline', () => {
+  it('snapshots the chosen entry once at acquisition and keeps standalone draws independent', () => {
+    const choices = getOrderDistribution(3, 'beta')
+    const view = selectBaseOrderView(choices, .05)
+    const manual = selectBaseOrder(choices, .05)
+    const order = startOrder({ id: 'weighted', startedAt: 0, base: view })
+    expect(view).toBe(choices[1])
+    expect(manual).not.toBe(view)
+    expect(order.base).not.toBe(view)
+    choices[1]!.baseMinutes = 10
+    expect(manual.baseMinutes).toBe(210)
+    expect(order.base.baseMinutes).toBe(210)
+    expect(order.remainingBaseMinutes).toBe(210)
+  })
+  it('keeps weighted boundaries and invalid or uncovered draws on both entry points', () => {
+    const choices = getOrderDistribution(3, 'alpha')
+    for (const select of [selectBaseOrder, selectBaseOrderView]) {
+      expect(select(choices, .15 - 2e-12).goldCost).toBe(2)
+      expect(select(choices, .15 - 1e-12).goldCost).toBe(3)
+      expect(select(choices, .45).goldCost).toBe(4)
+      expect(() => select(choices, -1)).toThrow('Order choice must be in [0,1)')
+      expect(() => select(choices.slice(0, 1), .5)).toThrow('Order distribution does not cover choice')
+    }
+  })
+
   it('preserves leftover wall time for fixed-efficiency orders even when live efficiency is zero', () => {
     const initial = startOrder({ id: 'pepe-zero', startedAt: 100, base: getOrderDistribution(3, 'normal', 'pepe')[0]! })
     const result = advanceOrder(initial, { elapsedMinutes: 300, efficiency: 0 })
