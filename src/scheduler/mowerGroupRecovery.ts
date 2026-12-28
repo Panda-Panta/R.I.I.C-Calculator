@@ -20,7 +20,12 @@ export function mowerObservedRecoveryDeadline(data:MowerSchedulingData,op:MowerO
 }
 /** Work primaries participating in group recovery, excluding standby and personal rest. */
 export function mowerGroupRecoveryWorkers(data:MowerSchedulingData,group:string):MowerOperatorState[]{
- return data.shiftGroupMembers(group).map(name=>data.operators[name]!).filter(op=>op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&!op.independentRest&&(!op.shiftGroup||op.shiftGroup===group)&&!data.canStandby(op)&&(op.isResting()||!op.currentRoom))
+ const workers:MowerOperatorState[]=[]
+ for(const name of data.shiftGroupMembersReadonly(group)){
+  const op=data.operators[name]!
+  if(op.isHigh()&&!op.room.startsWith('dorm')&&!op.workaholic&&!op.independentRest&&(!op.shiftGroup||op.shiftGroup===group)&&!data.canStandby(op)&&(op.isResting()||!op.currentRoom))workers.push(op)
+ }
+ return workers
 }
 function completedAt(data:MowerSchedulingData,op:MowerOperatorState):number|undefined {
  if(mowerRecoveryMoodComplete(data,op)||!op.currentRoom&&!op.moodIsPrediction&&data.restMoodComplete(op.name))return data.nowMicros
@@ -28,36 +33,50 @@ function completedAt(data:MowerSchedulingData,op:MowerOperatorState):number|unde
 }
 /** The extra-wait cap limits only the gap wait; explicit full recovery remains binding. */
 export function mowerGroupRecoveryDeadline(data:MowerSchedulingData,group:string):{requiredNames:string[];timeMicros:number|undefined}{
- const workers=mowerGroupRecoveryWorkers(data,group),gapWorkers=workers.filter(op=>data.isGroupShiftAnchor(op))
- if(data.groupMoodGapExclusions.includes(group)){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
- else if(data.groupRecoveryFullMembers[group])data.groupRecoveryFullMembers[group]=gapWorkers.filter(op=>op.isResting()||data.groupRecoveryFullMembers[group]!.includes(op.name)).map(op=>op.name)
- if(data.groupRestInFullOnMoodGap&&!data.groupMoodGapExclusions.includes(group)&&!data.groupRecoveryFullMembers[group]){
-  const times=gapWorkers.flatMap(op=>{const time=completedAt(data,op);return time===undefined?[]:[time]})
-  if(times.length>1&&Math.max(...times)-Math.min(...times)>toMowerMicros(data.groupMoodGapThresholdMinutes/60))data.groupRecoveryFullMembers[group]=gapWorkers.map(op=>op.name)
- }
- const gapNames=data.groupRecoveryFullMembers[group]??[]
- if(gapNames.length&&data.groupRecoveryReturnMicros[group]===undefined){
-  const residents=gapWorkers.filter(op=>op.isResting()),high=residents.filter(op=>op.restingPriority==='high')
-  const times=(high.length?high:residents.length?residents:gapWorkers).flatMap(op=>{const time=completedAt(data,op);return time===undefined?[]:[time]})
-  if(times.length)data.groupRecoveryReturnMicros[group]=Math.max(data.nowMicros,Math.min(...times)-toMowerMicros(8/60))
- }
- const anchor=data.groupRecoveryReturnMicros[group]
- const cap=gapNames.length&&data.groupMoodGapMaxExtraWaitHours>0&&anchor!==undefined?anchor+toMowerMicros(data.groupMoodGapMaxExtraWaitHours):undefined
- const explicit=workers.filter(op=>op.restInFull).map(op=>op.name)
- const requiredNames=[...new Set([...explicit,...(cap===undefined||data.nowMicros<cap?gapNames:[])])]
- // Native ae9fc322 keeps usable deadlines when another member still needs a read.
- // requiredNames remains complete so execution cannot treat an unknown member as recovered.
- const deadlines=explicit.map(name=>completedAt(data,data.operators[name]!)).filter((time):time is number=>time!==undefined)
- if(gapNames.length){
-  const times=gapNames.map(name=>completedAt(data,data.operators[name]!))
-  const known=times.filter((time):time is number=>time!==undefined)
-  if(known.length!==times.length&&cap!==undefined)deadlines.push(cap)
-  else if(known.length){
-   const latest=Math.max(...known)
-   deadlines.push(cap===undefined?latest:Math.min(latest,cap))
+ const workers=mowerGroupRecoveryWorkers(data,group),excluded=data.groupMoodGapExclusions.includes(group)
+ if(excluded){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
+ const previous=data.groupRecoveryFullMembers[group],checkGap=!excluded&&(!!previous||data.groupRestInFullOnMoodGap)
+ const gapWorkers:{op:MowerOperatorState;due:number|undefined}[]=[],requiredNames:string[]=[]
+ let timeMicros:number|undefined,first=Infinity,last=-Infinity,known=0
+ // All deadlines in this decision share the same observation and bed positions.
+ for(const op of workers){
+  const anchor=checkGap&&data.isGroupShiftAnchor(op)
+  if(!anchor&&!op.restInFull)continue
+  const due=completedAt(data,op)
+  if(op.restInFull){
+   requiredNames.push(op.name)
+   if(due!==undefined)timeMicros=Math.max(timeMicros??data.nowMicros,due)
+  }
+  if(anchor){
+   gapWorkers.push({op,due})
+   if(due!==undefined){first=Math.min(first,due);last=Math.max(last,due);known++}
   }
  }
- return {requiredNames,timeMicros:deadlines.length?Math.max(data.nowMicros,...deadlines):undefined}
+ if(!previous&&!(known>1&&last-first>toMowerMicros(data.groupMoodGapThresholdMinutes/60)))return {requiredNames,timeMicros}
+
+ const gapNames:string[]=[]
+ let priority=-1,earliest:number|undefined,latest:number|undefined,unknown=false
+ for(const {op,due} of gapWorkers){
+  // Select the resident class before comparing deadlines. An unknown high
+  // priority resident does not transfer the ordinary lead to a lower class.
+  const resident=op.isResting(),rank=resident?(op.restingPriority==='high'?2:1):0
+  if(rank>priority){priority=rank;earliest=due}
+  else if(rank===priority&&due!==undefined)earliest=Math.min(earliest??due,due)
+  if(previous&&!resident&&!previous.includes(op.name))continue
+  gapNames.push(op.name)
+  if(due===undefined)unknown=true
+  else latest=Math.max(latest??due,due)
+ }
+ data.groupRecoveryFullMembers[group]=gapNames
+ if(!gapNames.length)return {requiredNames,timeMicros}
+ if(data.groupRecoveryReturnMicros[group]===undefined&&earliest!==undefined)data.groupRecoveryReturnMicros[group]=Math.max(data.nowMicros,earliest-toMowerMicros(8/60))
+ const anchor=data.groupRecoveryReturnMicros[group]
+ const cap=data.groupMoodGapMaxExtraWaitHours>0&&anchor!==undefined?anchor+toMowerMicros(data.groupMoodGapMaxExtraWaitHours):undefined
+ if(cap===undefined||data.nowMicros<cap)for(const name of gapNames)if(!requiredNames.includes(name))requiredNames.push(name)
+ // Native ae9fc322 keeps known deadlines and still requires members awaiting a read.
+ const gapDue=cap===undefined?latest:unknown||latest===undefined?cap:Math.min(latest,cap)
+ if(gapDue!==undefined)timeMicros=Math.max(timeMicros??data.nowMicros,gapDue)
+ return {requiredNames,timeMicros}
 }
 
 /** Actual recovery may finish within the existing room-operation allowance. */

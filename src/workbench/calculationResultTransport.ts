@@ -1,5 +1,6 @@
 import type { ScheduleSegment } from '../simulator/scheduleSimulation'
-import { appendSegmentRun, packSegmentRun, type SegmentRun } from './segmentRun'
+import type { WorkerSegmentRecorder } from './workerSegmentRecorder'
+import { appendSegmentRun, packSegmentRun, validateSegmentRun, type SegmentRun } from './segmentRun'
 import type { CalculationBridgeResult } from './calculationBridge'
 import type { TimelineDataset } from './timeline/timelineModel'
 
@@ -40,8 +41,9 @@ function scalarCost(value: unknown): number {
 }
 
 /** Stop at the first over-budget subtree. Only containers need ancestor checks. */
-function dataCost(value: unknown, budget: number, ancestors: object[] = []): number {
+function dataCost(value: unknown, budget: number, ancestors: object[] = [], deferred?: object): number {
   if (value === null || typeof value !== 'object') return scalarCost(value)
+  if (value === deferred) return budget + 1
   if (ancestors.length > MAX_DEPTH || ancestors.includes(value)) throw failure('报告层级过深或包含循环引用')
   const prototype = Object.getPrototypeOf(value)
   if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) throw failure('报告包含不支持的数据类型')
@@ -52,7 +54,7 @@ function dataCost(value: unknown, budget: number, ancestors: object[] = []): num
     if (cost > budget) break
     const child = (value as Record<string, unknown>)[key]
     cost += child !== null && typeof child === 'object'
-      ? dataCost(child, budget - cost, ancestors)
+      ? dataCost(child, budget - cost, ancestors, deferred)
       : scalarCost(child)
     if (cost > budget) break
   }
@@ -64,7 +66,12 @@ function dataCost(value: unknown, budget: number, ancestors: object[] = []): num
 // bounded block of doubles. Arbitrary binary values still use dataCost's rejection.
 // Reserve the envelope of a run including its two empty slot maps.
 const RUN_HEADER_BYTES = dataCost({ kind: 'segment-run', index: 0, count: 0, values: null, work: {}, beds: {}, first: null }, Infinity)
-function changeCost(offset: number, slots: Record<string, string>, budget: number) {
+// Both encoders account for the same header, first row and slot changes.
+// The default is the worker's normal per-message budget.
+export function segmentRunSpace(first: ScheduleSegment, budget = CALCULATION_RESULT_CHUNK_BYTES - ENVELOPE_BYTES) {
+  return budget - RUN_HEADER_BYTES - dataCost(first, budget)
+}
+export function slotChangeCost(offset: number, slots: Record<string, string>, budget: number) {
   return 16 + String(offset).length * 6 + dataCost(slots, budget)
 }
 const runFields = ['kind', 'index', 'count', 'first', 'values', 'work', 'beds']
@@ -78,59 +85,98 @@ function recordCost(record: CalculationDataRecord, budget: number) {
 interface EncodingContext {
   budget: number
   segments?: ScheduleSegment[]
+  packed?: ReturnType<WorkerSegmentRecorder['forTransfer']>
   workerOwned: boolean
   ancestors: Set<object>
+  append: (record: CalculationDataRecord, size?: number) => Generator<CalculationDataRecord[], void>
 }
 
-function * recordsFor(value: unknown, key: string | null, context: EncodingContext): Generator<CalculationDataRecord> {
-  const { budget, segments, ancestors, workerOwned } = context
+function packAt(rows: ScheduleSegment[], index: number, { budget, workerOwned }: EncodingContext) {
+  if (index + 1 >= rows.length) return
+  const available = segmentRunSpace(rows[index]!, budget)
+  if (available > 0) return packSegmentRun(rows, index, available, slotChangeCost, workerOwned)
+}
+
+function * batchesFor(value: unknown, key: string | null, context: EncodingContext): Generator<CalculationDataRecord[], void> {
+  const { budget, segments, ancestors, workerOwned, append } = context
   const valueRecord: CalculationDataRecord = { kind: 'value', key, value }
-  if (dataCost(valueRecord, budget) <= budget) {
-    yield valueRecord
+  const size = dataCost(valueRecord, budget, [], context.packed?.report)
+  if (size <= budget) {
+    // The private report cannot change between sizing and appending a subtree.
+    // Ordinary callers may have accessors, so retain the second read for them.
+    yield * append(valueRecord, workerOwned ? size : undefined)
     return
   }
   if (typeof value === 'string') {
-    yield { kind: 'string', key, length: value.length }
+    yield * append({ kind: 'string', key, length: value.length })
     // Six bytes per UTF-16 code unit also covers escaped control characters and CJK.
     const units = Math.floor((budget - 256) / 6)
-    for (let offset = 0; offset < value.length; offset += units) yield { kind: 'text', value: value.slice(offset, offset + units) }
-    yield { kind: 'close' }
+    for (let offset = 0; offset < value.length; offset += units) yield * append({ kind: 'text', value: value.slice(offset, offset + units) })
+    yield * append({ kind: 'close' })
     return
   }
   if (value === null || typeof value !== 'object') throw failure('单个报告字段超过分块预算')
   if (ancestors.size >= MAX_DEPTH || ancestors.has(value)) throw failure('报告层级过深或包含循环引用')
   ancestors.add(value)
   const keys = Object.keys(value)
-  yield { kind: 'open', key, container: Array.isArray(value) ? 'array' : 'object', entries: keys.length, ...(Array.isArray(value) ? { length: value.length } : {}) }
+  yield * append({ kind: 'open', key, container: Array.isArray(value) ? 'array' : 'object', entries: keys.length, ...(Array.isArray(value) ? { length: value.length } : {}) })
   // Only the actual dense simulation array uses packed samples. Unknown rows
   // and custom fields fall back to the general lossless format.
   const dense = key === 'segments' && value === segments && Array.isArray(segments) && keys.length === segments.length && keys.every((k, i) => k === String(i))
   for (let i = 0; i < keys.length; i++) {
     const childKey = keys[i]!
-    if (dense && i + 1 < segments.length) {
-      const available = budget - RUN_HEADER_BYTES - dataCost(segments[i], budget)
-      const run = available > 0 ? packSegmentRun(segments, i, available, changeCost, workerOwned) : undefined
+    if (context.packed && value === context.packed.report && childKey === 'segments') {
+      const { length, records } = context.packed
+      yield * append({ kind: 'open', key: childKey, container: 'array', entries: length, length })
+      for (const item of records) {
+        if (item.kind === 'value') {
+          yield * batchesFor(item.value, item.key, context)
+          continue
+        }
+        const size = recordCost(item, budget)
+        if (size <= budget) yield * append(item, size)
+        else {
+          // A caller can choose a smaller limit than the worker. Repack just
+          // this block and keep the original indices in the full report.
+          const restored = new Array<ScheduleSegment>(item.count)
+          appendSegmentRun(restored, 0, { ...item, index: 0 })
+          for (let j = 0; j < item.count; j++) {
+            const run = packAt(restored, j, context)
+            if (run) {
+              run.index += item.index
+              yield * append(run)
+              j += run.count - 1
+            } else yield * batchesFor(restored[j], String(item.index + j), context)
+          }
+        }
+      }
+      yield * append({ kind: 'close' })
+      continue
+    }
+    if (dense) {
+      const run = packAt(segments, i, context)
       if (run) {
-        yield run
+        yield * append(run)
         i += run.count - 1
         continue
       }
     }
-    yield * recordsFor((value as Record<string, unknown>)[childKey], childKey, context)
+    yield * batchesFor((value as Record<string, unknown>)[childKey], childKey, context)
   }
-  yield { kind: 'close' }
+  yield * append({ kind: 'close' })
   ancestors.delete(value)
 }
 
 /**
  * Only one posted chunk can be awaiting acknowledgement. The worker owns
  * its finished report and may prepare the next batch while the UI decodes.
- * Leave prepareNext off unless the entire input is private plain data with
- * no accessors or mutations. Ordinary callers keep their original read order.
+ * Leave prepareNext off unless the entire input is private and immutable.
+ * Only the worker's own recorder may supply deferred snapshots. Ordinary
+ * callers keep their original read order, including any accessors.
  */
 export function createCalculationResultSender(
   send: (message: CalculationResultMessage) => void,
-  options: { maxChunkBytes?: number; prepareNext?: boolean } = {},
+  options: { maxChunkBytes?: number; prepareNext?: boolean; recorder?: WorkerSegmentRecorder } = {},
 ) {
   const maxChunkBytes = options.maxChunkBytes ?? CALCULATION_RESULT_CHUNK_BYTES
   if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < MIN_CHUNK_BYTES || maxChunkBytes > CALCULATION_RESULT_CHUNK_BYTES) throw failure('分块预算无效')
@@ -154,20 +200,19 @@ export function createCalculationResultSender(
     if (used) throw failure('同一后台任务重复发送报告')
     used = true
     const complete: CalculationResultMessage = { type: 'complete', ...payload }
-    if (dataCost(complete, maxChunkBytes - ENVELOPE_BYTES) <= maxChunkBytes - ENVELOPE_BYTES) {
+    const overlap = options.prepareNext === true
+    const packed = overlap ? options.recorder?.forTransfer(payload.result.simulationReport, maxChunkBytes - ENVELOPE_BYTES) : undefined
+    if (!packed && dataCost(complete, maxChunkBytes - ENVELOPE_BYTES) <= maxChunkBytes - ENVELOPE_BYTES) {
       send(complete)
       return
     }
     send({ type: 'result-start', version: 1, maxChunkBytes })
-    const overlap = options.prepareNext === true
     // Keep at most one prepared batch and the record that crossed its boundary.
     function* batches(): Generator<CalculationDataRecord[], void> {
       const budget = maxChunkBytes - ENVELOPE_BYTES
-      const context = { budget, segments: payload.result.simulationReport?.segments, ancestors: new Set<object>(), workerOwned: overlap }
       let records: CalculationDataRecord[] = []
       let cost = ENVELOPE_BYTES
-      for (const record of recordsFor(payload, null, context)) {
-        const size = recordCost(record, budget)
+      function* append(record: CalculationDataRecord, size = recordCost(record, budget)) {
         if (size > budget) throw failure('单个报告字段超过分块预算')
         if (cost + size > maxChunkBytes) {
           yield records
@@ -177,6 +222,10 @@ export function createCalculationResultSender(
         records.push(record)
         cost += size
       }
+      yield * batchesFor(payload, null, {
+        budget, segments: packed ? undefined : payload.result.simulationReport?.segments,
+        ancestors: new Set<object>(), workerOwned: overlap, packed, append,
+      })
       if (records.length) yield records
     }
     const stream = batches()
@@ -214,17 +263,40 @@ export function createCalculationResultSender(
   return { acknowledge, sendResult }
 }
 
-type ContainerFrame = { kind: 'container'; key: string | null; value: Record<string, unknown> | unknown[]; expected: number; received: number }
+type ContainerFrame = { kind: 'container'; key: string | null; value: Record<string, unknown> | unknown[]; expected: number; received: number; runs?: SegmentRun[] }
 type TextFrame = { kind: 'text'; key: string | null; expected: number; received: number; parts: string[] }
 
-/** Assemble into the final data tree, retaining no second report or complete JSON string. */
-export function createCalculationResultReceiver() {
+function expandRows(rows: unknown[], runs: SegmentRun[]) {
+  for (const run of runs) appendSegmentRun(rows, run.index, run)
+  runs.length = 0
+}
+
+// Keep only the received blocks and the array. No worker or receiver state is
+// needed if the user exports a previous report after another calculation.
+function deferRows(report: object, rows: unknown[], runs: SegmentRun[]) {
+  function publish(value: unknown) {
+    Object.defineProperty(report, 'segments', { value, enumerable: true, writable: true, configurable: true })
+  }
+  Object.defineProperty(report, 'segments', {
+    enumerable: true, configurable: true,
+    get() {
+      expandRows(rows, runs)
+      if (Object.getOwnPropertyDescriptor(report, 'segments')?.configurable) publish(rows)
+      return rows
+    },
+    set: publish,
+  })
+}
+
+/** Only opt in for privately owned, structured-cloned worker messages. */
+export function createCalculationResultReceiver({ deferSegments = false } = {}) {
   let state: 'idle' | 'receiving' | 'complete' | 'failed' = 'idle'
   let maxChunkBytes = CALCULATION_RESULT_CHUNK_BYTES
   let chunks = 0
   let recordCount = 0
   let root: unknown
   let hasRoot = false
+  let deferred: { report: object; rows: unknown[]; runs: SegmentRun[] } | undefined
   const stack: (ContainerFrame | TextFrame)[] = []
   function assign(key: string | null, value: unknown): void {
     const parent = stack[stack.length - 1]
@@ -234,7 +306,21 @@ export function createCalculationResultReceiver() {
       hasRoot = true
       return
     }
-    if (parent.kind !== 'container' || typeof key !== 'string' || parent.received >= parent.expected || own(parent.value, key)) throw failure('报告字段重复或层级错误')
+    if (parent.kind !== 'container' || typeof key !== 'string' || parent.received >= parent.expected) throw failure('报告字段重复或层级错误')
+    // Dense, in-order ledger and event arrays dominate the non-packed records.
+    // Missing indices cannot invoke an inherited setter. All other keys still
+    // use the generic checks, including sparse and previously assigned indices.
+    if (Array.isArray(parent.value) && parent.received < parent.value.length && key === String(parent.received) && !(key in parent.value)) {
+      parent.value[parent.received++] = value
+      return
+    }
+    // An out-of-order key can overlap a packed range. Restore the pending
+    // indices before the ordinary own-property check, including for 'open'.
+    if (parent.runs && Array.isArray(parent.value)) {
+      expandRows(parent.value, parent.runs)
+      delete parent.runs
+    }
+    if (own(parent.value, key)) throw failure('报告字段重复或层级错误')
     if (Array.isArray(parent.value) && /^(0|[1-9]\d*)$/.test(key) && Number(key) >= parent.value.length) throw failure('报告数组索引越界')
     // defineProperty preserves __proto__/constructor keys without invoking setters.
     Object.defineProperty(parent.value, key, { value, enumerable: true, writable: true, configurable: true })
@@ -245,7 +331,14 @@ export function createCalculationResultReceiver() {
     else if (record.kind === 'segment-run') {
       const frame = stack[stack.length - 1]
       if (frame?.kind !== 'container' || frame.key !== 'segments' || !Array.isArray(frame.value) || frame.expected !== frame.value.length) throw failure('时间段分块层级无效')
-      appendSegmentRun(frame.value, frame.received, record)
+      if (frame.runs || (deferSegments && frame.received === 0 && stack.length === 4
+        && stack[1]?.key === 'result' && stack[2]?.key === 'simulationReport')) {
+        validateSegmentRun(frame.value.length, frame.received, record)
+        frame.runs ??= []
+        frame.runs.push(record)
+      } else {
+        appendSegmentRun(frame.value, frame.received, record)
+      }
       frame.received += record.count
     } else if (record.kind === 'open') {
       if (stack.length >= MAX_DEPTH || !Number.isSafeInteger(record.entries) || record.entries < 0) throw failure('报告容器计数无效')
@@ -266,6 +359,11 @@ export function createCalculationResultReceiver() {
       const frame = stack.pop()
       if (!frame || frame.received !== frame.expected) throw failure('报告容器或文本尚未完整')
       if (frame.kind === 'text') assign(frame.key, frame.parts.join(''))
+      else if (frame.runs && Array.isArray(frame.value)) {
+        const parent = stack[stack.length - 1]
+        if (parent?.kind !== 'container') throw failure('时间段分块层级无效')
+        deferred = { report: parent.value, rows: frame.value, runs: frame.runs }
+      }
     } else throw failure('报告记录类型无效')
   }
   function payload(value: unknown): CalculationResultPayload {
@@ -304,12 +402,17 @@ export function createCalculationResultReceiver() {
       }
       if (message.type !== 'result-end' || message.chunks !== chunks || message.records !== recordCount || !hasRoot || stack.length) throw failure('报告被截断或完成计数不一致')
       const complete = payload(root)
+      if (deferred) {
+        deferRows(deferred.report, deferred.rows, deferred.runs)
+        deferred = undefined
+      }
       root = undefined
       state = 'complete'
       return { complete }
     } catch (error) {
       state = 'failed'
       root = undefined
+      deferred = undefined
       stack.length = 0
       throw error
     }

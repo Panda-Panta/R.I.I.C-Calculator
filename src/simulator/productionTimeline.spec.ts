@@ -25,6 +25,29 @@ function assertNativeManufactureReserve(report:NonNullable<ReturnType<typeof sim
  expect(stock).toBeCloseTo(report.drones.stock,7)
 }
 describe('joint production event clock',()=>{
+ it('keeps the original morale endpoint bit for bit when a gold batch splits the interval',()=>{
+  const ws=createDefaultWorkspace(),rooms=ws.mainPlan.facilities
+  for(const room of Object.values(rooms)){room.level=0;room.slots=[]}
+  const id='char_253_greyy'
+  Object.assign(rooms.room_1_1,{level:3,product:'gold'})
+  Object.assign(rooms.room_1_3,{level:3,slots:[{occupant:{kind:'operator',operatorId:id},groupId:null,replacements:[]}]})
+  ws.mainPlan.conf.workaholic=[id]
+  const schedule=compileRosterSchedule(ws,{idleOperators:[],operatorMorale:{[id]:13}})
+  const options={sampleHours:1.5,maxStepHours:.25,recordSegments:true,consumptionOverrides:{[id]:.75}}
+  const plain=simulateSchedule(schedule,options)
+  const split=simulateSchedule(schedule,{...options,production:{droneTarget:'none'}})
+  expect(plain.success&&split.success).toBe(true)
+  expect(split.production!.manufacturing[0]!.completedItems).toBe(1)
+  const whole=plain.segments.find(s=>s.start<1.2&&s.end>1.2)!
+  const second=split.segments.find(s=>s.start>whole.start&&s.end===whole.end)!
+  expect(second.start).toBeCloseTo(1.2,12)
+  const expected=plain.segments.find(s=>s.start===whole.end)!.morale[id]!
+  // Repeating the multiply and add on the second part differs by one ULP.
+  expect(second.morale[id]!-.75*(second.end-second.start)).not.toBe(expected)
+  expect(split.segments.find(s=>s.start===whole.end)!.morale[id]).toBe(expected)
+  expect(split.operators).toEqual(plain.operators)
+ })
+
  it('collects waiting trades through a later native notification action',()=>{
   const s=emptyBase();s.rooms=s.rooms.filter(r=>['room_1_1','room_3_1','room_3_2'].includes(r.roomId))
   s.rooms.filter(r=>r.type==='trading').forEach(r=>r.level=1)

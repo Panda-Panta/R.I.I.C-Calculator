@@ -31,6 +31,21 @@ function fixture(groupHole=false,padding='known'){
  return {room,agents,data,task,queue,operators,trace,ensure,marker,restore:()=>{physical=[...agents];observe()}}
 }
 describe('actual alpha default dorm recovery ordering',()=>{
+ it('updates the initial admission only after verifying the actual temporary occupants',()=>{
+  const {room,agents,data,operators,task,queue}=fixture()
+  const observed={current:data.currentRoom(room,true)!}
+  const order=(names:string[])=>{
+   for(const name of ['R','Q'])if(!names.includes(name)){
+    operators[name]!.currentRoom='';operators[name]!.currentIndex=-1
+   }
+  }
+  expect(()=>ensureMowerDormRecovery(data,queue,task,room,agents,{arrangeTemporary:()=>{}},observed)).toThrow('Mower dorm recovery ordering observation failed')
+  expect(observed.current).toEqual(agents)
+  expect(data.recoveryOrderVersion).toBe(0)
+  expect(ensureMowerDormRecovery(data,queue,task,room,agents,{arrangeTemporary:order},observed)).toBe(true)
+  expect(observed.current).toEqual(['M0','M1','H','',''])
+  expect(operators.H!.dormRecoveryIndex).toBe(2)
+ })
  it.each([false,true])('confirms a fixed same-group recovery bed before any later Free target (later Free=%s)',later=>{
   const room='dormitory_1',names=['Manager','Worker','Keeper',...(later?['Other']:[])]
   const operators:Record<string,MowerOperatorState>={

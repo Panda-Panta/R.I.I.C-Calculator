@@ -20,6 +20,38 @@ function scenario(native=false,outputMode:'potential'|'settled'='potential'){
  return {state,frame,controller}
 }
 describe('native order I/O observes the shared production state',()=>{
+ it('marks warmup while all timers run and rechecks the next batch after an intervening drone action',()=>{
+  const workspace=createDefaultWorkspace()
+  workspace.mainPlan.facilities.room_1_1.product='gold'
+  workspace.mainPlan.facilities.room_1_1.slots=[]
+  const schedule=compileRosterSchedule(workspace)
+  schedule.rooms=schedule.rooms.filter(r=>r.roomId==='room_1_1')
+  const state=createRosterRuntime(compiledScheduleToRuntimeConfig(schedule))
+  const config=projectScheduleState(schedule,state),active=new Set<string>(),morale=new Map<string,number>()
+  const evaluations=Object.fromEntries(config.rooms.map(room=>[room.id,evaluateOperators(room,config,active,morale)]))
+  const frame=():ProductionFrame=>({time:state.time,config,active,morale,evaluations,staticEvaluationKey:1})
+  const timeline=createProductionTimeline(schedule,state,{initialResources:{drone:100},droneTarget:'none'},.05,()=>{},true)
+  timeline.settle(frame)
+  timeline.advance(.05,frame())
+  state.time=.05
+  timeline.settle(frame,()=>true)
+  const opening=timeline.report().drones.stock
+  // 72 base minutes minus 3 natural minutes leaves 69. Spending 22 drones
+  // leaves only 3, inside a step previously too small to reach this batch.
+  expect(timeline.nextStep(.055,frame)).toBe(.055)
+  timeline.nativeSpendManufacturingDrones('room_1_1',22)
+  const dt=timeline.nextStep(.055,frame)
+  expect(dt).toBe(.05)
+  timeline.advance(dt,frame())
+  state.time+=dt
+  timeline.settle(frame,()=>true)
+  const report=timeline.report()
+  expect(report.sample.opening.drone).toBe(opening)
+  expect(report.sample.outflows.drone).toBe(22)
+  expect(report.sample.completed.gold).toBe(1)
+  expect(report.manufacturing[0]!.remainingBaseMinutes).toBe(72)
+ })
+
  it('keeps live observation getters local when states are inherited or proxied',()=>{
   const a=scenario(true),b=scenario(false)
   const proxy=new Proxy(a.state,{})

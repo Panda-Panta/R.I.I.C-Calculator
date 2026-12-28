@@ -1,5 +1,6 @@
 import {mowerCoveredRecoveryPending,completeMowerDepartedRecovery} from './mowerBackupDepartureRecovery'
 import {mowerDormCandidateMoodForOp} from './mowerDormMood'
+import {mowerSettledIdleBed} from './mowerObservations'
 import {normalizeMowerSharedArrangement,mowerSameGroupPrimaryReplacement,mowerArrangementGroupTransitions} from './mowerSharedGroups'
 import {admitMowerDerivedTasks} from './mowerTaskDerivation'
 import {mowerActiveUrgentRecoveryNames} from './mowerUrgentRecovery'
@@ -52,7 +53,7 @@ function admitCorrectionPlan(
    meta.dormSuppressed=dormSuppressed;meta.empty=true;meta.usedPending=usedPending
    if(trackValidUntil&&!dormSuppressed&&!usedPending){
     const dorms=data.dorms,groupDorms=data.groupDorms,now=data.nowMicros
-    for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.name&&b.timeMicros!==undefined){if(b.timeMicros<=now){validUntilMicros=-Infinity;break}if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros}}
+    for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.name&&b.timeMicros!==undefined){if(b.timeMicros<=now){if(mowerSettledIdleBed(data,b))continue;validUntilMicros=-Infinity;break}if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros}}
     for(let i=0;i<groupDorms.length;i++){const b=groupDorms[i]!;if(b.name&&b.timeMicros!==undefined){if(b.timeMicros<=now){validUntilMicros=-Infinity;break}if(b.timeMicros<validUntilMicros)validUntilMicros=b.timeMicros}}
     meta.validUntilMicros=validUntilMicros
    }else meta.validUntilMicros=-Infinity
@@ -329,7 +330,8 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
    setSlot(plan,dataPlan,room,index,name)
   }
  }
- const ops=data.operatorList(),opsLen=ops.length
+ // The train busy check also sees low-priority registrations.
+ const ops=hasBusy?data.operatorList():data._roleList('primary'),opsLen=ops.length
  const hasMulti=alpha&&data.hasMultiGroup()
  let miss:MowerOperatorState[]|undefined
  let offDutyOps:MowerOperatorState[]|undefined

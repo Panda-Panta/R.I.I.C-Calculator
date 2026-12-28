@@ -147,6 +147,10 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
  let recycle: ReturnType<typeof createRecycleTimeline> | undefined
  let synchronizedInitialized=false,lastSyncedStaticKey=-1,lastSyncedRecycleLevel=0
  let lastSyncedRooms:AppConfig['rooms']|undefined
+ // A strictly positive minimum means every active timer was still running
+ // after the last advance. A batch boundary, blockage, full settlement or
+ // native action invalidates it before any timer can be restarted or shortened.
+ let runningMinimum=0,advanceMutation=-1
  let maxRoomSkillBonus=0,maxObservedEff=500
  let opening:ResourceAmounts|undefined=warmupHours===0?{...ledger.balances}:undefined,openingIn:ResourceAmounts={},openingOut:ResourceAmounts={}
  let completedOrderLmd=0
@@ -564,34 +568,30 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
     }
    }
   }
+  const settleStatic=():boolean=>{
+   if(advanceMutation!==nativeMutationVersion||runningMinimum<=EPS){
+    if(hasPendingTradeWork())return false
+    settleStaticManufacturesOnly()
+   }
+   if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
+   if(!opening&&state.time>=warmupHours-EPS)markObservation()
+   return true
+  }
   const settle=(getFrame:()=>ProductionFrame,isStaticUnchanged?:(staticKey:number,rooms:AppConfig['rooms']|undefined,recycleLevel:number)=>boolean)=>{
    let frame:ProductionFrame
    if(nativeScheduler&&!switchSettings.enable&&synchronizedInitialized){
-    if(isStaticUnchanged!==undefined&&isStaticUnchanged(lastSyncedStaticKey,lastSyncedRooms,lastSyncedRecycleLevel)){
-     if(!hasPendingTradeWork()){
-      settleStaticManufacturesOnly()
-      if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
-      if(!opening&&state.time>=warmupHours-EPS)markObservation()
-      return
-     }
-    }
+    if(isStaticUnchanged?.(lastSyncedStaticKey,lastSyncedRooms,lastSyncedRecycleLevel)&&settleStatic())return
     frame=getFrame()
     if(
      frame.staticEvaluationKey!==undefined&&
      frame.staticEvaluationKey===lastSyncedStaticKey&&
      frame.config.rooms===lastSyncedRooms&&
-     (frame.config.facilities.recycle??0)===lastSyncedRecycleLevel
-    ){
-     if(!hasPendingTradeWork()){
-      settleStaticManufacturesOnly()
-      if(state.time>=nextDailyClear-EPS)nextDailyClear=(Math.floor((state.time+EPS)/24)+1)*24
-      if(!opening&&state.time>=warmupHours-EPS)markObservation()
-      return
-     }
-    }
+     (frame.config.facilities.recycle??0)===lastSyncedRecycleLevel&&settleStatic()
+    )return
    }else{
     frame=getFrame()
    }
+   runningMinimum=0
    synchronize(frame);synchronizeProducts(frame);finish(frame)
    let collectedAny=false
    if(!nativeScheduler&&(interval===0||state.time>=nextCollection-EPS)){
@@ -623,6 +623,7 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    if(nativeScheduler&&!switchSettings.enable&&!recycle&&synchronizedInitialized&&dt>0){
     const effUpper=Math.max(20,(maxRoomSkillBonus+1000)/100,maxObservedEff*2/100)
     const maxWork=dt*60*effUpper
+    if(advanceMutation===nativeMutationVersion&&runningMinimum>maxWork)return dt
     let mayFinish=false
     for(let i=0;i<manufactureList.length;i++){
      const ms=manufactureList[i]!.state
@@ -765,6 +766,8 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    return dt
   }
   const advance=(hours:number,frame:ProductionFrame)=>{
+   runningMinimum=0
+   let minimum=Infinity
    if(recycle)recycle.advance(hours,getRecycleEff(frame))
    const minutes=hours*60
    const evals=frame.evaluations
@@ -782,14 +785,16 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
    for(let i=0;i<manufactureList.length;i++){
     const m=manufactureList[i]!
     const ms=m.state
-    if(ms.blockedByStorage){m.blockedHours+=hours;continue}
-    if(ms.awaitingPayment){m.blockedMaterialHours+=hours;continue}
+    if(ms.blockedByStorage){minimum=0;m.blockedHours+=hours;continue}
+    if(ms.awaitingPayment){minimum=0;m.blockedMaterialHours+=hours;continue}
     const effPct=evals[m.roomId]!.efficiencyPercent
     if(effPct>maxObservedEff)maxObservedEff=effPct
     const work=minutes*effPct/100
     if(work>=0&&ms.remainingBaseMinutes-work>EPS){
      ms.remainingBaseMinutes-=work
+     if(ms.remainingBaseMinutes<minimum)minimum=ms.remainingBaseMinutes
     }else{
+     minimum=0
      advanceManufacture(m,work)
     }
    }
@@ -804,10 +809,14 @@ export function createProductionTimeline(schedule:CompiledSchedule,state:Runtime
      const natural=minutes*(active.base.efficiencyAffected?eff:1)
      const rem=active.remainingBaseMinutes-natural
      active.remainingBaseMinutes=rem>0?rem:0
-    }else if(!t.disabled){
-     t.blockedHours+=hours
+     if(active.remainingBaseMinutes<minimum)minimum=active.remainingBaseMinutes
+    }else{
+     minimum=0
+     if(!t.disabled)t.blockedHours+=hours
     }
    }
+   runningMinimum=minimum
+   advanceMutation=nativeMutationVersion
   }
   const report=():ProductionReport=>{
    if(pendingFastDroneGenerated>0)flushFastDroneGenerated()

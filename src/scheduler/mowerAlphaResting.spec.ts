@@ -170,6 +170,22 @@ describe('group standby morale does not drive shifts',()=>{
 })
 
 describe('alpha ordinary rest eligibility',()=>{
+ it('uses registration order for tied remaining mood when only one bed is available',()=>{
+  const worker=(name:string,index:number,mood:number,lowerLimit:number)=>new MowerOperatorState({
+   name,room:'work',index,replacement:['R'+name],operatorType:'high',restingPriority:'high',currentRoom:'work',currentIndex:index,
+   mood,lowerLimit,timeStampMicros:name==='Unknown'?undefined:0,
+  })
+  const operators={
+   B:worker('B',1,10,5),Unknown:worker('Unknown',2,0,0),A:worker('A',0,7,2),
+   RA:new MowerOperatorState({name:'RA',mood:24,timeStampMicros:0}),
+   RB:new MowerOperatorState({name:'RB',mood:24,timeStampMicros:0}),
+  }
+  const data=new MowerSchedulingData({alpha:true,operators,plan:{work:['A','B','Unknown'],dormitory_1:['Free']},dorms:[new MowerDormState(['dormitory_1',0])],nowMicros:0})
+  const queue=new MowerTaskQueue(),plan=mowerResting(data,queue)
+  expect(plan.work).toEqual(['Current','RB','Current'])
+  expect(data.dorms[0]!.name).toBe('B')
+  expect(queue.tasks.find(t=>t.type.key==='SHIFT_OFF')?.plan).toBe(plan)
+ })
  it.each([
   {customMoodLimit:false,mood:15.5,eligible:false},
   {customMoodLimit:false,mood:15,eligible:true},

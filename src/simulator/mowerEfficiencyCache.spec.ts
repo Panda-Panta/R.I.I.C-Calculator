@@ -40,6 +40,31 @@ function perceptionPair(manu:string[],trade:string[],control:string[],dorm:strin
 }
 
 describe('production efficiency caches follow actual mood skill boundaries',()=>{
+ it('restores the original room and control bonuses after staggered shifts',()=>{
+  const ws=emptyWorkspace(),f=ws.mainPlan.facilities
+  Object.assign(f.central,{level:5,slots:[{...slot('阿米娅'),replacements:[id('芬')]}]})
+  Object.assign(f.room_3_1,{level:3,slots:[slot('12F')]})
+  Object.assign(f.room_1_1,{level:3,slots:[{...slot('白雪'),replacements:[id('夜刀')]}]})
+  const free=()=>({occupant:{kind:'free'},groupId:null,replacements:[]})
+  Object.assign(f.dormitory_1,{level:5,slots:[slot('杜林'),slot('黑角'),free(),free()]})
+  ws.mainPlan.conf.workaholic=[id('12F')]
+  const report=simulateSchedule(compileRosterSchedule(ws,{idleOperators:[]}),{
+   schedulingModel:'mower-alpha',sampleHours:6,maxStepHours:.25,recordSegments:true,
+   consumptionOverrides:{[id('阿米娅')]:4,[id('白雪')]:3,[id('12F')]:0,[id('夜刀')]:0,[id('芬')]:0},
+   production:{outputMode:'potential',droneTarget:'none',seed:42},
+  })
+  expect(report.success,JSON.stringify(report.diagnostics)).toBe(true)
+  // Amiya contributes 7% to trade, Yato contributes 15% to gold.
+  // The original pair returns after visiting each intermediate combination.
+  const changes:number[][]=[]
+  for(const s of report.segments){
+   const trade=s.efficiencyPercent.room_3_1!,gold=s.efficiencyPercent.room_1_1!
+   const previous=changes[changes.length-1]
+   if(previous?.[0]!==trade||previous[1]!==gold)changes.push([trade,gold])
+  }
+  expect(changes).toEqual([[108,101],[101,101],[101,116],[108,116],[108,101]])
+ })
+
  it('updates Gladiia and Dolris grants when another factory and a dorm change with the same control team',()=>{
   const ws=emptyWorkspace(),f=ws.mainPlan.facilities
   const control=['歌蕾蒂娅','若叶睦','三角初华']

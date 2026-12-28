@@ -8,14 +8,17 @@ export type MowerDependencyReturnAdmission=(data:MowerSchedulingData,retained:Mo
 
 /** Admit only derived moves independent of failed or resumed remaining arrangements. */
 export function admitMowerDerivedTasks(data:MowerSchedulingData,pending:readonly MowerTask[],candidates:MowerTask[],dependencyReturn?:MowerDependencyReturnAdmission):MowerTask[]{
- const waitingGroups=new Set([...data.waitingRecoveryNames].map(name=>data.operators[name]?.group).filter(Boolean))
+ const waitingGroups=data.waitingRecoveryNames.size?new Set([...data.waitingRecoveryNames].map(name=>data.operators[name]?.group).filter(Boolean)):undefined
  candidates=candidates.filter(task=>{
   if(task.type!==T.SHIFT_ON)return true
-  for(const [room,row] of Object.entries(task.plan)){
-   row.forEach((name,index)=>{const actor=name==='Free'?data.currentOperator(room,index)?.name:name;if(actor&&(data.waitingRecoveryNames.has(actor)||waitingGroups.has(data.operators[actor]?.group)))row[index]='Current'})
+  let active=false
+  for(const room in task.plan){
+   const row=task.plan[room]!
+   if(waitingGroups)row.forEach((name,index)=>{const actor=name==='Free'?data.currentOperator(room,index)?.name:name;if(actor&&(data.waitingRecoveryNames.has(actor)||waitingGroups.has(data.operators[actor]?.group)))row[index]='Current'})
    if(row.every(name=>name==='Current'||name===''))delete task.plan[room]
+   else active=true
   }
-  return Object.keys(task.plan).length>0
+  return active
  })
  const retained=pending.filter(task=>task.retainsExecution)
  if(!retained.length)return candidates

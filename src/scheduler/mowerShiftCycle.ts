@@ -582,6 +582,23 @@ export function recordMowerDormAdmissionSingle(data:MowerSchedulingData,step:Mow
   }
  }
 }
+/** Resting owns its queue for exactly one pass. Ordinary pending tasks are
+ * read-only: removeDerived drops the old returns/releases before writing any
+ * versions or merging releases. A retained task can expose the whole queue
+ * to dependencyReturn and a group request can survive removeDerived. Keep
+ * full isolation in both cases, including structured replacement checks. */
+function previewRestingQueue(pending:MowerTask[]):MowerTaskQueue {
+ const queue=new MowerTaskQueue()
+ for(let i=0;i<pending.length;i++){
+  const t=pending[i]!
+  if(t.retainsExecution||t.backupGroupRequest||t.replacementCheck!==undefined){
+   queue.tasks=pending.map(cloneMowerShiftTask)
+   return queue
+  }
+ }
+ if(pending.length)queue.tasks=pending.slice()
+ return queue
+}
 export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,queue:MowerTaskQueue,model:MowerShiftModel,options:MowerRestingOptions={},dependencyProofs:ReadonlyMap<MowerTask,MowerTaskPlan>=EMPTY_PROOFS):void{
  delete task.previewReturnVeto
  if(task.backupShiftActive||task.arrangementStarted)return
@@ -696,7 +713,6 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
  const isDormReplacement=(name:string)=>{const op=simulation.operators[name];return !!op&&isDormRoom(op.currentRoom)&&simulation.dormReplacementForSlot(name,op.currentRoom,op.currentIndex)}
  const isMasteryBusy=(name:string)=>simulation.busyRestingNames.has(name)
  const restingOpts:MowerRestingOptions={...options,returning,returningGroups,isDormReplacement,isMasteryBusy}
- const localQueue=new MowerTaskQueue()
  const hasOptReservedNames=!!options.reservedNames?.size,hasOptReservedSlots=!!options.reservedSlots?.size
  for(let pass=0;pass<64;pass++){
   prepareMowerShiftBackup(simulation,step,model,pending)
@@ -793,9 +809,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    seen!.add(key)
   }
   const previousLocalTaskCount=pending.length
-  const clonedTasks:MowerTask[]=[]
-  for(let i=0;i<previousLocalTaskCount;i++)clonedTasks.push(cloneMowerShiftTask(pending[i]!))
-  localQueue.tasks=clonedTasks
+  const localQueue=previewRestingQueue(pending)
   const rest=mowerResting(simulation,localQueue,restingOpts)
   // Native collects the appended suffix by its original length. Metadata may
   // remove an older task in the same pass; retain that exact classification boundary.

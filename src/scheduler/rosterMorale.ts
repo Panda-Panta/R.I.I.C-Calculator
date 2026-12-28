@@ -92,6 +92,56 @@ function isStrictlyIncreasing(arr: number[]): boolean {
 const placedRatesScratch = new Map<string, number>()
 const seenOperatorsScratch = new Set<string>()
 
+/**
+ * Stable dense keys let us remember the last key index at each physical slot.
+ * Recreate when keys change. Split intervals may retain the old active order,
+ * so only the lookup object and numeric advance indices are reused.
+ */
+export function createIndexedMoraleScratch(keys: readonly string[], indices: ReadonlyMap<string, number>, values: readonly number[]) {
+  const byId: Record<string, number> = Object.create(null)
+  const previous: string[] = [], slots: number[] = []
+  const seen = new Uint8Array(keys.length), advance = new Int32Array(keys.length)
+  const moving = { index: new Int32Array(keys.length), count: 0 }
+  const fill = (s: RuntimeState, work: Readonly<Record<string, number>>, recovery: Readonly<Record<string, number>>) => {
+    const { positions, beds, fiammetta } = s.config
+    const count = beds.length + positions.length
+    const ids: string[] = [], rates: number[] = []
+    moving.count = 0
+    seen.fill(0)
+    // Beds win during transfers. Clear a departed operator only if it hasn't
+    // already appeared in an earlier slot, including a slot with rate zero.
+    const len = Math.max(count, previous.length)
+    for (let i = 0; i < len; i++) {
+      const p = i < beds.length || i >= count ? undefined : positions[i - beds.length]!
+      const id = i >= count ? '' : (p ? positionOccupant(s, p) : bedOccupant(s, beds[i]!)) ?? ''
+      let idx = slots[i]!
+      if (previous[i] !== id) {
+        const old = previous[i]
+        if (old && idx >= 0 && !seen[idx]) (byId as Partial<Record<string, number>>)[old] = undefined
+        idx = id ? indices.get(id) ?? -1 : -1
+        slots[i] = idx
+        previous[i] = id
+      }
+      if (idx < 0 || seen[idx] || values[idx] === undefined) continue
+      seen[idx] = 1
+      const rate = p && !p.dormitory ? -(work[id] ?? 0) : id === fiammetta?.operatorId ? 2 : (recovery[id] ?? 0)
+      if (!Number.isFinite(rate)) throw new Error(`Non-finite morale rate: ${id}`)
+      byId[id] = rate === 0 ? 0 : rate
+      if (rate === 0) continue
+      // Keep every active rate for event queries and saved endpoints. Ordinary
+      // integration need not revisit an exact endpoint with an outward rate.
+      if (rate < 0 ? values[idx] !== 0 : values[idx] !== 24) moving.index[moving.count++] = ids.length
+      advance[ids.length] = idx
+      ids.push(id)
+      rates.push(rate)
+    }
+    previous.length = slots.length = count
+    activeMoraleRatesCache.set(byId, { ids, rates, unsnappedZeroIds: [] })
+    return byId
+  }
+  return { keys, advance, fill, moving }
+}
+
 /** Fast internal derivative table for simulation hot loops with known work/recovery snapshots. */
 export function createActiveMoraleDerivatives(
   s: RuntimeState,

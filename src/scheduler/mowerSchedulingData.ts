@@ -1,6 +1,6 @@
 import type {BackupGroupState} from './backupGroups'
 import {mowerNormalRestGroups} from '../domain/mowerRosterRules'
-import {mowerDormCandidateMood} from './mowerDormMood'
+import {mowerDormCandidateMood,mowerDormCandidateMoodForOp} from './mowerDormMood'
 import type {MowerBackupGroupTask} from '../domain/mowerBackupGroupTasks'
 import {isMowerRunOrderOperator,isTradeRunOrderOperator} from '../domain/shiftRunPolicy'
 import {mowerRestingBindingGroups,mowerSharedReplacements,mowerSameGroupPrimaryReplacement} from './mowerSharedGroups'
@@ -20,7 +20,32 @@ interface PosRoomBucketsView {byRoom:RoomPositionReader;epoch:number}
 interface DormPosEntry {entry:[number,MowerDormState];isGroup:boolean;next:DormPosEntry|undefined}
 interface DormPosIndex {dorms:MowerDormState[];dormsLen:number;groupDorms:MowerDormState[];groupDormsLen:number;byRoom:Record<string,(DormPosEntry|undefined)[]|undefined>}
 interface ArraySetCache {arr:readonly string[];len:number;set:Set<string>}
+type RosterRole='primary'|'workers'|'exhaust'|'multi'
+interface RosterOrdinals extends Record<RosterRole,number[]> {groups:string[]}
+// A projection clones operators in registration order. Share only ordinals,
+// never a reference to a different projection's mutable operator.
+function compileRosterOrdinals(ops:readonly MowerOperatorState[]):RosterOrdinals {
+ const primary:number[]=[],workers:number[]=[],exhaust:number[]=[],multi:number[]=[]
+ const groups=new Set<string>()
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(op.operatorType==='high'){
+   primary.push(i)
+   if(!op.room.startsWith('dorm'))workers.push(i)
+  }
+  if(op.exhaustRequire)exhaust.push(i)
+  if(op.multiGroup){
+   multi.push(i)
+   for(const binding of op.groupBindings)if(binding.group)groups.add(binding.group)
+  }else if(op.group)groups.add(op.group)
+ }
+ return {primary,workers,exhaust,multi,groups:[...groups]}
+}
 interface SchedulingDataCache {
+ privateRoster:boolean
+ ordinals:RosterOrdinals|undefined
+ roles:Partial<Record<RosterRole,readonly MowerOperatorState[]>>|undefined
+ pendingArrival:MowerOperatorState|undefined
  opList:MowerOperatorState[]
  syncedConstructEpoch:number
  posByRoom:Record<string,RoomPositionBucket|undefined>
@@ -44,13 +69,15 @@ interface SchedulingDataCache {
 const DATA_CACHE=Symbol('MowerSchedulingData.cache')
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
 const EMPTY_STRING_ARRAY:readonly string[]=[]
+const EMPTY_OPS:readonly MowerOperatorState[]=[]
 const EMPTY_PENDING_TRANSITIONS:Record<string,boolean>=Object.freeze({})
 const DATA_FAST_CLONE=Symbol('MowerSchedulingData.cloneForProjection')
+const LINEAR_NAME_LIMIT=4
 let dataCloneSource:MowerSchedulingData|undefined
 function cachedArrayHas(arr:readonly string[],name:string,cache:ArraySetCache|undefined,save:(next:ArraySetCache)=>void):boolean {
  const len=arr.length
  if(len===0)return false
- if(len<=4){
+ if(len<=LINEAR_NAME_LIMIT){
   for(let i=0;i<len;i++)if(arr[i]===name)return true
   return false
  }
@@ -123,6 +150,9 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    this.standbyNames=src.standbyNames
    this.plan=src.plan
    const srcOps=src.operators
+   // The simulator only appends freshly constructed registrations. Switching
+   // plans replaces the data instance. Keep deletion checks for open rosters.
+   const openRoster=!srcCache.privateRoster
    const newOps:Record<string,MowerOperatorState>=Object.create(null)
    const newOpList=new Array<MowerOperatorState>(len)
    const byRoom:Record<string,RoomPositionBucket|undefined>=Object.create(null)
@@ -131,7 +161,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    for(let i=0;i<len;i++){
     const orig=srcList[i]!
     const name=orig.name
-    if(srcOps[name]!==orig){deletedAny=true;continue}
+    if(openRoster&&srcOps[name]!==orig){deletedAny=true;continue}
     const cloned=cloneOperatorForOwner(orig,this,alpha)
     newOps[name]=cloned
     newOpList[outLen++]=cloned
@@ -195,6 +225,10 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    this.emergencyDormAgents=src.emergencyDormAgents
    const canShareOpCaches=!deletedAny&&srcCache.opList!==undefined&&srcCache.opList.length===len
    this[DATA_CACHE]={
+    privateRoster:srcCache.privateRoster,
+    ordinals:canShareOpCaches?srcCache.ordinals:undefined,
+    roles:undefined,
+    pendingArrival:undefined,
     opList:newOpList,
     syncedConstructEpoch:mowerOperatorConstructEpoch,
     posByRoom:byRoom,
@@ -329,6 +363,10 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   this.reservedProductBeds=o.reservedProductBeds??new Map()
   this.emergencyDormAgents=o.emergencyDormAgents??new Set()
   this[DATA_CACHE]={
+   privateRoster:false,
+   ordinals:undefined,
+   roles:undefined,
+   pendingArrival:undefined,
    opList:initialOps,
    syncedConstructEpoch:mowerOperatorConstructEpoch,
    posByRoom:byRoom,
@@ -357,15 +395,33 @@ export class MowerSchedulingData implements MowerOperatorOwner {
    if(op.shiftGroup){op.group=op.shiftGroup;op.replacement=op.replacementsForGroup(op.group).slice()}
   }
  }
- /** @internal */ _invalidatePositionIndex():void{this[DATA_CACHE].posIndexDirty=true;this.posMutationEpoch++}
+ /** @internal Only the built-in simulator owns its operator records exclusively. */
+ _usePrivateRoster():void{this[DATA_CACHE].privateRoster=true}
+ /** @internal Only the built-in clock owns all mutations of this roster. */
+ _isPrivateRoster():boolean{return this[DATA_CACHE].privateRoster}
+ /** @internal */ _invalidatePositionIndex():void{const c=this[DATA_CACHE];c.pendingArrival=undefined;c.posIndexDirty=true;this.posMutationEpoch++}
  /** @internal */ _onOperatorPositionChanged(op:MowerOperatorState,oldRoom:string,oldIndex:number,newRoom:string,newIndex:number):void{
   this.posMutationEpoch++
   const c=this[DATA_CACHE]
-  if(c.posIndexDirty)return
-  if(c.posHasCollision){c.posIndexDirty=true;return}
   const byRoom=c.posByRoom
   const epoch=c.posEpoch
-  if(oldRoom&&oldIndex>=0){
+  if(c.posIndexDirty){
+   // A room setter runs before the index setter. Permit only the very next
+   // move to resolve a two-way overlap. A read in between, another move,
+   // a registration or any real collision still requires an ordered rebuild.
+   const pending=c.pendingArrival
+   if(!pending)return
+   c.pendingArrival=undefined
+   if(op!==pending){
+    if(pending.currentRoom!==oldRoom||pending.currentIndex!==oldIndex)return
+    const bucket=byRoom[oldRoom]
+    if(!bucket||bucket.epoch!==epoch||bucket.first[oldIndex]!==op)return
+    bucket.first[oldIndex]=pending
+    bucket.last[oldIndex]=pending.name
+   }
+   c.posIndexDirty=false
+  }else if(c.posHasCollision){c.posIndexDirty=true;return}
+  else if(oldRoom&&oldIndex>=0){
    const b=byRoom[oldRoom]
    if(b!==undefined&&b.epoch===epoch){
     if(b.first[oldIndex]===op){
@@ -392,12 +448,13 @@ export class MowerSchedulingData implements MowerOperatorOwner {
     b.last[newIndex]=op.name
    }else{
     c.posIndexDirty=true
+    if(c.privateRoster)c.pendingArrival=op
    }
   }
  }
- /** @internal */ _invalidateGroupCache():void{const c=this[DATA_CACHE];c.groupCache=undefined;c.shiftGroupCache=undefined}
+ /** @internal */ _invalidateGroupCache():void{const c=this[DATA_CACHE];c.groupCache=undefined;c.shiftGroupCache=undefined;c.ordinals=undefined;c.roles=undefined}
  /** @internal */ _invalidateReplacementCache():void{this[DATA_CACHE].referencedReplacements=undefined}
- /** @internal */ _invalidateAllOperatorCaches():void{const c=this[DATA_CACHE];c.groupCache=undefined;c.shiftGroupCache=undefined;c.referencedReplacements=undefined}
+ /** @internal */ _invalidateAllOperatorCaches():void{this._invalidateGroupCache();this._invalidateReplacementCache()}
  private _syncOperators(force=false):MowerOperatorState[]{
   const c=this[DATA_CACHE]
   if(!force&&c.opList&&c.syncedConstructEpoch===mowerOperatorConstructEpoch)return c.opList
@@ -418,10 +475,9 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   const next:MowerOperatorState[]=[]
   for(const key in ops){const op=ops[key];if(!op)continue;op[OPERATOR_OWNER]=this;next.push(op)}
   c.opList=next
+  c.pendingArrival=undefined
   c.posIndexDirty=true
-  c.groupCache=undefined
-  c.shiftGroupCache=undefined
-  c.referencedReplacements=undefined
+  this._invalidateAllOperatorCaches()
   return next
  }
  syncOperatorRegistration(op:MowerOperatorState):void{
@@ -429,6 +485,27 @@ export class MowerSchedulingData implements MowerOperatorOwner {
  }
  operatorList():readonly MowerOperatorState[]{
   return this._syncOperators()
+ }
+ /** @internal External callers can mutate roles in place. In that case use
+  * the complete list and let the caller apply the regular live checks. */
+ _roleList(role:RosterRole):readonly MowerOperatorState[]{
+  const ops=this._syncOperators(),c=this[DATA_CACHE]
+  if(!c.privateRoster)return ops
+  const roles=c.roles??={}
+  const cached=roles[role]
+  if(cached)return cached
+  const indices=(c.ordinals??=compileRosterOrdinals(ops))[role]
+  if(!indices.length)return roles[role]=EMPTY_OPS
+  const selected=new Array<MowerOperatorState>(indices.length)
+  for(let i=0;i<indices.length;i++)selected[i]=ops[indices[i]!]!
+  return roles[role]=selected
+ }
+ /** @internal Includes each binding, in original first-seen order. */
+ _bindingGroups():readonly string[]|undefined{
+  const c=this[DATA_CACHE]
+  if(!c.privateRoster)return
+  const ops=this._syncOperators()
+  return (c.ordinals??=compileRosterOrdinals(ops)).groups
  }
  cloneForProjection():MowerSchedulingData{
   dataCloneSource=this
@@ -438,6 +515,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   const list=this._syncOperators()
   const c=this[DATA_CACHE]
   if(!c.posIndexDirty)return c.posByRoom
+  c.pendingArrival=undefined
   c.posIndexDirty=false
   const epoch=++c.posEpoch
   const byRoom=c.posByRoom
@@ -522,11 +600,17 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   c.shiftGroupCache=cache
   return cache
  }
- isFreeBlacklisted(name:string):boolean{const c=this[DATA_CACHE];return cachedArrayHas(this.freeBlacklist,name,c.freeBlacklist,v=>{c.freeBlacklist=v})}
- isRestingPriority(name:string):boolean{const c=this[DATA_CACHE];return cachedArrayHas(this.restingPriorityNames,name,c.restingPriority,v=>{c.restingPriority=v})}
- isStandbyListed(name:string):boolean{const c=this[DATA_CACHE];return cachedArrayHas(this.standbyNames,name,c.standbyNames,v=>{c.standbyNames=v})}
- isPriorityReplacement(name:string):boolean{const c=this[DATA_CACHE];return cachedArrayHas(this.priorityReplacement,name,c.priorityReplacement,v=>{c.priorityReplacement=v})}
- isFreeRoomExcludedName(name:string):boolean{const c=this[DATA_CACHE];return cachedArrayHas(this.freeRoomExclusions,name,c.freeRoomExclusions,v=>{c.freeRoomExclusions=v})}
+ // Callers can edit any of the five arrays in place without changing its length.
+ isFreeBlacklisted(name:string):boolean{const c=this[DATA_CACHE];if(!c.privateRoster)return this.freeBlacklist.includes(name);return cachedArrayHas(this.freeBlacklist,name,c.freeBlacklist,v=>{c.freeBlacklist=v})}
+ isRestingPriority(name:string):boolean{const c=this[DATA_CACHE];if(!c.privateRoster)return this.restingPriorityNames.includes(name);return cachedArrayHas(this.restingPriorityNames,name,c.restingPriority,v=>{c.restingPriority=v})}
+ isStandbyListed(name:string):boolean{const c=this[DATA_CACHE];if(!c.privateRoster)return this.standbyNames.includes(name);return cachedArrayHas(this.standbyNames,name,c.standbyNames,v=>{c.standbyNames=v})}
+ isPriorityReplacement(name:string):boolean{const c=this[DATA_CACHE];if(!c.privateRoster)return this.priorityReplacement.includes(name);return cachedArrayHas(this.priorityReplacement,name,c.priorityReplacement,v=>{c.priorityReplacement=v})}
+ isFreeRoomExcludedName(name:string):boolean{const c=this[DATA_CACHE];if(!c.privateRoster)return this.freeRoomExclusions.includes(name);return cachedArrayHas(this.freeRoomExclusions,name,c.freeRoomExclusions,v=>{c.freeRoomExclusions=v})}
+ /** A speculative bed choice must not initialize policy caches on the real roster. */
+ canReadDormPrioritiesWithoutCaching():boolean{
+  const c=this[DATA_CACHE]
+  return c.privateRoster||c.referencedReplacements!==undefined
+ }
  hasReferencedReplacement(name:string):boolean{
   const list=this._syncOperators()
   const c=this[DATA_CACHE]
@@ -573,6 +657,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   }
   const cached=this._ensureGroupCache().get(name)
   if(!cached)return []
+  if(this[DATA_CACHE].privateRoster)return cached.slice()
   for(let i=0;i<cached.length;i++)if(!this.operators[cached[i]!]){
    this._syncOperators(true)
    const rebuilt=this._ensureGroupCache().get(name)
@@ -585,6 +670,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   if(!name)return this.group(name)
   const cached=this._ensureGroupCache().get(name)
   if(!cached)return EMPTY_STRING_ARRAY
+  if(this[DATA_CACHE].privateRoster)return cached
   const ops=this.operators
   for(let i=0;i<cached.length;i++)if(!ops[cached[i]!]){
    this._syncOperators(true)
@@ -630,7 +716,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   const bucket=byRoom[room]
   if(bucket===undefined||bucket.epoch!==c.posEpoch)return undefined
   const op=bucket.first[index]
-  if(op!==undefined&&this.operators[op.name]!==op){
+  if(!c.privateRoster&&op!==undefined&&this.operators[op.name]!==op){
    this._syncOperators(true)
    const b2=this._ensurePosIndex()[room]
    return b2!==undefined&&b2.epoch===c.posEpoch?b2.first[index]:undefined
@@ -644,6 +730,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   const bucket=byRoom[room]
   if(bucket===undefined||bucket.epoch!==c.posEpoch)return undefined
   const last=bucket.last,ops=this.operators
+  if(c.privateRoster)return last
   for(let i=0;i<last.length;i++){
    const n=last[i]
    if(n&&!ops[n]){
@@ -672,7 +759,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
     const ops=this.operators
     for(let i=0;i<len;i++){
      const n=last[i]
-     if(n&&!ops[n]){stale=true;break}
+     if(!c.privateRoster&&n&&!ops[n]){stale=true;break}
      names[i]=n??''
     }
     if(stale){
@@ -798,6 +885,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   }
   const cached=this._ensureShiftGroupCache().get(group)
   if(!cached)return []
+  if(this[DATA_CACHE].privateRoster)return cached.slice()
   for(let i=0;i<cached.length;i++)if(!this.operators[cached[i]!]){
    this._syncOperators(true)
    const rebuilt=this._ensureShiftGroupCache().get(group)
@@ -810,6 +898,7 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   if(!group)return this.shiftGroupMembers(group)
   const cached=this._ensureShiftGroupCache().get(group)
   if(!cached)return EMPTY_STRING_ARRAY
+  if(this[DATA_CACHE].privateRoster)return cached
   const ops=this.operators
   for(let i=0;i<cached.length;i++)if(!ops[cached[i]!]){
    this._syncOperators(true)
@@ -865,8 +954,12 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   if(!this.dorms.includes(bed))return false
   return this._recoveryRegularDorm(bed,name)
  }
- restMoodComplete(name:string):boolean {const op=this.operators[name],mood=mowerDormCandidateMood(this,name);return !!op&&op.restMoodLimit&&mood!==undefined&&(mood>=op.upperLimit||this.alpha&&!op.currentRoom&&op.restMoodReleaseLimit===op.upperLimit)}
- freeRoomExcluded(name:string):boolean {const op=this.operators[name];return this.alpha&&this.isFreeRoomExcludedName(name)&&!!op&&!op.workaholic&&!this.isFreeBlacklisted(name)&&!this.restMoodComplete(name)}
+ restMoodComplete(name:string,op=this.operators[name]):boolean {
+  if(!op?.restMoodLimit)return false
+  const mood=mowerDormCandidateMoodForOp(this,op,name)
+  return mood!==undefined&&(mood>=op.upperLimit||this.alpha&&!op.currentRoom&&op.restMoodReleaseLimit===op.upperLimit)
+ }
+ freeRoomExcluded(name:string,op=this.operators[name]):boolean {return this.alpha&&this.isFreeRoomExcludedName(name)&&!!op&&!op.workaholic&&!this.isFreeBlacklisted(name)&&!this.restMoodComplete(name,op)}
  // The four Mower runners never count toward ordinary relief. An observed
  // U-Official counts unless reserved by the effective trade plan.
  isRunOrderReplacement(name:string):boolean {

@@ -16,6 +16,28 @@ function returnTask(data:MowerSchedulingData){const queue=new MowerTaskQueue();p
 function releaseFull(data:MowerSchedulingData,name:string){const op=data.operators[name]!;data.dorms.find(b=>b.name===name)!.reset();op.currentRoom='';op.currentIndex=-1;op.mood=op.upperLimit;op.timeStampMicros=data.nowMicros;op.depletionRate=0}
 
 describe('strict grouped recovery in the alpha simulator',()=>{
+ it('keeps explicit names first and waits for a known high-priority anchor before capping the gap',()=>{
+  const data=fixture([
+   {name:'A',hours:1,options:{restingPriority:'low'}},
+   {name:'B',options:{restInFull:true}},
+   {name:'C',hours:4,options:{restingPriority:'low'}},
+  ],true,1)
+  expect(mowerGroupRecoveryDeadline(data,'G')).toEqual({requiredNames:['B','A','C'],timeMicros:toMowerMicros(4)})
+  expect(data.groupRecoveryReturnMicros.G).toBeUndefined()
+  data.dorms[1]!.timeMicros=toMowerMicros(3)
+  expect(mowerGroupRecoveryDeadline(data,'G')).toEqual({requiredNames:['B','A','C'],timeMicros:toMowerMicros(4-8/60)})
+  expect(data.groupRecoveryReturnMicros.G).toBe(toMowerMicros(3-8/60))
+  data.groupMoodGapExclusions.push('G')
+  expect(mowerGroupRecoveryDeadline(data,'G')).toEqual({requiredNames:['B'],timeMicros:toMowerMicros(3)})
+  expect(data.groupRecoveryFullMembers.G).toBeUndefined()
+  expect(data.groupRecoveryReturnMicros.G).toBeUndefined()
+ })
+ it('activates the gap only beyond the configured threshold in microseconds',()=>{
+  const data=fixture([{name:'A',hours:1},{name:'B',hours:2}],true)
+  expect(mowerGroupRecoveryDeadline(data,'G')).toEqual({requiredNames:[],timeMicros:undefined})
+  data.dorms[1]!.timeMicros=toMowerMicros(2)+1
+  expect(mowerGroupRecoveryDeadline(data,'G')).toEqual({requiredNames:['A','B'],timeMicros:toMowerMicros(2)+1})
+ })
  it('waits for every explicitly full-rest member without either lead time',()=>{
   const data=fixture([{name:'迷迭香',hours:1},{name:'黑键',hours:2,options:{restInFull:true}},{name:'绮良',hours:4,options:{restInFull:true}}])
   const task=returnTask(data)!

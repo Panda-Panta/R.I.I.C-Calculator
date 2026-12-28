@@ -23,8 +23,7 @@ export function alphaFullDormFiller(data:MowerSchedulingData,name:string):boolea
  }
  return true
 }
-export function alphaRestingTier(data:MowerSchedulingData,name:string,referencedReplacements?:ReadonlySet<string>):number{
- const op=data.operators[name]
+export function alphaRestingTier(data:MowerSchedulingData,name:string,referencedReplacements?:ReadonlySet<string>,op=data.operators[name]):number{
  if(data.isFreeBlacklisted(name)||op?.workaholic)return 7
  if(op&&!(op.operatorType==='high'&&isDormRoom(op.room))&&!data.isFreeRoomExcludedName(name)){
   const mood=mowerDormCandidateMoodForOp(data,op,name)

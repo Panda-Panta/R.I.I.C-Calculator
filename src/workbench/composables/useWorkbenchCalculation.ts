@@ -226,7 +226,7 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
       calculationWorker = worker
       const requestId = ++lastRequestId
       const current = () => calculationWorker === worker && lastRequestId === requestId && idleTimer === undefined
-      const receiver = createCalculationResultReceiver()
+      const receiver = createCalculationResultReceiver({ deferSegments: true })
       const fail = (message: string) => {
         if (!current()) return
         calculationError.value = message

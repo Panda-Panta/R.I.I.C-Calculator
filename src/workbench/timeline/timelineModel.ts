@@ -2,6 +2,21 @@ import { getOperatorName, getRoomDisplayName, getOperatorAvatarUrl } from '../op
 import type { ScheduleSegment, ScheduleSimulationReport, SimulatedOperator } from '../../simulator/scheduleSimulation'
 import type { RuntimeEvent } from '../../scheduler/rosterRuntime'
 
+/** Worker-only read view. The returned chart owns only scalar values. */
+export interface PackedTimelinePoint extends Pick<ScheduleSegment, 'start' | 'end' | 'occupants' | 'bedOccupants'> {
+  numbers: Float64Array
+  offset: number
+  moods: Map<string, number>
+  efficiencies: Map<string, number>
+}
+type TimelinePoint = ScheduleSegment | PackedTimelinePoint
+
+function efficiencyAt(seg: TimelinePoint, room: string) {
+  if ('morale' in seg || !('numbers' in seg)) return seg.efficiencyPercent?.[room]
+  const column = seg.efficiencies.get(room)
+  return column === undefined ? undefined : seg.numbers[seg.offset + column]
+}
+
 export interface TimelineInterval {
   id: string
   start: number
@@ -84,7 +99,7 @@ function resolveRoomType(roomId: string, rawType?: string): string {
 
 // Only reports with missing slot definitions need a discovery pass. Even a
 // zero-length segment can introduce a key, including an unoccupied slot.
-function inferMissingSlots(facilities: FacilityTrack[], segments: ScheduleSegment[]) {
+function inferMissingSlots(facilities: FacilityTrack[], segments: TimelinePoint[]) {
   const missing = facilities.filter(facility => !facility.slots.length)
   if (!missing.length) return
 
@@ -119,7 +134,7 @@ function extendInterval(interval: TimelineInterval, end: number, morale?: number
 
 type FacilitySlot = { facility: FacilityTrack; slot: SlotTrack; work: Location; bed?: Location }
 
-function appendFacilityIntervals(slots: FacilitySlot[], index: number, seg: ScheduleSegment, start: number, end: number) {
+function appendFacilityIntervals(slots: FacilitySlot[], index: number, seg: TimelinePoint, start: number, end: number) {
   for (const { facility, slot, work, bed } of slots) {
     const isDorm = bed !== undefined
     const { slotKey, intervals } = slot
@@ -149,7 +164,7 @@ function appendFacilityIntervals(slots: FacilitySlot[], index: number, seg: Sche
       isDormitory: isDorm,
       startMorale: morale,
       endMorale: morale,
-      efficiencyPercent: seg.efficiencyPercent?.[facility.roomId],
+      efficiencyPercent: efficiencyAt(seg, facility.roomId),
       status,
     })
   }
@@ -162,12 +177,14 @@ type Location = Pick<TimelineInterval, 'slotKey' | 'roomId' | 'isDormitory' | 'r
 type OperatorState = { track: OperatorTrack; name: string; location: Location | undefined; morale: number | undefined }
 
 function appendOperatorInterval(
-  state: OperatorState, seg: ScheduleSegment, start: number, end: number,
+  state: OperatorState, seg: TimelinePoint, start: number, end: number,
 ) {
   const { track, location } = state
   const { operatorId, intervals } = track
   const roomId = location?.roomId ?? ''
-  const morale = seg.morale?.[operatorId]
+  const morale = 'morale' in seg || !('numbers' in seg)
+    ? seg.morale?.[operatorId]
+    : seg.numbers[seg.offset + (seg.moods.get(operatorId) ?? NaN)]
   state.morale = morale
   const resting = location?.isDormitory || location?.roomType === 'dormitory'
   const status = intervalStatus(!!location?.slotKey, resting, morale)
@@ -194,13 +211,13 @@ function appendOperatorInterval(
     isDormitory: location?.isDormitory ?? false,
     startMorale: morale,
     endMorale: morale,
-    efficiencyPercent: roomId ? seg.efficiencyPercent?.[roomId] : undefined,
+    efficiencyPercent: roomId ? efficiencyAt(seg, roomId) : undefined,
     status,
   })
 }
 
 function buildIntervals(
-  segments: ScheduleSegment[], warmupHours: number, facilities: FacilityTrack[],
+  segments: TimelinePoint[], warmupHours: number, facilities: FacilityTrack[],
   operators: SimulatedOperator[],
 ): OperatorTrack[] {
   inferMissingSlots(facilities, segments)
@@ -298,12 +315,12 @@ function buildIntervals(
  * Builds a structured, merged timeline dataset from a simulation report.
  * Merges contiguous raw segments with identical occupancy into coherent intervals.
  */
-export function buildTimelineData(report: ScheduleSimulationReport): TimelineDataset {
+export function buildTimelineData(report: ScheduleSimulationReport, points?: TimelinePoint[]): TimelineDataset {
   const warmupHours = report.assumptions?.warmupHours ?? 0
   const observedHours = report.observedHours || (report.assumptions?.sampleHours ?? 24)
   const totalHours = observedHours
 
-  const segments = report.segments ?? []
+  const segments = points ?? report.segments ?? []
   const schedule = report.inputs?.schedule
 
   // Gather all rooms and their slot configurations

@@ -90,9 +90,14 @@ export function mowerSameGroupPrimaryReplacement(data:MowerSchedulingData,op:Mow
  return !!group&&op.name!==name&&op.isHigh()&&!!cover?.isHigh()&&(cover.multiGroup?cover.groupBindings.some(binding=>binding.group===group):cover.group===group)&&op.replacementsForGroup(group).includes(name)
 }
 export function commitMowerGroupShifts(data:MowerSchedulingData,transitions:MowerGroupTransitions):void {
- const ops=data.operatorList(),shiftState=data.groupShiftState
+ const groups=data._bindingGroups(),ops=groups?data._roleList('multi'):data.operatorList(),shiftState=data.groupShiftState
  let multiOps:MowerOperatorState[]|undefined
- for(let i=0;i<ops.length;i++){
+ if(groups){
+  for(let i=0;i<groups.length;i++){
+   const g=groups[i]!
+   if(shiftState[g]===undefined)shiftState[g]=data.groupIsResting(g)
+  }
+ }else for(let i=0;i<ops.length;i++){
   const op=ops[i]!
   if(op.multiGroup){
    (multiOps??=[]).push(op)
@@ -111,9 +116,10 @@ export function commitMowerGroupShifts(data:MowerSchedulingData,transitions:Mowe
   if(shiftState[group]!==resting){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
   shiftState[group]=resting
  }
- if(multiOps){
-  for(let i=0;i<multiOps.length;i++){
-   const op=multiOps[i]!
+ const shared=groups?ops:multiOps
+ if(shared){
+  for(let i=0;i<shared.length;i++){
+   const op=shared[i]!
    if(op.independentRest){op.group='';op.replacement=op.replacementsForGroup('').slice();continue}
    if(op.shiftGroup)continue
    const resting=mowerRestingBindingGroups(data,op)
@@ -165,7 +171,7 @@ export function normalizeMowerSharedArrangement(data:MowerSchedulingData,plan:Mo
   }
  }
  if(shifting&&mowerWorkingReplacementBlocked(data,shifting,plan))return false
- const ops=data.operatorList()
+ const ops=data._roleList('multi')
  let followers:MowerOperatorState[]|undefined
  for(let i=0;i<ops.length;i++){
   const op=ops[i]!
