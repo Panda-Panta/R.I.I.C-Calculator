@@ -18,8 +18,9 @@ if (values.help) {
       [--hours 72] [--warmup 24] [--report]
 Default input is validation/mower-output-2026-09-27/roster.json.
 Both modes use seed 42, hourly warmup curves, a quarter-hour step cap and no drones.
---report also records snapshots, builds the timeline and checks a local structured-clone
-round trip. This excludes worker startup, browser messaging latency and rendering.`)
+--report uses the worker's snapshot recorder when available, builds the timeline and
+checks a local structured-clone round trip. This excludes worker startup, browser
+messaging latency and rendering.`)
   process.exit(0)
 }
 const sampleHours = Number(values.hours), warmupHours = Number(values.warmup)
@@ -34,6 +35,7 @@ const { build } = require(require.resolve('esbuild', { paths: [require.resolve('
 const modules = ['compat/mowerJson', 'calculationBridge', 'calculationResultTransport', 'timeline/timelineModel']
 // --source-root also accepts revisions predating the timeline index.
 if (values.report && existsSync(join(sourceRoot, 'src/simulator/segmentTimelineIndex.ts'))) modules.push('../simulator/segmentTimelineIndex')
+if (values.report && existsSync(join(sourceRoot, 'src/workbench/workerSegmentRecorder.ts'))) modules.push('workerSegmentRecorder')
 const { outputFiles } = await build({
   stdin: { contents: modules.map(name => `export * from './src/workbench/${name}'`).join('\n'), resolveDir: sourceRoot },
   bundle: true, platform: 'node', format: 'esm', write: false,
@@ -54,13 +56,16 @@ const simulationOptions = {
   production: { seed: 42, outputMode: 'potential', runOrderMode: 'ideal', droneTarget: 'none' },
 }
 const cpu = process.cpuUsage(), start = performance.now()
-const index = values.report && engine.SegmentTimelineIndex ? new engine.SegmentTimelineIndex() : undefined
+const recorder = values.report && engine.WorkerSegmentRecorder ? new engine.WorkerSegmentRecorder() : undefined
+const index = values.report && engine.SegmentTimelineIndex ? new engine.SegmentTimelineIndex(recorder) : undefined
 const result = engine.runCalculationBridge(workspace, { engine: 'simulation', simulationOptions }, values.report ? () => {} : undefined, index)
 const simulated = performance.now()
 const report = result.simulationReport
 if (!result.success || !report?.success) throw new Error(result.error ?? 'Simulation did not finish')
-const timelineReport = index?.forTimeline(report) ?? report
-const timelineData = values.report ? engine.buildTimelineData(timelineReport) : null
+// Reading report.segments before the worker sends it would decode all snapshots.
+const points = recorder?.timeline(report)
+const timelineReport = points ? report : index?.forTimeline(report) ?? report
+const timelineData = values.report ? engine.buildTimelineData(timelineReport, points) : null
 const charted = performance.now()
 let chunks = 0, received
 if (values.report) {
@@ -74,7 +79,7 @@ if (values.report) {
     const reply = receiver.accept(structuredClone(message, { transfer }))
     if (reply.acknowledge !== undefined) sender.acknowledge(reply.acknowledge)
     if (reply.complete) received = reply.complete
-  })
+  }, { prepareNext: true, recorder })
   await sender.sendResult({ result, timelineData })
 }
 const end = performance.now(), used = process.cpuUsage(cpu)
@@ -88,7 +93,7 @@ for (const row of report.segments) rows.update(JSON.stringify(row)).update('\n')
 const segmentHash = rows.digest('hex')
 console.log(JSON.stringify({
   node: process.version, bundle: sha256(outputFiles[0].contents), input: sha256(input), simulationOptions,
-  observedHours: report.observedHours, events: report.events.length, segments: report.segments.length, timelineSegments: timelineReport.segments.length, chunks,
+  observedHours: report.observedHours, events: report.events.length, segments: report.segments.length, timelineSegments: points?.length ?? timelineReport.segments.length, chunks,
   simulationMs: simulated - start, timelineMs: charted - simulated, localTransportMs: end - charted,
   totalMs: end - start, cpuMs: (used.user + used.system) / 1000,
   resultHash: sha256(JSON.stringify(result, (_k, value) => value === report.segments ? segmentHash : value)),

@@ -4,12 +4,24 @@ import type {MowerTaskPlan} from './mowerTaskQueue'
 import {hasRestingMood,rescueMoodThreshold,restingMood,type MowerOperatorState} from './mowerOperatorState'
 import type {MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
 import {alphaRestingTier,alphaRestingKey,compareAlphaKeys,alphaSlotTakable,alphaFindDormSlot,alphaFullDynamicCandidate} from './mowerAlphaDorm'
+const NO_STANDBY:ReadonlySet<string>=new Set()
 function defaultOnly(data:MowerSchedulingData){if(data.policy.experimentalDormLogic)throw new Error('Experimental resting tiers require their source port')}
 export function mowerStandbyCanYield(data:MowerSchedulingData,op:MowerOperatorState):boolean {
  return data.canStandby(op)&&hasRestingMood(op,data.nowMicros)&&restingMood(op,data.nowMicros)>=rescueMoodThreshold(op,data.policy)
 }
 export function mowerAvailableFree(data:MowerSchedulingData,type:'high'|'low'='high',now=data.nowMicros):number {
- if(data.alpha){const effective=data.dorms.filter(b=>data.effectiveFreeSlot(b)),count=new Set(effective.map(b=>b.position[0])).size;let high=0,low=0;for(const bed of effective)if(data.operators[bed.name]){if(alphaRestingTier(data,bed.name)<=1)high++;else low++}return type==='high'?Math.max(0,count-high):effective.length-low-Math.max(high,count)}
+ if(data.alpha){
+  const rooms=new Set<string>()
+  let effective=0,high=0,low=0
+  for(const bed of data.dorms){
+   if(!data.effectiveFreeSlot(bed))continue
+   rooms.add(bed.position[0]);effective++
+   if(!data.operators[bed.name])continue
+   if(alphaRestingTier(data,bed.name)<=1)high++
+   else low++
+  }
+  return type==='high'?Math.max(0,rooms.size-high):effective-low-Math.max(high,rooms.size)
+ }
  defaultOnly(data)
  const effective=data.dorms.filter(b=>data.effectiveFreeSlot(b))
  const count=new Set(effective.map(b=>b.position[0])).size
@@ -25,7 +37,11 @@ export function mowerAvailableFree(data:MowerSchedulingData,type:'high'|'low'='h
  return type==='high'?Math.max(0,count-high):effective.length-low-Math.max(high,count)
 }
 export function mowerActiveHighRestingCount(data:MowerSchedulingData,now=data.nowMicros):number {
- if(data.alpha)return data.dorms.filter(b=>data.effectiveFreeSlot(b)&&data.operators[b.name]?.isHigh()&&alphaRestingTier(data,b.name)!==6).length
+ if(data.alpha){
+  let count=0
+  for(const bed of data.dorms)if(data.effectiveFreeSlot(bed)&&data.operators[bed.name]?.isHigh()&&alphaRestingTier(data,bed.name)!==6)count++
+  return count
+ }
  defaultOnly(data)
  return data.dorms.filter(b=>{
   const op=data.operators[b.name]
@@ -70,13 +86,16 @@ export function mowerStandbyCandidates(data:MowerSchedulingData,names:string[]):
 }
 export function mowerAssignDormGroup(data:MowerSchedulingData,names:string[],activeGroups?:Set<string>,departingNames?:ReadonlySet<string>,plan:MowerTaskPlan={},reservedSlots:ReadonlySet<string>=new Set()):MowerDormState[]|undefined {
  defaultOnly(data)
- const required=names.filter(n=>!data.restMoodComplete(n)),optional=mowerStandbyCandidates(data,required)
- const ordered=[...required].sort((a,b)=>{
+ const ordered=names.filter(n=>!data.restMoodComplete(n))
+ const optional=ordered.some(n=>data.canStandby(data.operators[n]!))?mowerStandbyCandidates(data,ordered):NO_STANDBY
+ ordered.sort((a,b)=>{
   if(data.alpha)return Number(optional.has(a))-Number(optional.has(b))||Number(alphaFullDynamicCandidate(data,a))-Number(alphaFullDynamicCandidate(data,b))||compareAlphaKeys(alphaRestingKey(data,a),alphaRestingKey(data,b))
   const x=data.operators[a]!,y=data.operators[b]!
   return Number(x.restingPriority==='standby')-Number(y.restingPriority==='standby')||Number(x.restingPriority==='high')-Number(y.restingPriority==='high')
  })
- const pending=structuredClone(plan)
+ // Each row contains only names. Tentative beds must not leak into the input plan.
+ const pending:MowerTaskPlan={}
+ for(const room in plan)pending[room]=plan[room]!.slice()
  const used=new Set<number>(),assignments:{name:string;index:number}[]=[]
  for(const name of ordered){
   const index=data.alpha?alphaFindDormSlot(data,name,used,activeGroups,pending,reservedSlots):mowerFindDormSlot(data,name,used,true,departingNames)
@@ -93,8 +112,9 @@ export function mowerAssignDorm(data:MowerSchedulingData,name:string,used=new Se
 }
 export function mowerAverageMood(data:MowerSchedulingData):number {
  let current=0,total=0
- for(const op of Object.values(data.operators)){
-  if(op.isResting()||op.group&&op.room.startsWith('dorm')||!op.isHigh()||op.workaholic||op.group&&data.canStandby(op)||data.isStandby(op.name))continue
+ for(const name in data.operators){
+  const op=data.operators[name]!
+  if(!op.isHigh()||op.workaholic||op.isResting()||op.group&&op.room.startsWith('dorm')||op.group&&data.canStandby(op)||!op.currentRoom&&data.isStandby(op.name))continue
   current+=op.currentMood(data.nowMicros)-op.lowerLimit;total+=op.upperLimit-op.lowerLimit
  }
  return total?current/total:0

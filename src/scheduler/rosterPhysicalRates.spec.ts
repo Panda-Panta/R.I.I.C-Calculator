@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import {advanceRoster,capRosterDeadlines,createRosterRuntime,currentMoraleDerivatives,MORALE_EPSILON,moraleDerivative,nextRosterEventHours} from './rosterRuntime'
-import {activeMoraleRatesCache,createActiveMoraleDerivatives,nextRosterMoraleEventHours} from './rosterMorale'
+import {activeMoraleRatesCache,createActiveMoraleDerivatives,createIndexedMoraleScratch,nextRosterMoraleEventHours} from './rosterMorale'
 
 const rates={workRate:()=>1,recoveryRate:()=>2}
 
@@ -141,4 +141,43 @@ it('still rejects a non-finite derivative on an unchanged physical assignment',(
  const scratch={byId:Object.create(null) as Record<string,number>,placed:[] as string[]}
  createActiveMoraleDerivatives(state,{A:1},{},undefined,true,scratch)
  expect(()=>createActiveMoraleDerivatives(state,{A:NaN},{},undefined,true,scratch)).toThrow('Non-finite morale rate: A')
+})
+
+it('preserves ordered active rates and dense indices across transfers, repeated slots and shorter backup layouts',()=>{
+ const state=createRosterRuntime({
+  positions:[{id:'a',roomId:'room_1_1',primary:'A',candidates:[]},{id:'b',roomId:'room_1_2',primary:'B',candidates:[]}],
+  beds:[{id:'bed',roomId:'dormitory_1',vip:true}],
+  initialMorale:{A:12,B:10,C:8,Fia:16},idleOperators:['C'],fiammetta:{operatorId:'Fia',orderedTargets:[]},
+ })
+ const keys=Object.keys(state.morale).reverse()
+ const index=new Map(keys.map((id,i)=>[id,i]))
+ const scratch=createIndexedMoraleScratch(keys,index,keys.map(id=>state.morale[id]!))
+ const work={A:1,B:2,Fia:9},recovery={A:0,B:3,C:4,Fia:9}
+ const compare=()=>{
+  const reference=createActiveMoraleDerivatives(state,work,recovery,keys,true)
+  const actual=scratch.fill(state,work,recovery)
+  const active=activeMoraleRatesCache.get(actual)!
+  for(const id of [...keys,'missing'])expect(actual[id]).toBe(reference[id])
+  expect(active).toEqual(activeMoraleRatesCache.get(reference))
+  expect(active.ids.map((_,i)=>keys[scratch.advance[i]!])).toEqual(active.ids)
+  return active
+ }
+ state.bedOccupants.bed='C'
+ const pending=compare()
+ state.bedOccupants.bed='A'
+ compare()
+ state.bedOccupants.bed='B'
+ state.occupants.b='Fia'
+ compare()
+ state.occupants.a='missing'
+ state.bedOccupants.bed='Fia'
+ compare()
+ state.config={...state.config,beds:[],positions:[{id:'bed',roomId:'dormitory_1',primary:'A',candidates:[],dormitory:true}]}
+ compare()
+ expect(pending).toMatchObject({ids:['C','A','B'],rates:[4,-1,-2]})
+ state.bedOccupants.bed='C'
+ compare()
+ recovery.C=NaN
+ expect(compare).toThrow('Non-finite morale rate: C')
+ expect(()=>scratch.fill(state,work,recovery)).toThrow('Non-finite morale rate: C')
 })

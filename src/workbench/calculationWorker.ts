@@ -1,6 +1,7 @@
 import { runCalculationBridge, type CalculationBridgeOptions } from './calculationBridge'
 import type { RosterWorkspace } from '../domain/roster'
 import { SegmentTimelineIndex } from '../simulator/segmentTimelineIndex'
+import { WorkerSegmentRecorder } from './workerSegmentRecorder'
 import { buildTimelineData } from './timeline/timelineModel'
 import type { SimulationActivity } from '../simulator/simulationActivity'
 import { createCalculationResultSender, type CalculationResultAcknowledgement, type CalculationResultMessage } from './calculationResultTransport'
@@ -47,11 +48,12 @@ self.onmessage = async (event: MessageEvent<CalculationWorkerRequest>) => {
   }
   lastRequestId = requestId ?? 0
   // This worker retains exclusive ownership of the report until the last ACK.
-  const sender = createCalculationResultSender(send, { prepareNext: true })
+  const recorder = new WorkerSegmentRecorder()
+  const sender = createCalculationResultSender(send, { prepareNext: true, recorder })
   activeSender = sender
   try {
     send({ type: 'progress', progress: { label: '正在准备排班与干员数据…', fraction: 0 } })
-    const timeline = new SegmentTimelineIndex()
+    const timeline = new SegmentTimelineIndex(recorder)
     const result = runCalculationBridge(event.data.workspace, event.data.options, p => {
       const warmup = p.phase === 'warmup'
       const done = warmup ? p.elapsedHours : p.elapsedHours - p.warmupHours
@@ -63,7 +65,7 @@ self.onmessage = async (event: MessageEvent<CalculationWorkerRequest>) => {
       } })
     }, timeline)
     send({ type: 'progress', progress: { label: '正在汇总产出报告…', fraction: .99 } })
-    const timelineData = result.simulationReport ? buildTimelineData(timeline.forTimeline(result.simulationReport)) : null
+    const timelineData = result.simulationReport ? buildTimelineData(result.simulationReport, recorder.timeline(result.simulationReport)) : null
     await sender.sendResult({ result, timelineData })
   } catch (error) {
     if (activeSender === sender) send({ type: 'error', error: error instanceof Error ? error.message : String(error) })

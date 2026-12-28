@@ -174,6 +174,44 @@ it('rejects a container closed before all entries arrive and overlong text parts
   expect(() => text.accept({ type: 'result-chunk', sequence: 0, records: [{ kind: 'string', key: null, length: 1 }, { kind: 'text', value: 'too long' }] })).toThrow('文本分片越界')
 })
 
+it.each([
+  { length: 2, first: '1', error: '报告字段重复' },
+  { length: 1, first: '0', error: '报告数组索引越界' },
+])('checks a sequential index after the array already received key $first', ({ length, first, error }) => {
+  const receiver = createCalculationResultReceiver()
+  receiver.accept({ type: 'result-start', version: 1, maxChunkBytes: 4096 })
+  expect(receiver.accept({ type: 'result-chunk', sequence: 0, records: [
+    { kind: 'open', key: null, container: 'array', entries: 2, length },
+    { kind: 'value', key: first, value: 42 },
+  ] })).toEqual({ acknowledge: 0 })
+  expect(() => receiver.accept({ type: 'result-chunk', sequence: 1, records: [
+    { kind: 'value', key: '1', value: 7 },
+  ] })).toThrow(error)
+  expect(() => receiver.accept({ type: 'result-end', chunks: 2, records: 3 })).toThrow('已结束')
+})
+
+it('keeps the same worker chunk boundaries for dense records, named array keys and split text', async () => {
+  const ledger = Array.from({ length: 64 }, (_, i) => ({
+    time: i / 7, change: { delta: i - 5, labels: ['赤金', '作战记录'] },
+    details: i === 31 ? '很长😀'.repeat(300) : undefined,
+  }))
+  Object.defineProperty(ledger, '__proto__', { value: '保留', enumerable: true })
+  Object.assign(ledger, { '01': '命名字段' })
+  const payload = report({ ledger })
+  const expected = await capture(payload, 2048)
+  const actual = await capture(payload, 2048, true)
+  expect(actual).toStrictEqual(expected)
+  const receiver = createCalculationResultReceiver()
+  let completed: CalculationResultPayload | undefined
+  for (const message of actual) completed = receiver.accept(message).complete ?? completed
+  expect(completed).toStrictEqual(payload)
+  const result = Reflect.get(completed!.result.validation, 'ledger')
+  expect(Object.keys(result)).toEqual(Object.keys(ledger))
+  expect(Object.getPrototypeOf(result)).toBe(Array.prototype)
+  expect(result.__proto__).toBe('保留')
+  expect(result['01']).toBe('命名字段')
+})
+
 function segmentReport() {
   const payload = report()
   const segments = Array.from({ length: 320 }, (_, i) => ({

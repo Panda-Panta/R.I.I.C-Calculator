@@ -17,7 +17,7 @@ export interface SegmentRun {
 }
 
 const fields = ['start', 'end', 'occupants', 'bedOccupants', 'morale', 'efficiencyPercent']
-const maxRows = 128
+export const maxRows = 128
 const badRun = () => new Error('产出计算报告传输失败：时间段分块无效')
 
 function plain(value: unknown): value is Record<string, unknown> {
@@ -41,7 +41,7 @@ function canonical(row: ScheduleSegment): boolean {
     && plain(row.occupants) && plain(row.bedOccupants) && plain(row.morale) && plain(row.efficiencyPercent)
 }
 
-function layout(row: ScheduleSegment) {
+export function layout(row: ScheduleSegment) {
   if (!canonical(row)) return
   const work = Object.keys(row.occupants), beds = Object.keys(row.bedOccupants)
   const morale = Object.keys(row.morale), efficiencies = Object.keys(row.efficiencyPercent)
@@ -152,13 +152,15 @@ function validChanges(changes: SlotChanges, count: number): boolean {
 // Every packed row has the same ordered numeric keys. Start with a fresh
 // spread of the previous snapshot and only assign columns that changed.
 // The first numeric row has no predecessor in the buffer, so write it in full.
-function restoreColumns(previous: Record<string, number>, keys: string[], values: Float64Array, at: number, width: number) {
-  const next = { ...previous }
+function restoreColumns(next: Record<string, number>, keys: string[], values: Float64Array, at: number, width: number) {
+  if (at < width) {
+    for (let i = 0; i < keys.length; i++) next[keys[i]!] = values[at + i]!
+    return
+  }
   for (let i = 0; i < keys.length; i++, at++) {
     const value = values[at]!
-    if (at < width || !Object.is(value, values[at - width])) next[keys[i]!] = value
+    if (!Object.is(value, values[at - width])) next[keys[i]!] = value
   }
-  return next
 }
 
 /** Recreate independent snapshots, including -0, NaN and all time boundaries. */
@@ -182,9 +184,11 @@ export function appendSegmentRun(rows: unknown[], next: number, run: SegmentRun)
     if (Object.prototype.hasOwnProperty.call(run.work, i)) work = run.work[i]!
     if (Object.prototype.hasOwnProperty.call(run.beds, i)) beds = run.beds[i]!
     const start = numbers[at++]!, end = numbers[at++]!
-    morale = restoreColumns(morale, keys.morale, numbers, at, keys.width)
+    morale = { ...morale }
+    restoreColumns(morale, keys.morale, numbers, at, keys.width)
     at += keys.morale.length
-    efficiencyPercent = restoreColumns(efficiencyPercent, keys.efficiencies, numbers, at, keys.width)
+    efficiencyPercent = { ...efficiencyPercent }
+    restoreColumns(efficiencyPercent, keys.efficiencies, numbers, at, keys.width)
     at += keys.efficiencies.length
     rows[index + i] = { start, end, occupants: { ...work }, bedOccupants: { ...beds }, morale, efficiencyPercent }
   }

@@ -40,7 +40,8 @@ export function recordMowerUrgentSupport(data:MowerSchedulingData,task:MowerTask
 }
 /** Failed previews never create recovery ownership; only confirmed admissions do. */
 export function recordMowerUrgentRecovery(data:MowerSchedulingData,task:MowerTask,pending:readonly MowerTask[]):void {
- for(const owner of [task,...pending]){
+ for(let i=-1;i<pending.length;i++){
+  const owner=i<0?task:pending[i]!
   if(!owner.urgentRecoverySupportNames.length)continue
   for(const name of owner.urgentRecoveryRequestNames){
    const op=data.operators[name]

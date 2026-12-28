@@ -97,7 +97,9 @@ export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:numb
  else if(room&&!isDorm||mood>=24)op.restingFromTrain=false
  if(mood>=24)op.clearDormRecovery()
  if(isDorm){
-  const bed=data.getDormByName(name)?.[1]
+  // A fixed Free slot stays eligible after reset. Dynamic slots can depend
+  // on the previous occupant, so resolve them again after clearing the bed.
+  const bed=!roomChanged&&!indexChanged&&data.plan[room]?.[index]==='Free'?previousBed:data.getDormByName(name)?.[1]
   if(bed){bed.name=name;if(alpha)bed.timeMicros=retained;if(bed.timeMicros===undefined)return updateTime?index:undefined}
  }
  if(op.nativeName==='菲亚梅塔'&&(op.timeStampMicros===undefined||op.timeStampMicros<data.nowMicros))return updateTime?index:undefined

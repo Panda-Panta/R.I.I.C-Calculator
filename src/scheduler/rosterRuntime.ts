@@ -820,6 +820,8 @@ export function advanceRoster(s: RuntimeState, hours: number, rates: RuntimeRate
 
 /**
  * Fused hot-loop advance for scheduleSimulation when state.morale is synced with dense arrays.
+ * A production event can split a roster interval. Its saved endpoint uses the
+ * original unsplit multiply and add, in the same active ID order.
  * Returns bitmask: bit 0 = any morale changed, bit 1 = any morale band changed.
  */
 export function advanceRosterSynced(
@@ -832,6 +834,7 @@ export function advanceRosterSynced(
   lastMoraleMasks: number[],
   lastMoraleBands: number[],
   computeBand: (mask: number, value: number) => number,
+  endpointValues?: readonly number[],
 ): number {
   if (!Number.isFinite(hours) || hours <= 0) throw new Error('Roster advance must be finite and positive')
   const morale = s.morale
@@ -840,7 +843,7 @@ export function advanceRosterSynced(
   for (let i = 0; i < len; i++) {
     const idx = advIdx[i]!
     const prev = lastMoraleVals[idx]!
-    const raw = prev + activeRates[i]! * hours
+    const raw = endpointValues ? endpointValues[i]! : prev + activeRates[i]! * hours
     const next = raw <= MORALE_EPSILON ? 0 : raw >= 24 - MORALE_EPSILON ? 24 : raw
     if (next !== prev) {
       morale[activeIds[i]!] = next
@@ -860,6 +863,9 @@ export function advanceRosterSynced(
           flags |= 2
         }
       }
+    } else if (endpointValues && next === 0) {
+      // Restoring an endpoint also canonicalizes a physical -0 to +0.
+      morale[activeIds[i]!] = next
     }
   }
   s.time += hours

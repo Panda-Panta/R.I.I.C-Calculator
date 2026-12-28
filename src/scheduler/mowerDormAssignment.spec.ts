@@ -5,6 +5,18 @@ import {MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
 import {mowerFindDormSlot,mowerSlotTakable,mowerAssignDormGroup,mowerAvailableFree,mowerActiveHighRestingCount} from './mowerDormAssignment'
 import {toMowerMicros} from './mowerTaskQueue'
 describe('actual alpha default bed matrix',()=>{
+ it('keeps trial beds private on rejection and rechecks standby eligibility for the next group',()=>{
+  const workers=['A','B'].map((name,index)=>new MowerOperatorState({name,room:'work',index,operatorType:'high',restingPriority:'high',group:'G',mood:12,timeStampMicros:0}))
+  const data=new MowerSchedulingData({alpha:true,operators:Object.fromEntries(workers.map(op=>[op.name,op])),plan:{work:['A','B'],dormitory_1:['Free']},dorms:[new MowerDormState(['dormitory_1',0])],nowMicros:0})
+  const plan={dormitory_1:['Current']},names=['B','A']
+  expect(mowerAssignDormGroup(data,names,undefined,undefined,plan)).toBeUndefined()
+  expect(data.dorms[0]!.name).toBe('')
+  expect(plan.dormitory_1).toEqual(['Current'])
+  workers[1]!.restingPriority='standby'
+  expect(mowerAssignDormGroup(data,names,undefined,undefined,plan)?.map(b=>b.name)).toEqual(['A'])
+  expect(plan.dormitory_1).toEqual(['Current'])
+  expect(names).toEqual(['B','A'])
+ })
  for(const fixture of oracle.cases)it(fixture.id,()=>{
   const v=fixture.input
   const operators=Object.fromEntries(v.operators.map(o=>[o.name,new MowerOperatorState({name:o.name,room:o.room,index:o.index,group:o.group,replacement:o.replacement,operatorType:o.operator_type,restingPriority:o.resting_priority,mood:o.mood,lowerLimit:o.lower_limit,upperLimit:o.upper_limit,currentRoom:o.current_room,currentIndex:o.current_index,timeStampMicros:o.timeStampHours===null?undefined:toMowerMicros(o.timeStampHours),depletionRate:o.depletion_rate,workshop:o.workshop,workaholic:o.workaholic,exhaustRequire:o.exhaust_require,restInFull:o.rest_in_full,restMoodLimit:(o.name==='令'&&v.config.ling_xi===1)||(o.name==='夕'&&v.config.ling_xi===2)} as MowerOperatorOptions)]))

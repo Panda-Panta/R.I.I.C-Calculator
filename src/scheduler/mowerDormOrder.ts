@@ -1,6 +1,6 @@
 import {mowerRestingBindingGroups,mowerSharedReplacements} from './mowerSharedGroups'
 import { effectiveMowerDormOrder } from '../domain/mowerDormOrder'
-import type { MowerDormState, MowerSchedulingData } from './mowerSchedulingData'
+import type { MowerSchedulingData } from './mowerSchedulingData'
 
 interface DormOrderRanks {
   readonly highRank: readonly [number, number, number, number]
@@ -13,7 +13,6 @@ interface DormOrderRanksEntry {
 }
 
 interface DormOrderDataCache {
-  dormsRef: readonly MowerDormState[]
   len: number
   roomNames: string[]
   roomCodes: Int8Array
@@ -30,7 +29,9 @@ const DEFAULT_RANKS: DormOrderRanks = {
 }
 
 const ranksByDormOrder = new WeakMap<readonly string[], DormOrderRanksEntry>()
-const orderCacheByData = new WeakMap<MowerSchedulingData, DormOrderDataCache>()
+// Projections have their own bed objects but share the physical plan. Only
+// the checked position sequence, usable mask and ranks determine the order.
+const orderCacheByPlan = new WeakMap<MowerSchedulingData['plan'], DormOrderDataCache>()
 
 function dormRoomCode(room: string): number {
   if (room.length === 11 && room.charCodeAt(0) === 100 && room.startsWith('dormitory_')) {
@@ -89,9 +90,9 @@ export function orderMowerAlphaDormIndices(data: MowerSchedulingData, activeGrou
   const hasActive = !!activeGroups && activeGroups.size > 0
   let activeTrans: Record<string, boolean> | undefined
 
-  const existing = orderCacheByData.get(data)
+  const existing = orderCacheByPlan.get(plan)
   const canUseMask = len <= 31
-  let positionsMatch = canUseMask && !!existing && existing.dormsRef === dorms && existing.len === len && !existing.hasNonStandardRoom
+  let positionsMatch = canUseMask && !!existing && existing.len === len && !existing.hasNonStandardRoom
   let mask = 0
   let effectiveArr: Uint8Array | undefined
   if (!canUseMask) effectiveArr = new Uint8Array(len)
@@ -132,7 +133,7 @@ export function orderMowerAlphaDormIndices(data: MowerSchedulingData, activeGrou
   }
 
   if (positionsMatch && existing!.lastRanks === ranks && existing!.lastMask === mask && existing!.lastResult !== undefined) {
-    return existing!.lastResult
+    return existing!.lastResult.slice()
   }
 
   const roomNames = positionsMatch ? existing!.roomNames : new Array<string>(len)
@@ -197,10 +198,9 @@ export function orderMowerAlphaDormIndices(data: MowerSchedulingData, activeGrou
     if (existing && positionsMatch) {
       existing.lastRanks = ranks
       existing.lastMask = mask
-      existing.lastResult = indices
+      existing.lastResult = indices.slice()
     } else {
-      orderCacheByData.set(data, {
-        dormsRef: dorms,
+      orderCacheByPlan.set(plan, {
         len,
         roomNames,
         roomCodes,
@@ -208,7 +208,7 @@ export function orderMowerAlphaDormIndices(data: MowerSchedulingData, activeGrou
         hasNonStandardRoom: false,
         lastRanks: ranks,
         lastMask: mask,
-        lastResult: indices,
+        lastResult: indices.slice(),
       })
     }
   }

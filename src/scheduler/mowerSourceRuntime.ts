@@ -114,7 +114,6 @@ const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
 const EMPTY_NUMBER_ARRAY:readonly number[]=[]
 const EMPTY_GROUP_TRANSITIONS:Record<string,boolean>={}
 const TRUE_EXHAUST_ROOMS:ReadonlySet<string>=new Set(['central'])
-const publicOccupiedScratch=new Set<string>()
 const HALF_HOUR_MICROS=toMowerMicros(.5)
 const TWO_HOUR_MICROS=toMowerMicros(2)
 const TWO_HALF_HOUR_MICROS=toMowerMicros(2.5)
@@ -670,7 +669,7 @@ function clonePlan(plan:MowerTaskPlan):MowerTaskPlan {
  return out
 }
 function capturePositions(data:MowerSchedulingData):Record<string,[string,number]> {
- const out:Record<string,[string,number]>={},list=data.operatorList()
+ const out:Record<string,[string,number]>=Object.create(null),list=data.operatorList()
  for(let i=0;i<list.length;i++){const op=list[i]!;out[op.name]=[op.currentRoom,op.currentIndex]}
  return out
 }
@@ -1538,6 +1537,17 @@ function readAgentMood(s:RuntimeState,rates:RuntimeRates,existingSource?:MowerSo
  }
  return observedAny
 }
+// Most observations leave only one or two possible absences. Remove names
+// found anywhere in the physical roster, retaining registration order.
+function removePresentOperators(missing:string[],occupants:Record<string,string>):void {
+ for(const slot in occupants){
+  const index=missing.indexOf(occupants[slot]!)
+  if(index!==-1){
+   missing.splice(index,1)
+   if(!missing.length)return
+  }
+ }
+}
 function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):void {
  const source=existingSource??getMowerSourceRuntime(s),{data,queue}=source
  const perf=existingPerf??getSourcePerf(source)
@@ -1554,7 +1564,6 @@ function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime,ex
   &&s.standbyWorkaholics!==undefined
   &&s.pendingRest!==undefined
  if(!skipOpScan){
-  let scanned=false
   const bedOcc=s.bedOccupants,occ=s.occupants
   const completedRest:string[]=[],standbyWorkaholics:string[]=[],pendingRest:string[]=[]
   let highOps=perf.highOps,highNonDorm=perf.highOpsNonDorm
@@ -1571,21 +1580,19 @@ function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime,ex
    if(o.workaholic){if(!o.currentRoom)standbyWorkaholics.push(o.name);continue}
    if(!o.currentRoom&&o.timeStampMicros!==undefined&&o.mood>=o.upperLimit){completedRest.push(o.name);continue}
    if(!highNonDorm[i])continue
-   if(!scanned){
-    // An observed slot is only a hint. A mismatch needs a full physical check,
-    // including unobserved moves and duplicate occupants in another room.
-    if(o.currentRoom&&o.currentIndex>=0&&o.currentIndex<5){
-     const slot=getRoomSlots(o.currentRoom,5)[o.currentIndex]!
-     if(occ[slot]===o.name||bedOcc[slot]===o.name)continue
-    }
-    publicOccupiedScratch.clear()
-    for(const k in bedOcc)publicOccupiedScratch.add(bedOcc[k]!)
-    for(const k in occ)publicOccupiedScratch.add(occ[k]!)
-    scanned=true
+   if(o.currentRoom&&o.currentIndex>=0&&o.currentIndex<5){
+    const slot=getRoomSlots(o.currentRoom,5)[o.currentIndex]!
+    if(occ[slot]===o.name||bedOcc[slot]===o.name)continue
    }
-   if(!publicOccupiedScratch.has(o.name)&&!data.isStandby(o.name))pendingRest.push(o.name)
+   pendingRest.push(o.name)
   }
-  if(scanned)publicOccupiedScratch.clear()
+  if(pendingRest.length){
+   removePresentOperators(pendingRest,bedOcc)
+   if(pendingRest.length)removePresentOperators(pendingRest,occ)
+   let count=0
+   for(const name of pendingRest)if(!data.isStandby(name))pendingRest[count++]=name
+   pendingRest.length=count
+  }
   s.completedRest=completedRest
   s.standbyWorkaholics=standbyWorkaholics
   s.pendingRest=pendingRest

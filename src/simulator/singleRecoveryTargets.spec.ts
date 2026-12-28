@@ -201,6 +201,24 @@ it.each(['mower-default','mower-alpha'] as const)('refreshes %s Lumen recovery o
   expect(report.operators.find(op=>op.operatorId===vanilla)!.finalMorale).toBeCloseTo(5.1+recovery,8)
 })
 
+it('drops only the elite dorm bonus when Radian exhausts, even with the same occupants and recovery bands',()=>{
+  const workspace=recoveryWorkspace(['煌','芬'])
+  const central=workspace.mainPlan.facilities.central
+  central.level=5
+  central.slots=[{occupant:{kind:'operator',operatorId:'电弧'},groupId:null,replacements:[]}]
+  workspace.mainPlan.conf.workaholic=['电弧']
+  const radian=id('电弧'),blaze=id('煌'),fang=id('芬')
+  const schedule=compileRosterSchedule(workspace,{operatorMorale:{[radian]:.5,[blaze]:5,[fang]:6}})
+  const report=simulateSchedule(schedule,{schedulingModel:'mower-alpha',sampleHours:1,maxStepHours:.25,recordSegments:true,consumptionOverrides:{[radian]:1}})
+  expect(report.success).toBe(true)
+  const exhausted=report.segments.find(segment=>segment.morale[radian]===0)!
+  expect(exhausted.start).toBeCloseTo(.5,8)
+  expect(exhausted.morale[blaze]).toBeCloseTo(7.05,8)
+  expect(exhausted.morale[fang]).toBeCloseTo(8,8)
+  expect(report.operators.find(op=>op.operatorId===blaze)!.finalMorale).toBeCloseTo(9.05,8)
+  expect(report.operators.find(op=>op.operatorId===fang)!.finalMorale).toBeCloseTo(10,8)
+})
+
 it.each(['闪灵','芬','香草'])('rechecks the automatic target when %s leaves and reenters the same observed bed',name=>{
   const workspace=recoveryWorkspace(['闪灵','芬','香草'])
   const fang=id('芬'),vanilla=id('香草')

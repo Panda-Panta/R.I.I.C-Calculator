@@ -23,6 +23,52 @@ function fixture(standby=false){
  return data
 }
 
+describe('shift preview queue isolation',()=>{
+ const model:MowerShiftModel={count:0,evaluate:()=>[],swap:state=>state,transition:()=>({}),activate:()=>{}}
+ function occupiedDorm(){
+  const data=fixture()
+  for(const [index,name] of ['K1','K2'].entries()){
+   data.operators[name]=new MowerOperatorState({name,room:'dormitory_1',index,currentRoom:'dormitory_1',currentIndex:index,operatorType:'high',mood:24,timeStampMicros:0})
+  }
+  return data
+ }
+ it('isolates retained work and the full pending list passed to the dependency proof',()=>{
+  const data=occupiedDorm(),task=new MowerTask({type:T.RE_ORDER})
+  const retained=new MowerTask({metadata:'kept'}),other=new MowerTask({type:T.RUN_ORDER,time:10,plan:{room_1_1:['R']}})
+  retained.executionRetained=true
+  const queue=new MowerTaskQueue();queue.tasks=[task,retained,other]
+  let calls=0
+  prepareMowerShiftCycle(data,task,queue,model,{dependencyReturn:(_data,old,_candidate,pending)=>{
+   calls++
+   old.metadata='preview'
+   const order=pending.find(t=>t.type===T.RUN_ORDER)!
+   order.plan.room_1_1![0]='preview'
+   order.backupExplicitSlots.add('temporary')
+   return false
+  }})
+  expect(calls).toBeGreaterThan(0)
+  expect(queue.tasks[1]).toBe(retained);expect(queue.tasks[2]).toBe(other)
+  expect(retained.metadata).toBe('kept')
+  expect(other.plan.room_1_1).toEqual(['R'])
+  expect(other.backupExplicitSlots.size).toBe(0)
+ })
+ it.each([false,true])('keeps original return versions and releases intact with a group request = %s',requested=>{
+  const data=occupiedDorm(),task=new MowerTask({type:T.RE_ORDER})
+  const returning=new MowerTask({type:T.SHIFT_ON,time:4,plan:{room_1_1:['A']}})
+  returning.recoveryPositionVersions={A:42}
+  const releases=[2,3].map((index,i)=>{
+   const row=['Current','Current','Current','Current','Current'];row[index]='Free'
+   return new MowerTask({type:T.RELEASE_DORM,time:2,plan:{dormitory_1:row},metadata:i?'B':'A'})
+  })
+  const queue=new MowerTaskQueue();queue.tasks=[task,returning,...releases]
+  if(requested)for(const old of queue.tasks.slice(1))old.backupGroupRequest={group:'g',action:'on',mode:'once',backup:0}
+  const before=structuredClone(queue.tasks.slice(1))
+  prepareMowerShiftCycle(data,task,queue,model)
+  expect(queue.tasks[1]).toBe(returning)
+  expect(structuredClone(queue.tasks.slice(1))).toStrictEqual(before)
+ })
+})
+
 describe('alpha primitives over frozen October 3 input cases',()=>{
  it('leaves an empty dynamic bed for candidate driven filling during cached correction',()=>{
   const data=new MowerSchedulingData({alpha:true,plan:{dormitory_1:['Free']},operators:{},dorms:[new MowerDormState(['dormitory_1',0])],nowMicros:0})

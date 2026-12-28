@@ -673,6 +673,24 @@ describe.each([false,true])('planning mood observations, alpha=%s',alpha=>{
  })
 })
 
+it.each([false,true])('keeps pending rest in registration order after unobserved moves and duplicates (alpha=%s)',alpha=>{
+ const config=fixture(),names=['A','B','C','D','E']
+ config.mowerAlpha=alpha
+ config.positions=names.map((primary,index)=>({primary,id:'central_'+index,roomId:'central',candidates:[]}))
+ config.mowerSourcePlan={central:names.map(agent=>({agent,group:'',replacement:[]}))}
+ config.beds=[]
+ const state=createRosterRuntime(config),source=getMowerSourceRuntime(state)
+ source.firstInit=source.initial=source.startupRunOrderCheckPending=false
+ source.runReturn={wakeMicros:500_000,finishFallback:false}
+ for(const [index,name] of names.entries())mowerUpdateDetail(source.data,name,10,'central',index,true)
+ state.occupants={other_1:'B',other_2:'B'}
+ state.bedOccupants={dormitory_1_2:'D'}
+ state.completedRest=undefined
+ settleMowerSource(state,rates)
+ expect(state.pendingRest).toEqual(['A','C','E'])
+ expect(source.data.currentRoom('central')).toEqual(names)
+})
+
 it('reads both sides of a temporary single-target dorm order and refreshes the final timers',()=>{
  const config=fixture()
  config.mowerAlpha=true
