@@ -39,7 +39,7 @@
 
 ## 纳入范围
 
-共 936 个索引文件，其中应用 TypeScript/Vue/CSS 文件 329 个，业务测试文件 431 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
+共 955 个索引文件，其中应用 TypeScript/Vue/CSS 文件 337 个，业务测试文件 442 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
 
 ### 根目录管理入口
 
@@ -340,6 +340,8 @@ src/
 │   ├── orderCapacity.ts
 │   ├── orderCapacityPresence.spec.ts
 │   ├── orderRegression.spec.ts
+│   ├── projectedFacilityRoster.spec.ts
+│   ├── projectedFacilityRoster.ts
 │   ├── recycleNewOperators.spec.ts
 │   ├── shiftRoster.ts
 │   ├── singleRecoveryEligibility.ts
@@ -698,6 +700,8 @@ src/
 │   ├── mowerDroneOperations.spec.ts
 │   ├── mowerDroneOperations.ts
 │   ├── mowerDynamicRecoveryPriority.spec.ts
+│   ├── mowerExecutionClock.spec.ts
+│   ├── mowerExecutionClock.ts
 │   ├── mowerExhaustInterlock.spec.ts
 │   ├── mowerExhaustPlanning.ts
 │   ├── mowerExhaustPolicy.ts
@@ -763,10 +767,15 @@ src/
 │   ├── mowerOrdinaryMetadata.spec.ts
 │   ├── mowerOrdinaryPlanning.spec.ts
 │   ├── mowerOrdinaryPlanning.ts
+│   ├── mowerOrdinaryRoster.spec.ts
+│   ├── mowerOrdinaryRoster.ts
 │   ├── mowerPhaseFlags.spec.ts
 │   ├── mowerPhaseRelease.spec.ts
+│   ├── mowerPhysicalRooms.spec.ts
+│   ├── mowerPhysicalRooms.ts
 │   ├── mowerPlanOrder.spec.ts
 │   ├── mowerPlanOrder.ts
+│   ├── mowerPlanningWake.spec.ts
 │   ├── mowerPlanningWake.ts
 │   ├── mowerPolicyParity.spec.ts
 │   ├── mowerPreviewRecovery.spec.ts
@@ -821,6 +830,8 @@ src/
 │   ├── mowerSharedGroups.ts
 │   ├── mowerSharedRestingGroup.spec.ts
 │   ├── mowerShiftCycle.ts
+│   ├── mowerShiftJournal.spec.ts
+│   ├── mowerShiftJournal.ts
 │   ├── mowerShiftProgress.spec.ts
 │   ├── mowerShiftProtection.spec.ts
 │   ├── mowerShiftProtection.ts
@@ -849,6 +860,7 @@ src/
 │   ├── mowerUrgentRecovery.spec.ts
 │   ├── mowerUrgentRecovery.ts
 │   ├── mowerWorkaholicGroup.spec.ts
+│   ├── rosterIndexedMorale.spec.ts
 │   ├── rosterMorale.ts
 │   ├── rosterPhysicalRates.spec.ts
 │   ├── rosterRuntime.spec.ts
@@ -866,6 +878,8 @@ src/
 │   │   ├── mower-legacy-240h-20261024.json
 │   │   ├── mower-legacy-240h-20261025.json
 │   │   └── mower-legacy-240h-20261105.json
+│   ├── dormRecoveryIndex.spec.ts
+│   ├── dormRecoveryIndex.ts
 │   ├── droneCapacity.spec.ts
 │   ├── droneTimeline.spec.ts
 │   ├── droneTimeline.ts
@@ -897,6 +911,8 @@ src/
 │   ├── productionDroneTargets.spec.ts
 │   ├── productionEndpointPrecision.spec.ts
 │   ├── productionNativeObservations.spec.ts
+│   ├── productionRates.spec.ts
+│   ├── productionRates.ts
 │   ├── productionResources.spec.ts
 │   ├── productionRunOrder.spec.ts
 │   ├── productionScore.spec.ts
@@ -912,6 +928,9 @@ src/
 │   ├── resourceLedger.ts
 │   ├── scheduleAbyssalFatigue.spec.ts
 │   ├── scheduleAdmission.spec.ts
+│   ├── scheduleEventClock.spec.ts
+│   ├── scheduleEventClock.ts
+│   ├── scheduleExternalInputs.spec.ts
 │   ├── scheduleHours.spec.ts
 │   ├── scheduleOrderClock.spec.ts
 │   ├── scheduleRateCache.spec.ts

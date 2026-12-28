@@ -1,4 +1,4 @@
-import { eligibleSingleRecoveryTargets } from './singleRecoveryEligibility'
+import { eligibleSingleRecoveryTargets, hasSingleRecoverySkill } from './singleRecoveryEligibility'
 import { isWanderingMedic, isLaiosSquad } from './supportRecovery'
 import { hasRiicTag } from '../domain/riicTags'
 import { buildRiicGlobalContext, type RiicGlobalContext } from './globalContext'
@@ -271,6 +271,33 @@ export function dormRecoveryRole(op: OperatorRecord): string {
     meta.isElite || meta.isLaios || meta.isGlasgow || meta.isMonsterOrBubbleHunter ||
     meta.isSami || meta.isLaterano || meta.isSiege || namedSingleRecipients.has(op.name)
     ? op.charId : ''
+}
+
+export const DORM_POWER = 1
+export const DORM_PROFESSION = 2
+export const DORM_GROUP = 4
+export const DORM_RESONANCE = 8
+// Match the simulator's two bits for the 18 and 20 morale events.
+export const DORM_TIRED_18 = 2
+export const DORM_TIRED_20 = 4
+
+/** Compile dependencies from the same unlocked skills that compute the room rate. */
+export function dormRecoveryInputs(op: OperatorRecord) {
+  const meta = getDormOpMeta(op)
+  let tiredMask = 0, globalMask = 0
+  for (const { parsed } of meta.dormSkills) {
+    switch (parsed.kind) {
+      case 'tired': tiredMask |= parsed.threshold === 18 ? DORM_TIRED_18 : DORM_TIRED_20; break
+      case 'dynPower': globalMask |= DORM_POWER; break
+      case 'dynProfession': globalMask |= DORM_PROFESSION; break
+      case 'dynGroup': globalMask |= DORM_GROUP; break
+      case 'dynBd': globalMask |= DORM_RESONANCE; break
+    }
+  }
+  return {
+    role: dormRecoveryRole(op), single: hasSingleRecoverySkill(op),
+    receivesSingle: !meta.hasDormExcludeOther, tiredMask, globalMask,
+  }
 }
 
 // Synchronous non-recursive scratch buffers to avoid per-call array allocations.

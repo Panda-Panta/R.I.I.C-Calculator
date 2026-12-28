@@ -3,6 +3,10 @@ import type { ProductionFrame } from './productionTimeline'
 
 /** The worker borrows the current values for this call. Key lists are immutable. */
 export interface SegmentRecorder {
+  /** Only the output rows may be written. Frame, roster, morale and all
+   * nested inputs must stay read-only, including after record returns.
+   * Unmarked recorders can modify inputs and require fresh projections. */
+  readonly readsInputsOnly?: true
   record(rows: ScheduleSegment[], start: number, end: number,
     work: Record<string, string> | undefined, beds: Record<string, string> | undefined,
     morale: Record<string, number>, keys: string[], values: number[] | undefined,

@@ -64,6 +64,25 @@ describe('group-managed Free recovery quotas',()=>{
 })
 
 describe('explicit dorm selection rechecks grouped quotas',()=>{
+ it('retains quota and personal-cap checks on the private roster as group bindings change',()=>{
+  const data=fixture()
+  data._usePrivateRoster()
+  const select=()=>{
+   const names=['H2','Current']
+   prepareMowerDormSelection(data,names,'dormitory_1',false,false,new MowerTask({plan:{dormitory_1:names}}))
+   return names[0]
+  }
+  const keeper=data.operators.Keeper!,candidate=data.operators.H2!
+  keeper.replacement=[]
+  expect(select()).toBe('H2')
+  keeper.replacement=['Free']
+  expect(select()).toBe('Free')
+  keeper.replacement=[]
+  Object.assign(candidate,{mood:12,upperLimit:12,restMoodLimit:true})
+  const row=['Keeper','H2']
+  prepareMowerDormSelection(data,row,'dormitory_1')
+  expect(row).toEqual(['Keeper','Free'])
+ })
  it.each([false,true])('cancels a newly named protected arrival that exceeds ordinary quota (preserve=%s)',preserve=>{
   const data=fixture(),names=['H2','Current'],task=new MowerTask({plan:{dormitory_1:names}})
   prepareMowerDormSelection(data,names,'dormitory_1',preserve,false,task)

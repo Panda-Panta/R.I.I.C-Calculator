@@ -36,8 +36,9 @@ export function mowerGroupRecoveryDeadline(data:MowerSchedulingData,group:string
  const workers=mowerGroupRecoveryWorkers(data,group),excluded=data.groupMoodGapExclusions.includes(group)
  if(excluded){delete data.groupRecoveryFullMembers[group];delete data.groupRecoveryReturnMicros[group]}
  const previous=data.groupRecoveryFullMembers[group],checkGap=!excluded&&(!!previous||data.groupRestInFullOnMoodGap)
- const gapWorkers:{op:MowerOperatorState;due:number|undefined}[]=[],requiredNames:string[]=[]
+ const gapNames:string[]=[],requiredNames:string[]=[]
  let timeMicros:number|undefined,first=Infinity,last=-Infinity,known=0
+ let priority=-1,earliest:number|undefined,latest:number|undefined,unknown=false
  // All deadlines in this decision share the same observation and bed positions.
  for(const op of workers){
   const anchor=checkGap&&data.isGroupShiftAnchor(op)
@@ -47,16 +48,8 @@ export function mowerGroupRecoveryDeadline(data:MowerSchedulingData,group:string
    requiredNames.push(op.name)
    if(due!==undefined)timeMicros=Math.max(timeMicros??data.nowMicros,due)
   }
-  if(anchor){
-   gapWorkers.push({op,due})
-   if(due!==undefined){first=Math.min(first,due);last=Math.max(last,due);known++}
-  }
- }
- if(!previous&&!(known>1&&last-first>toMowerMicros(data.groupMoodGapThresholdMinutes/60)))return {requiredNames,timeMicros}
-
- const gapNames:string[]=[]
- let priority=-1,earliest:number|undefined,latest:number|undefined,unknown=false
- for(const {op,due} of gapWorkers){
+  if(!anchor)continue
+  if(due!==undefined){first=Math.min(first,due);last=Math.max(last,due);known++}
   // Select the resident class before comparing deadlines. An unknown high
   // priority resident does not transfer the ordinary lead to a lower class.
   const resident=op.isResting(),rank=resident?(op.restingPriority==='high'?2:1):0
@@ -67,6 +60,7 @@ export function mowerGroupRecoveryDeadline(data:MowerSchedulingData,group:string
   if(due===undefined)unknown=true
   else latest=Math.max(latest??due,due)
  }
+ if(!previous&&!(known>1&&last-first>toMowerMicros(data.groupMoodGapThresholdMinutes/60)))return {requiredNames,timeMicros}
  data.groupRecoveryFullMembers[group]=gapNames
  if(!gapNames.length)return {requiredNames,timeMicros}
  if(data.groupRecoveryReturnMicros[group]===undefined&&earliest!==undefined)data.groupRecoveryReturnMicros[group]=Math.max(data.nowMicros,earliest-toMowerMicros(8/60))

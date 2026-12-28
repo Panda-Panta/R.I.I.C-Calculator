@@ -1,3 +1,4 @@
+import { ProjectedFacilityRoster } from './projectedFacilityRoster'
 import { operatorFor, hasOperatorSkill } from '../domain/operatorContext'
 import { matchesRiicIdentity } from '../domain/riicIdentity'
 import type { AppConfig, OutputRoom } from '../domain/types'
@@ -462,10 +463,26 @@ export function deriveCentralManufactureBonus(
   return { value, details: centralManufactureDetailsFor(value), unquantifiedSkills: EMPTY_STRINGS }
 }
 
+/** Only internal simulation projections own immutable per-facility lists. */
+export function createFrameGlobalContext() {
+  const projection = new ProjectedFacilityRoster(getSuiEliteFlags)
+  return (config: AppConfig, active: ReadonlySet<string>, morale: ReadonlyMap<string, number>) =>
+    resolveGlobalContext(config, active, morale, projection)
+}
+
 export function buildRiicGlobalContext(
   config: AppConfig,
   activeOperatorIds?: ReadonlySet<string>,
   moraleValues?: ReadonlyMap<string, number>,
+): RiicGlobalContext {
+  return resolveGlobalContext(config, activeOperatorIds, moraleValues)
+}
+
+function resolveGlobalContext(
+  config: AppConfig,
+  activeOperatorIds?: ReadonlySet<string>,
+  moraleValues?: ReadonlyMap<string, number>,
+  projection?: ProjectedFacilityRoster,
 ): RiicGlobalContext {
   const rooms = config.rooms
   const controlIds = config.controlOperatorIds
@@ -486,15 +503,58 @@ export function buildRiicGlobalContext(
   const zeroMoraleSet = zeroLen > 4 ? new Set<string>(zeroIds) : null
   const hasActiveSet = activeOperatorIds !== undefined
 
-  const presentIdSet = new Set<string>()
+  const stamp = projection?.begin(config)
+  const presentIdSet = projection ? undefined : new Set<string>()
   const presentOperators: OperatorRecord[] = []
-  // Lazily forked from presentOperators on the first inactive present operator.
   let assignedOperators: OperatorRecord[] | null = null
   let hasOverlap = false
-
   const needSui = effRes.suiFacilities <= 0
   let derivedSuiFacilityCount = 0
   let eliteFacilities = 0
+
+  // Occupied facilities count unique factions within a facility, but
+  // presence and assignment count an operator only once across all rooms.
+  // The projection reuses only physical bindings. Activity is always current.
+  let group: ReturnType<ProjectedFacilityRoster['bind']> | undefined
+  let flags = 0
+  const beginFacility = (ids: readonly string[], reusable = true) => {
+    group = projection?.bind(config, ids, reusable)
+    flags = group?.flags ?? 0
+  }
+  const endFacility = () => {
+    if (needSui && (flags & 1)) derivedSuiFacilityCount++
+    if (flags & 2) eliteFacilities++
+  }
+  const visit = (id: string, index: number, active: boolean): OperatorRecord | undefined => {
+    let op: OperatorRecord | undefined
+    if (group !== undefined) {
+      const slot = group.operators[index]!
+      if (slot.seen === stamp) { hasOverlap = true; return slot.record }
+      slot.seen = stamp!
+      op = slot.record
+    } else {
+      op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
+      if (op !== undefined) flags |= getSuiEliteFlags(op)
+      const before = presentIdSet!.size
+      presentIdSet!.add(id)
+      if (presentIdSet!.size === before) { hasOverlap = true; return op }
+    }
+    if (op !== undefined) {
+      if (active) {
+        if (assignedOperators !== null) assignedOperators.push(op)
+      } else if (assignedOperators === null) {
+        assignedOperators = presentOperators.slice()
+      }
+      presentOperators.push(op)
+    }
+    return op
+  }
+  const awake = (id: string) => zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))
+  const support = (ids: readonly string[]) => {
+    beginFacility(ids)
+    for (let i = 0; i < ids.length; i++) visit(ids[i]!, i, awake(ids[i]!))
+    endFacility()
+  }
 
   let physicalGoldLines = 0
   let tradeStationCount = 0
@@ -533,36 +593,11 @@ export function buildRiicGlobalContext(
       powerRoomCount++
     }
     const opIds = room.operatorIds
-    const opLen = opIds.length
-    if (opLen === 0) continue
-    let hasSui = false
-    let hasElite = false
-    for (let j = 0; j < opLen; j++) {
+    beginFacility(opIds)
+    for (let j = 0; j < opIds.length; j++) {
       const id = opIds[j]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      const isActive = hasActiveSet
-        ? activeOperatorIds.has(id)
-        : (zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id)))
-      if (op !== undefined) {
-        if (isNew) {
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
+      const isActive = hasActiveSet ? activeOperatorIds.has(id) : awake(id)
+      const op = visit(id, j, isActive)
       if (type === 'manufacture') {
         if (id === 'char_391_rosmon') { hasRosmontis = true; rosmontisActive = isActive }
       } else if (type === 'trading') {
@@ -580,8 +615,7 @@ export function buildRiicGlobalContext(
         if (id === 'char_285_medic2' && op !== undefined) medic2InPower = true
       }
     }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
+    endFacility()
   }
 
   // Pass 1b: control center (resolves activeControlOps + special flags in the same pass)
@@ -597,30 +631,14 @@ export function buildRiicGlobalContext(
   let hasRathalos = false
   let hasTachankaSkill = false
 
+  beginFacility(controlIds)
   if (controlIds.length > 0) {
     controlOps = []
-    let hasSui = false
-    let hasElite = false
     for (let i = 0; i < controlIds.length; i++) {
       const id = controlIds[i]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      const isActive = hasActiveSet
-        ? activeOperatorIds.has(id)
-        : (zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id)))
+      const isActive = hasActiveSet ? activeOperatorIds.has(id) : awake(id)
+      const op = visit(id, i, isActive)
       if (op !== undefined) {
-        if (isNew) {
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
         if (isActive) {
           controlOps.push(op)
           if (activeControlOps !== null) activeControlOps.push(op)
@@ -632,11 +650,6 @@ export function buildRiicGlobalContext(
           if (activeControlOps === null) activeControlOps = controlOps.slice()
           controlOps.push(op)
         }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
       }
       if (isActive) {
         if (id === 'char_2015_dusk') duskInControl = true
@@ -645,108 +658,26 @@ export function buildRiicGlobalContext(
         else if (id === 'char_416_zumama') { zumamaInControl = true; zumamaOp = op }
       }
     }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
   }
 
-  // Pass 1c: dormitories (exhaustion never disables resting dorm occupants)
+  endFacility()
+
+  // Dormitory skills stay active at zero. Support facilities use zeroIds,
+  // except recycling which also consumes current morale and the active set.
   let hasDormSpecial = false
   for (let i = 0; i < dorms.length; i++) {
     const dorm = dorms[i]!
-    const dLen = dorm.length
-    if (dLen === 0) continue
-    let hasSui = false
-    let hasElite = false
-    for (let j = 0; j < dLen; j++) {
+    beginFacility(dorm)
+    for (let j = 0; j < dorm.length; j++) {
       const id = dorm[j]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      if (op !== undefined) {
-        if (isNew) {
-          presentOperators.push(op)
-          if (assignedOperators !== null) assignedOperators.push(op)
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
-      if (!hasDormSpecial && (id === 'char_338_iris' || id === 'char_4047_pianst' || id === 'char_245_cello' || id === 'char_4143_sensi')) {
-        hasDormSpecial = true
-      }
+      visit(id, j, true)
+      if (id === 'char_338_iris' || id === 'char_4047_pianst' || id === 'char_245_cello' || id === 'char_4143_sensi') hasDormSpecial = true
     }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
+    endFacility()
   }
-
-  // Pass 1d: reception, workshop, office, training, recycle, extraWorkplace
-  if (receptionIds.length > 0) {
-    let hasSui = false
-    let hasElite = false
-    for (let i = 0; i < receptionIds.length; i++) {
-      const id = receptionIds[i]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      if (op !== undefined) {
-        if (isNew) {
-          const isActive = zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
-    }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
-  }
-
-  if (workshopIds.length > 0) {
-    let hasSui = false
-    let hasElite = false
-    for (let i = 0; i < workshopIds.length; i++) {
-      const id = workshopIds[i]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      if (op !== undefined) {
-        if (isNew) {
-          const isActive = zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
-    }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
-  }
+  support(receptionIds)
+  support(workshopIds)
+  beginFacility(officeIds)
 
   let whisperainOp: OperatorRecord | undefined
   let whisperainActive = false
@@ -755,32 +686,10 @@ export function buildRiicGlobalContext(
   let mulberryOp: OperatorRecord | undefined
   let mulberryActive = false
   if (officeIds.length > 0) {
-    let hasSui = false
-    let hasElite = false
     for (let i = 0; i < officeIds.length; i++) {
       const id = officeIds[i]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      const isActive = zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))
-      if (op !== undefined) {
-        if (isNew) {
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
+      const isActive = awake(id)
+      const op = visit(id, i, isActive)
       if (id === 'char_436_whispr') {
         whisperainOp = op
         whisperainActive = isActive && op !== undefined && hasBuff(op, 'hire_spd_bd_n1[000]')
@@ -792,96 +701,22 @@ export function buildRiicGlobalContext(
         mulberryActive = isActive && op !== undefined && hasBuff(op, 'hire_spd_bd_n1_n1[200]')
       }
     }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
   }
-
-  if (trainingIds.length > 0) {
-    let hasSui = false
-    let hasElite = false
-    for (let i = 0; i < trainingIds.length; i++) {
-      const id = trainingIds[i]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      if (op !== undefined) {
-        if (isNew) {
-          const isActive = zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
-    }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
+  endFacility()
+  support(trainingIds)
+  beginFacility(recycleIds)
+  for (let i = 0; i < recycleIds.length; i++) {
+    const id = recycleIds[i]!
+    const active = (!hasActiveSet || activeOperatorIds.has(id)) && awake(id) &&
+      (moraleValues?.get(id) ?? operatorMorale[id] ?? 24) > 0
+    visit(id, i, active)
   }
+  endFacility()
 
-  if (recycleIds.length > 0) {
-    let hasSui = false
-    let hasElite = false
-    for (let i = 0; i < recycleIds.length; i++) {
-      const id = recycleIds[i]!
-      const prevSize = presentIdSet.size
-      presentIdSet.add(id)
-      const isNew = presentIdSet.size > prevSize
-      if (!isNew) hasOverlap = true
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      if (op !== undefined) {
-        if (isNew) {
-          const isActive =
-            (!hasActiveSet || activeOperatorIds.has(id)) &&
-            (zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))) &&
-            (moraleValues?.get(id) ?? operatorMorale[id] ?? 24) > 0
-          if (isActive) {
-            presentOperators.push(op)
-            if (assignedOperators !== null) assignedOperators.push(op)
-          } else {
-            if (assignedOperators === null) assignedOperators = presentOperators.slice()
-            presentOperators.push(op)
-          }
-        }
-        if ((needSui && !hasSui) || !hasElite) {
-          const flags = getSuiEliteFlags(op)
-          if (needSui && (flags & 1)) hasSui = true
-          if (flags & 2) hasElite = true
-        }
-      }
-    }
-    if (hasSui) derivedSuiFacilityCount++
-    if (hasElite) eliteFacilities++
-  }
-
-  for (let i = 0; i < extraWorkplaceIds.length; i++) {
-    const id = extraWorkplaceIds[i]!
-    const prevSize = presentIdSet.size
-    presentIdSet.add(id)
-    const isNew = presentIdSet.size > prevSize
-    if (!isNew) hasOverlap = true
-    if (isNew) {
-      const op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
-      if (op !== undefined) {
-        const isActive = zeroLen === 0 || (zeroMoraleSet !== null ? !zeroMoraleSet.has(id) : !zeroIds.includes(id))
-        if (isActive) {
-          presentOperators.push(op)
-          if (assignedOperators !== null) assignedOperators.push(op)
-        } else {
-          if (assignedOperators === null) assignedOperators = presentOperators.slice()
-          presentOperators.push(op)
-        }
-      }
-    }
+  // Caller-owned extra IDs may mutate in place. They provide presence only.
+  if (extraWorkplaceIds.length) {
+    beginFacility(extraWorkplaceIds, false)
+    for (let i = 0; i < extraWorkplaceIds.length; i++) visit(extraWorkplaceIds[i]!, i, awake(extraWorkplaceIds[i]!))
   }
 
   let resolvedActiveControlOps: readonly OperatorRecord[] = activeControlOps ?? controlOps

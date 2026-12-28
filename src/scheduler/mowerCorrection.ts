@@ -274,6 +274,61 @@ export function preferMowerRestingReplacements(data:MowerSchedulingData,plan:Mow
   if(allCurrent)delete plan[room]
  }
 }
+function recoveringUntil(op:MowerOperatorState,now:number,until:number):number {
+ const ts=op.timeStampMicros
+ if(ts!==undefined&&op.depletionRate<0){
+  const cross=ts+Math.floor((op.mood-op.upperLimit)/op.depletionRate*3_600_000_000)
+  if(cross<=now)return -Infinity
+  if(cross-1<until)return cross-1
+ }else if(ts!==undefined&&op.depletionRate>0)return -Infinity
+ return until
+}
+
+/**
+ * Every required slot in this roster has a unique primary. With no collisions,
+ * a worker at their own post proves the slot is correct. An absent worker must
+ * be recovering, have a valid cover and be off with their entire group. All
+ * other cases need the ordered correction pass below, including its side effects.
+ * Return the same refresh deadline as that pass, or undefined if uncertain.
+ */
+function settledOrdinaryPosts(data:MowerSchedulingData,trackValidity:boolean):number|undefined {
+ const posts=data._ordinaryRoster()?.correction
+ if(!posts||data._getValidPosIndex().hasCollision)return
+ const ops=data.operatorList(),now=data.nowMicros
+ let until=Infinity,group='',working=false
+ for(let i=0;i<posts.workers.length;i++){
+  const op=ops[posts.workers[i]!]!
+  const atPost=op.currentRoom===op.room&&op.currentIndex===op.index
+  if(op.group){
+   if(group===op.group){if(working!==atPost)return}
+   else{group=op.group;working=atPost}
+  }
+  if(atPost){
+   const ts=op.timeStampMicros
+   if(ts===undefined)return
+   const n=op.nativeName,expiry=ts+((n==='歌蕾蒂娅'||n==='见行者')?HALF_HOUR_MICROS:TWO_HALF_HOUR_MICROS)
+   if(expiry<now)return
+   if(expiry<until)until=expiry
+  }else{
+   if(!op.isResting())return
+   const cover=data.currentOperator(op.room,op.index)
+   if(!cover||!op.replacement.includes(cover.name)||data.excludedCandidates.has(cover.name))return
+   const mood=mowerDormCandidateMoodForOp(data,op)
+   if(mood===undefined||!(mood<op.upperLimit))return
+   if(trackValidity)until=recoveringUntil(op,now,until)
+  }
+ }
+ for(let i=0;i<posts.residents.length;i++){
+  const op=ops[posts.residents[i]!]!
+  if(op.currentRoom!==op.room||op.currentIndex!==op.index)return
+  const mood=mowerDormCandidateMoodForOp(data,op)
+  if(mood!==undefined&&mood<op.upperLimit){
+   if(trackValidity)until=recoveringUntil(op,now,until)
+  }else if(!op.workaholic&&needRefresh25(op,now))return
+ }
+ return until
+}
+
 export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,explicitSlots:ReadonlySet<string>=EMPTY_STRING_SET,pending:readonly MowerTask[]=EMPTY_TASKS,currentTask?:MowerTask,meta?:MowerCorrectionMeta):MowerTaskPlan {
  const plan:MowerTaskPlan={}
  let dormSuppressed=false,usedPending=false
@@ -284,7 +339,12 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
  const nowMicros=data.nowMicros
  const dataPlan=data.plan
  // A group wait cap can expire before any physical bed deadline.
- const trackValidUntil=!!meta&&alpha&&explicitSlots.size===0&&!hasBackupExplicit&&!hasWaiting&&!hasBusy&&!hasKeys(data.groupRecoveryFullMembers)
+ const ordinary=alpha&&explicitSlots.size===0&&!hasBackupExplicit&&!hasWaiting&&!hasBusy&&!hasKeys(data.groupRecoveryFullMembers)
+ const trackValidUntil=!!meta&&ordinary
+ if(ordinary){
+  const until=settledOrdinaryPosts(data,trackValidUntil)
+  if(until!==undefined)return meta?admitCorrectionPlan(data,plan,pending,currentTask,meta,false,false,true,until):plan
+ }
  let validUntilMicros=trackValidUntil?Infinity:-Infinity
  let {byRoom,epoch:posEpoch}=data.posRoomBuckets()
  for(const room in dataPlan){
@@ -354,16 +414,7 @@ export function mowerCorrectionPlan(data:MowerSchedulingData,skipDorm=false,expl
     const mood=mowerDormCandidateMoodForOp(data,op)
     if(mood!==undefined&&mood<op.upperLimit){
      notValid=false
-     if(trackValidUntil&&validUntilMicros>-Infinity){
-      const ts=op.timeStampMicros
-      if(ts!==undefined&&op.depletionRate<0){
-       const cross=ts+Math.floor((op.mood-op.upperLimit)/op.depletionRate*3_600_000_000)
-       if(cross<=nowMicros)validUntilMicros=-Infinity
-       else if(cross-1<validUntilMicros)validUntilMicros=cross-1
-      }else if(ts!==undefined&&op.depletionRate>0){
-       validUntilMicros=-Infinity
-      }
-     }
+     if(trackValidUntil&&validUntilMicros>-Infinity)validUntilMicros=recoveringUntil(op,nowMicros,validUntilMicros)
     }else if(hasBackupExplicit&&mowerCoveredRecoveryPending(data,op))notValid=false
     else if(op.workaholic)notValid=curRoom!==opRoom||op.currentIndex!==op.index
     else if(!roomIsDorm)notValid=op.mood===-1||op.mood===24

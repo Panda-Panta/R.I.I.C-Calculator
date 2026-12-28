@@ -1,4 +1,4 @@
-import { eligibleSingleRecoveryTargets, hasSingleRecoverySkill } from '../engine/singleRecoveryEligibility'
+import { hasSingleRecoverySkill } from '../engine/singleRecoveryEligibility'
 import {createSimulationActivityMonitor, type SimulationActivity} from './simulationActivity'
 import {isDeferredShiftResolved} from './shiftDeferrals'
 import {resolveInventoryProduction} from './inventorySimulation'
@@ -22,14 +22,16 @@ import {validateScheduleInventory} from '../scheduler/inventoryValidation'
 import type {AppConfig,EfficiencyResources} from '../domain/types'
 import {currentMoraleRates} from '../engine/morale'
 import {evaluateRecycleEfficiency} from '../engine/supportFacilitySkills'
-import {dormRecoveryRole,evaluateDormitoryRecovery} from '../engine/dormitoryRecovery'
+import {createDormRecoveryIndex,fillSingleRecoveryCandidates,type DormRecoveryLineup} from './dormRecoveryIndex'
+import {evaluateDormitoryRecovery,DORM_POWER as GLOBAL_POWER,DORM_PROFESSION as GLOBAL_PROFESSION,DORM_GROUP as GLOBAL_GROUP,DORM_RESONANCE as GLOBAL_BD,DORM_TIRED_18 as MASK_18,DORM_TIRED_20 as MASK_20} from '../engine/dormitoryRecovery'
 import {evaluateOperators,justiceKnightSupportsWildMane,type OperatorEfficiencyResult} from '../engine/operatorRules'
-import {buildRiicGlobalContext} from '../engine/globalContext'
+import {buildRiicGlobalContext,createFrameGlobalContext} from '../engine/globalContext'
 import {getTemporalSkillBoundaries,isWarmupSkill} from '../engine/timeDependentSkills'
 import type {CompiledSchedule} from '../scheduler/types'
 import {compiledScheduleToRuntimeConfig} from '../scheduler/scheduleAdapter'
 import {normalizeMowerRecoveryBeds} from '../scheduler/mowerRecoveryBeds'
-import {advanceRoster,advanceRosterSynced,capRosterDeadlines,createRosterRuntime,MORALE_EPSILON,nextRosterEventHours,nextRosterActionHours,settleRoster,type RuntimeState,type RuntimeRates,type RuntimeEvent,type RuntimePosition} from '../scheduler/rosterRuntime'
+import {advanceRoster,advanceRosterSynced,createRosterRuntime,MORALE_EPSILON,nextRosterEventHours,nextRosterActionHours,settleRoster,type RuntimeState,type RuntimeRates,type RuntimeEvent,type RuntimePosition} from '../scheduler/rosterRuntime'
+import {ScheduleEventClock} from './scheduleEventClock'
 import {activeMoraleRatesCache,createActiveMoraleDerivatives,createIndexedMoraleScratch,nextRosterMoraleEventHours} from '../scheduler/rosterMorale'
 import {createClosedMowerClock,getMowerPhysicalMutationEpochs} from '../scheduler/mowerSourceRuntime'
 
@@ -91,8 +93,6 @@ export interface ScheduleSimulationReport {
 const EPS=MORALE_EPSILON
 const RATE_THRESHOLDS:number[]=[4,8,12,16,18,20]
 const MASK_12=1
-const MASK_18=2
-const MASK_20=4
 const MASK_TOTTER=8
 const MASKED_RATE_THRESHOLDS:readonly (readonly number[])[]=Array.from({length:16},(_,mask)=>{
  if(mask===0)return []
@@ -134,21 +134,10 @@ const ADDITIVE_TEMPORAL_SKILLS=new Map<string,AdditiveTemporalSpec>([
  'manu_token_prod_spd[000]',
 ])
 const CLASS_LINK_RE_SIM=/每个.+?类技能为自身\+([\d.]+)%的生产力/
-const GLOBAL_POWER=1
-const GLOBAL_PROFESSION=2
-const GLOBAL_GROUP=4
-const GLOBAL_BD=8
 const OP_FLAG_WANDERING=1
 const OP_FLAG_SUI=2
 const OP_FLAG_ABYSSAL=4
 const OP_FLAG_CONTROL_DORM=8
-const OP_FLAG_TIRED_18=16
-const OP_FLAG_TIRED_20=32
-const OP_FLAG_SINGLE_REC=64
-const OP_FLAG_DORM_POWER=128
-const OP_FLAG_DORM_PROF=256
-const OP_FLAG_DORM_GROUP=512
-const OP_FLAG_DORM_BD=1024
 const OP_FLAG_ELITE=2048
 const OP_FLAG_DURIN=4096
 const OP_FLAG_LGD=8192
@@ -165,21 +154,12 @@ function getOpFlags(op:OperatorRecord):number {
  if(matchesRiicIdentity(op,'groupId','elite'))flags|=OP_FLAG_ELITE
  if(hasRiicTag(op,'durin'))flags|=OP_FLAG_DURIN
  if(matchesRiicIdentity(op,'groupId','lgd'))flags|=OP_FLAG_LGD
- if(hasSingleRecoverySkill(op))flags|=OP_FLAG_SINGLE_REC
  const skills=op.skills
  for(let i=0;i<skills.length;i++){
   const s=skills[i]!
   const rt=s.roomType
   if(rt==='CONTROL'){
    if(CONTROL_DORM_DESC_RE.test(s.description))flags|=OP_FLAG_CONTROL_DORM
-  }else if(rt==='DORMITORY'){
-   const b=s.buffId
-   if(b==='dorm_rec_all&tired[000]')flags|=OP_FLAG_TIRED_18
-   else if(b==='dorm_rec_all&tired[100]')flags|=OP_FLAG_TIRED_20
-   else if(b==='dorm_rec_all&profession[000]')flags|=OP_FLAG_DORM_PROF
-   else if(b==='dorm_rec_all&bd[000]')flags|=OP_FLAG_DORM_BD
-   else if(b==='dorm_rec_all&group[000]')flags|=OP_FLAG_DORM_GROUP
-   else if(b.startsWith('dorm_powToRecAll['))flags|=OP_FLAG_DORM_POWER
   }
  }
  opFlagsCache.set(op,flags)
@@ -232,7 +212,6 @@ const CROSS_DEP_BUFFS=new Set([
 ])
 const WANDERING_MEDIC_IDS=new Set<string>()
 const SUI_OPERATOR_IDS=new Set<string>()
-const TIRED_CANDIDATE_IDS=new Set<string>()
 let STUB_WANDERING_OP:OperatorRecord|undefined
 let STUB_SUI_OP:OperatorRecord|undefined
 for(let i=0;i<OPERATORS.length;i++){
@@ -241,10 +220,6 @@ for(let i=0;i<OPERATORS.length;i++){
  const isS=matchesRiicFaction(op,'sui')
  if(isW){WANDERING_MEDIC_IDS.add(op.charId);if(!isS&&STUB_WANDERING_OP===undefined)STUB_WANDERING_OP=op}
  if(isS){SUI_OPERATOR_IDS.add(op.charId);if(!isW&&STUB_SUI_OP===undefined)STUB_SUI_OP=op}
- for(let j=0;j<op.skills.length;j++){
-  const b=op.skills[j]!.buffId
-  if(b==='dorm_rec_all&tired[000]'||b==='dorm_rec_all&tired[100]')TIRED_CANDIDATE_IDS.add(op.charId)
- }
 }
 const RECEPTION_DORM_OR_GLOBAL_BUFFS=new Set([
  'meet_spd_ext&P[000]','meet_spd_bd[001]','meet_spd_bd[002]',
@@ -278,6 +253,12 @@ function getOperatorEvalDepMask(op:OperatorRecord):number {
  }
  operatorEvalDepCache.set(op,mask)
  return mask
+}
+function atRateBoundary(mask:number,m:number):boolean {
+ return ((mask&(MASK_12|MASK_TOTTER))!==0&&Math.abs(m-12)<EPS)||
+  ((mask&MASK_18)!==0&&Math.abs(m-18)<EPS)||
+  ((mask&(MASK_20|MASK_TOTTER))!==0&&Math.abs(m-20)<EPS)||
+  ((mask&MASK_TOTTER)!==0&&(Math.abs(m-4)<EPS||Math.abs(m-8)<EPS||Math.abs(m-16)<EPS))
 }
 function rateMoodBandMasked(mask:number,value:number):number {
  let band=(value>0?1:0)|(value>=24-EPS?2:0)
@@ -444,6 +425,10 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  if(schedule.runOrderPolicies.length&&!options.production)diagnostic('ORDER_LIFECYCLE_NOT_SIMULATED','保留跑单配置；本报告统计日常班组效率，尚未模拟每单插入干员、收单与资源结算')
  diagnostic('TIME_INTEGRATION_MODEL',`使用${warmupModel==='hourly'?'整小时':'连续'}暖机，最大步长 ${maxStepHours} h；复制取整等非线性效率采用区间中点数值积分，可缩小步长检查敏感性`)
  diagnostic('SINGLE_RECOVERY_TARGET_ASSUMPTION','单回始终排除自身和菲亚梅塔；单回技能持有者仅在唯一待恢复候选时合格，不主动锁单回；后续入住可使其资格失效，确认或显式指定不能绕过资格。普通有效目标保持至回满、离宿或宿管变化，重选按最低心情，同心情按槽位顺序')
+ // A recorder receives live maps. Untracked writes invalidate the same
+ // assumptions as an external order host, even when map identities survive.
+ const recorder=orderClockFactory?undefined:timeline?.recorder
+ const privateInputs=!orderClockFactory&&(!recorder||recorder.readsInputsOnly===true)
  let state:RuntimeState
  let backups:ReturnType<typeof createBackupPlanController> | undefined
  try{
@@ -465,7 +450,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    runtimeConfig.mowerFastZeroDelayUI=true
   }
   state=createRosterRuntime(runtimeConfig)
-  if(!orderClockFactory&&state.config.mowerSourcePlan)getMowerPhysicalMutationEpochs(state).privateRoster=true
+  if(privateInputs&&state.config.mowerSourcePlan)getMowerPhysicalMutationEpochs(state).privateRoster=true
   if(fastScreening)diagnostic('FAST_SCREENING_SIMULATION_MODEL','快速粗排模拟模式：保留 Mower 换班、心情、宿舍恢复与技能公式，跳过 0.5 秒返房/1 秒通知/1 微秒外层时钟、纯唤醒跑单及非阈值干员心情分段，用于高速多候选筛选。')
   else if(runtimeConfig.mowerDeviceTiming)diagnostic('MOWER_IO_CLOCK_MODEL','Mower 每房返回 0.5 秒及无临近任务时的通知检查 1 秒已纳入时间线；识别与其他点击耗时按 0 处理。已完成 run 后仍有同刻任务时，外层单调时钟推进 1 微秒；该适配步长不改任务时刻。')
   if(runtimeConfig.mowerAlpha)diagnostic('MOWER_CONTINUOUS_MOOD_MODEL','本地心情及读取值使用连续数值，未复现游戏心情条像素与识别误差。关闭菲亚梅塔防呆时，接近满心情的微小缺额可能产生密集充能；模拟保留该策略，不添加额外冷却。')
@@ -541,7 +526,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  let sessionRevision=0
  let sessionsInitialized=false
  let hasActiveTemporalSkills=false,hasActiveContinuousWarmup=false
- let maxTemporalCapTime=-Infinity,cachedTemporalEvalTime=NaN,nextTemporalBoundary=-Infinity
+ let maxTemporalCapTime=-Infinity,cachedTemporalEvalTime=NaN
  let sessionScan=0
  const refreshSessions=(newEvents:readonly RuntimeEvent[]=EMPTY_EVENTS)=>{
   let reset:Set<string>|undefined
@@ -594,7 +579,6 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(changed){
    sessionRevision++
    cachedTemporalEvalTime=NaN
-   nextTemporalBoundary=-Infinity
    // Other sessions cannot change the order, start times or caps of the
    // temporal subset. Keep the general session revision for all consumers.
    if(!temporalChanged)return
@@ -853,6 +837,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    }
    return cachedBaseConfig
   }
+  const dormIndex=createDormRecoveryIndex({operatorRecords},WANDERING_MEDIC_IDS,SUI_OPERATOR_IDS,privateInputs)
   let operatorThresholdMask=new Map<string,number>()
   let nextThresholdMask=new Map<string,number>()
   let thresholdMaskOccRev=-1
@@ -899,40 +884,22 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    }
    if(tmHasLing!==prevLing||tmHasDusk!==prevDusk||tmHasTotter!==prevTotter)tmWorkSynced=false
   }
-  const dormIdsList=base.facilityOperatorIds.dormitories
-  let anyDormCandidate=false
-  for(let i=0;i<dormIdsList.length&&!anyDormCandidate;i++){
-   const ids=dormIdsList[i]!
-   for(let j=0;j<ids.length;j++){
-    if(TIRED_CANDIDATE_IDS.has(ids[j]!)){anyDormCandidate=true;break}
-   }
-  }
-  if(!anyDormCandidate&&!tmHadDormTired&&tmWorkSynced)return
+  dormIndex.sync(base.facilityOperatorIds.dormitories)
+  const rooms=dormIndex.rooms
+  let hasDormTired=false
+  for(let i=0;i<rooms.length;i++)if(rooms[i]!.tiredMask){hasDormTired=true;break}
+  if(!hasDormTired&&!tmHadDormTired&&tmWorkSynced)return
   nextThresholdMask.clear()
   if(tmHasLing)nextThresholdMask.set('char_2023_ling',MASK_12)
   if(tmHasDusk)nextThresholdMask.set('char_2015_dusk',MASK_12)
   if(tmHasTotter)nextThresholdMask.set('char_4062_totter',MASK_TOTTER)
-  let hasDormTired=false
-  if(anyDormCandidate){
-   for(let i=0;i<dormIdsList.length;i++){
-    const ids=dormIdsList[i]!
-    let dormTiredMask=0
+  if(hasDormTired){
+   for(let i=0;i<rooms.length;i++){
+    const {ids,tiredMask}=rooms[i]!
+    if(!tiredMask)continue
     for(let j=0;j<ids.length;j++){
      const id=ids[j]!
-     if(!TIRED_CANDIDATE_IDS.has(id))continue
-     const op=operatorFor(base,id)
-     if(op!==undefined){
-      const flags=getOpFlags(op)
-      if((flags&OP_FLAG_TIRED_18)!==0)dormTiredMask|=MASK_18
-      if((flags&OP_FLAG_TIRED_20)!==0)dormTiredMask|=MASK_20
-     }
-    }
-    if(dormTiredMask!==0){
-     hasDormTired=true
-     for(let j=0;j<ids.length;j++){
-      const id=ids[j]!
-      nextThresholdMask.set(id,(nextThresholdMask.get(id)??0)|dormTiredMask)
-     }
+     nextThresholdMask.set(id,(nextThresholdMask.get(id)??0)|tiredMask)
     }
    }
   }
@@ -1337,10 +1304,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   roomId:string
   dormLevel:number
   dormAtmo:number|undefined
-  idsRef:string[]
-  ids:string[]
-  operators:OperatorRecord[]
-  roles?:readonly string[]
+  lineup:DormRecoveryLineup
   hasMop:Uint8Array|undefined
   mopRoom:string[]|undefined
   mopIndex:number[]|undefined
@@ -1355,10 +1319,6 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   wanderingCount:number
   suiCount:number
   resonanceTier:number
-  hasSingle:boolean
-  globalMask:number
-  tiredMask:number
-  providers:string[]
   confirmedSig:string
   resolvedSig:string|undefined
   rateIds:string[]
@@ -1512,17 +1472,16 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  }
  const countPresentFlagCapped4=(c:AppConfig,flagBit:number):number=>{
   syncNonDormFlagIds(c)
-  const idSet=flagBit===OP_FLAG_WANDERING?WANDERING_MEDIC_IDS:SUI_OPERATOR_IDS
-  const baseIds=flagBit===OP_FLAG_WANDERING?nonDormWanderingIds:nonDormSuiIds
+  const wandering=flagBit===OP_FLAG_WANDERING
+  const baseIds=wandering?nonDormWanderingIds:nonDormSuiIds
   let count=baseIds.length
   if(count>=4)return 4
-  const dorms=c.facilityOperatorIds.dormitories
+  const dorms=dormIndex.rooms
   let seenExtra=false
   for(let i=0;i<dorms.length&&count<4;i++){
-   const dorm=dorms[i]!
+   const dorm=wandering?dorms[i]!.wandering:dorms[i]!.sui
    for(let j=0;j<dorm.length&&count<4;j++){
     const id=dorm[j]!
-    if(!idSet.has(id))continue
     let dup=false
     for(let k=0;k<baseIds.length;k++){if(baseIds[k]===id){dup=true;break}}
     if(dup)continue
@@ -1640,12 +1599,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      const m=sm[thresholdMaskIds[i]!]
      if(m===undefined)continue
      const mask=thresholdMaskVals[i]!
-     if(
-      ((mask&(MASK_12|MASK_TOTTER))!==0&&Math.abs(m-12)<EPS)||
-      ((mask&MASK_18)!==0&&Math.abs(m-18)<EPS)||
-      ((mask&(MASK_20|MASK_TOTTER))!==0&&Math.abs(m-20)<EPS)||
-      ((mask&MASK_TOTTER)!==0&&(Math.abs(m-4)<EPS||Math.abs(m-8)<EPS||Math.abs(m-16)<EPS))
-     ){hasBoundaryHit=true;break}
+     if(atRateBoundary(mask,m)){hasBoundaryHit=true;break}
     }
    }
    if(hasBoundaryHit){doWork=true;doRecovery=true}
@@ -1713,12 +1667,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        const id=thresholdMaskIds[ti]!,mask=thresholdMaskVals[ti]!
        const m=c.operatorMorale[id]
        if(m===undefined)continue
-       const hit=
-        ((mask&(MASK_12|MASK_TOTTER))!==0&&Math.abs(m-12)<EPS)||
-        ((mask&MASK_18)!==0&&Math.abs(m-18)<EPS)||
-        ((mask&(MASK_20|MASK_TOTTER))!==0&&Math.abs(m-20)<EPS)||
-        ((mask&MASK_TOTTER)!==0&&(Math.abs(m-4)<EPS||Math.abs(m-8)<EPS||Math.abs(m-16)<EPS))
-       if(hit){
+       if(atRateBoundary(mask,m)){
         if(!restingIds){
          restingIds=new Set<string>()
          for(const key in state.bedOccupants)restingIds.add(state.bedOccupants[key]!)
@@ -1757,388 +1706,358 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      workValidRev=rateRevision
     }
    }
-   if(doRecovery){
-    const dorms=cachedDormRooms
-    const lingDuskCode=atBoundary?(((c.operatorMorale.char_2023_ling??24)>12?1:0)|((c.operatorMorale.char_2015_dusk??24)>12?2:0)):lingDuskCodePre
-    const controlIds=c.controlOperatorIds
-    if(controlIds!==cachedControlDormSourceRef){
-     cachedControlDormSourceRef=controlIds
-     let cdIds:string[]=EMPTY_STRING_ARRAY
-     for(let i=0;i<controlIds.length;i++){
-      const id=controlIds[i]!,op=operatorFor(c,id)
-      if(op!==undefined&&(getOpFlags(op)&OP_FLAG_CONTROL_DORM)!==0){
-       if(cdIds===EMPTY_STRING_ARRAY)cdIds=[id]
-       else cdIds.push(id)
-      }
-     }
-     cachedControlDormIds=cdIds
-    }
-    let centralDormKey=''
-    for(let i=0;i<cachedControlDormIds.length;i++){
-     const id=cachedControlDormIds[i]!
-     if((c.operatorMorale[id]??24)>0&&(zeroMoraleOperatorIds.length===0||!zeroMoraleOperatorIds.includes(id))){
-      if(centralDormKey)centralDormKey+=','
-      centralDormKey+=id
+   if(doRecovery)updateRecoveryRates(c,atBoundary,lingDuskCodePre,zeroMoraleKey,zeroMoraleOperatorIds,recoveryOrderVersion)
+  }
+  // A work boundary can nudge the evaluation copy in the direction of travel.
+  // Recovery consumes that same copy, while physical morale stays untouched.
+  const updateRecoveryRates=(
+   c:AppConfig,atBoundary:boolean,lingDuskCodePre:number,zeroMoraleKey:string,
+   zeroMoraleOperatorIds:string[],recoveryOrderVersion:number,
+  )=>{
+   const dorms=cachedDormRooms
+   if(!privateInputs)dormIndex.sync(c.facilityOperatorIds.dormitories,dorms.length)
+   const lingDuskCode=atBoundary?(((c.operatorMorale.char_2023_ling??24)>12?1:0)|((c.operatorMorale.char_2015_dusk??24)>12?2:0)):lingDuskCodePre
+   const controlIds=c.controlOperatorIds
+   if(controlIds!==cachedControlDormSourceRef){
+    cachedControlDormSourceRef=controlIds
+    let cdIds:string[]=EMPTY_STRING_ARRAY
+    for(let i=0;i<controlIds.length;i++){
+     const id=controlIds[i]!,op=operatorFor(c,id)
+     if(op!==undefined&&(getOpFlags(op)&OP_FLAG_CONTROL_DORM)!==0){
+      if(cdIds===EMPTY_STRING_ARRAY)cdIds=[id]
+      else cdIds.push(id)
      }
     }
-    let sharedGlobal:ReturnType<typeof buildRiicGlobalContext>|undefined=
-     !atBoundary&&
-     cachedGlobalContext!==undefined&&
-     cachedEvalVersion===occupancyRevision&&
-     cachedZeroMorale===zeroMoraleKey&&
-     (cachedMoodEffCode&3)===lingDuskCode
-      ? cachedGlobalContext
-      : undefined
-    const getSharedGlobal=()=>sharedGlobal??=buildRiicGlobalContext(c,undefined,EMPTY_MORALE_MAP)
-    let cachedPowerCount=-1,cachedWanderingCount=-1,cachedSuiCount=-1,cachedResonanceEff=-1,cachedResonanceTier=-1
-    let confirmedTargets:ReturnType<typeof mowerConfirmedRecoveryTargets>|undefined
-    let confirmedTargetsComputed=false
-    const getConfirmedTargets=()=>{
-     if(!confirmedTargetsComputed){
-      confirmedTargetsComputed=true
-      const src=state.mowerSource?.data
-      if(!src){
-       confirmedTargets=undefined
-      }else if(src===cachedConfirmedSource&&occupancyRevision===cachedConfirmedOccRev&&recoveryOrderVersion===cachedConfirmedOrderVer){
-       confirmedTargets=cachedConfirmedTargetsMap
-      }else{
-       confirmedTargets=mowerConfirmedRecoveryTargets(src)
-       cachedConfirmedSource=src;cachedConfirmedOccRev=occupancyRevision;cachedConfirmedOrderVer=recoveryOrderVersion
-       cachedConfirmedTargetsMap=confirmedTargets
-      }
-     }
-     return confirmedTargets
-    }
-    const trackProviders=automaticRecoveryTargets.size>0
-    if(trackProviders)presentProvidersScratch.clear()
-    const mowerOps=state.mowerSource?.data.operators
-    let allDormsHit=true
-    staleRecoveryIds.length=0
-    for(let index=0;index<dorms.length;index++){
-     const room=dorms[index]!
-     const ids=c.facilityOperatorIds.dormitories[index]??EMPTY_STRING_ARRAY
-     const dormLevel=c.facilities.dormitories[index]??0
-     const dormAtmo=cachedDormAtmospheres[index]
-     let entry=dormRecoveryCache[index]
-     let idsMatch=entry!==undefined&&entry.roomId===room.roomId&&entry.dormLevel===dormLevel&&entry.dormAtmo===dormAtmo
-     // The physical lineup determines unlocked skills. A Mower observation can
-     // change bed coordinates without changing that lineup or those skills.
-     if(idsMatch&&entry!.idsRef!==ids){
-      const prev=entry!.ids
-       idsMatch=sameLineup(prev,ids)
-      if(idsMatch)entry!.idsRef=ids
-     }
-     if(!idsMatch){
-      let hasSingle=false,globalMask=0,tiredMask=0
-      let providers:string[]=EMPTY_STRING_ARRAY
-      const operators=entry?.operators??[]
-      operators.length=0
-      const n=ids.length
-      for(let j=0;j<n;j++){
-       const id=ids[j]!
-       const op=operatorFor(c,id)
-       if(!op)continue
-       operators.push(op)
-       const flags=getOpFlags(op)
-       if((flags&OP_FLAG_SINGLE_REC)!==0){
-        hasSingle=true
-        if(providers===EMPTY_STRING_ARRAY)providers=[id]
-        else providers.push(id)
-       }
-       if((flags&OP_FLAG_TIRED_18)!==0)tiredMask|=MASK_18
-       if((flags&OP_FLAG_TIRED_20)!==0)tiredMask|=MASK_20
-       if((flags&OP_FLAG_DORM_POWER)!==0)globalMask|=GLOBAL_POWER
-       if((flags&OP_FLAG_DORM_PROF)!==0)globalMask|=GLOBAL_PROFESSION
-       if((flags&OP_FLAG_DORM_GROUP)!==0)globalMask|=GLOBAL_GROUP
-       if((flags&OP_FLAG_DORM_BD)!==0)globalMask|=GLOBAL_BD
-      }
-      if(entry===undefined){
-       entry={roomId:room.roomId,dormLevel,dormAtmo,idsRef:ids,ids:new Array<string>(n),operators,hasMop:undefined,mopRoom:undefined,mopIndex:undefined,mopVer:undefined,valid:false,scheduleRev:-1,dormMoodMask:-1,dormMoodMoraleWriteRev:-1,centralDormKey:'',orderVer:-1,powerCount:-1,wanderingCount:-1,suiCount:-1,resonanceTier:-1,hasSingle,globalMask,tiredMask,providers,confirmedSig:'',resolvedSig:undefined,rateIds:[],rateVals:[]}
-       dormRecoveryCache[index]=entry
-      }else{
-       entry.roomId=room.roomId;entry.dormLevel=dormLevel;entry.dormAtmo=dormAtmo;entry.idsRef=ids
-       entry.valid=false;entry.scheduleRev=-1;entry.dormMoodMask=-1;entry.dormMoodMoraleWriteRev=-1;entry.orderVer=-1
-       entry.hasSingle=hasSingle;entry.globalMask=globalMask;entry.tiredMask=tiredMask;entry.providers=providers;entry.confirmedSig='';entry.resolvedSig=undefined
-      }
-      entry.ids.length=n
-      for(let j=0;j<n;j++)entry.ids[j]=ids[j]!
-      // Alias, missing and duplicate residents require the evaluator's
-      // original slot folding. Never remap their rates by physical index.
-      entry.roles=n<=5&&operators.length===n&&operators.every((op,j)=>op.charId===ids[j]&&ids.indexOf(op.charId)===j)
-       ?operators.map(dormRecoveryRole):undefined
-      if(hasSingle&&(!entry.hasMop||entry.hasMop.length<n)){
-       entry.hasMop=new Uint8Array(Math.max(5,n))
-       entry.mopRoom=new Array<string>(Math.max(5,n))
-       entry.mopIndex=new Array<number>(Math.max(5,n))
-       entry.mopVer=new Array<number>(Math.max(5,n))
-      }
-     }
-     const e=entry!
-     let positionsMatch=idsMatch
-     if(e.hasSingle){
-      const hasMop=e.hasMop!,mopRoom=e.mopRoom!,mopIndex=e.mopIndex!,mopVer=e.mopVer!
-      for(let j=0;j<ids.length;j++){
-       const mop=mowerOps?.[ids[j]!]
-       if(mop!==undefined){
-        if(hasMop[j]===1&&mopRoom[j]===mop.currentRoom&&mopIndex[j]===mop.currentIndex&&mopVer[j]===mop.dormPositionVersion)continue
-        hasMop[j]=1;mopRoom[j]=mop.currentRoom;mopIndex[j]=mop.currentIndex;mopVer[j]=mop.dormPositionVersion
-       }else{
-        if(hasMop[j]===0)continue
-        hasMop[j]=0;mopRoom[j]='';mopIndex[j]=j;mopVer[j]=0
-       }
-       positionsMatch=false
-      }
-     }
-     let dormMoodMask:number
-     if(!atBoundary&&e.valid&&e.dormMoodMoraleWriteRev===moraleWriteRevision){
-      dormMoodMask=e.dormMoodMask
-     }else{
-      dormMoodMask=0
-      for(let j=0;j<ids.length;j++){
-       const m=c.operatorMorale[ids[j]!]??24
-       let bits=m<24-EPS?1:0
-       if((e.tiredMask&MASK_18)!==0&&m<=18)bits|=2
-       if((e.tiredMask&MASK_20)!==0&&m<=20)bits|=4
-       dormMoodMask|=bits<<(j*3)
-      }
-     }
-     let pCount=-1,wCount=-1,sCount=-1,rTier=-1
-     if(e.globalMask!==0){
-      const gm=e.globalMask
-      if((gm&GLOBAL_POWER)!==0){
-       if(cachedPowerCount===-1){
-        if(!atBoundary&&cachedGlobalPowerOccRev===occupancyRevision&&cachedGlobalPowerZeroKey===zeroMoraleKey){
-         cachedPowerCount=cachedGlobalPowerVal
-        }else{
-         cachedPowerCount=sharedGlobal!==undefined?sharedGlobal.effectivePowerStations.count:computeEffectivePowerCount(c,zeroMoraleOperatorIds)
-         if(!atBoundary){cachedGlobalPowerOccRev=occupancyRevision;cachedGlobalPowerZeroKey=zeroMoraleKey;cachedGlobalPowerVal=cachedPowerCount}
-        }
-       }
-       pCount=cachedPowerCount
-      }
-      if((gm&GLOBAL_PROFESSION)!==0){
-       if(cachedWanderingCount===-1){
-        if(cachedGlobalWanderingOccRev===occupancyRevision)cachedWanderingCount=cachedGlobalWanderingVal
-        else{cachedWanderingCount=countPresentFlagCapped4(c,OP_FLAG_WANDERING);cachedGlobalWanderingOccRev=occupancyRevision;cachedGlobalWanderingVal=cachedWanderingCount}
-       }
-       wCount=cachedWanderingCount
-      }
-      if((gm&GLOBAL_GROUP)!==0){
-       if(cachedSuiCount===-1){
-        if(cachedGlobalSuiOccRev===occupancyRevision)cachedSuiCount=cachedGlobalSuiVal
-        else{cachedSuiCount=countPresentFlagCapped4(c,OP_FLAG_SUI);cachedGlobalSuiOccRev=occupancyRevision;cachedGlobalSuiVal=cachedSuiCount}
-       }
-       sCount=cachedSuiCount
-      }
-      if((gm&GLOBAL_BD)!==0){
-       if(cachedResonanceTier===-1){
-        if(!atBoundary&&cachedGlobalResOccRev===occupancyRevision&&cachedGlobalResZeroKey===zeroMoraleKey&&cachedGlobalResLingDusk===lingDuskCode){
-         cachedResonanceEff=cachedGlobalResVal
-        }else{
-         cachedResonanceEff=sharedGlobal!==undefined?sharedGlobal.silentResonance.effective:computeSilentResonanceEffective(c,zeroMoraleOperatorIds)
-         if(!atBoundary){cachedGlobalResOccRev=occupancyRevision;cachedGlobalResZeroKey=zeroMoraleKey;cachedGlobalResLingDusk=lingDuskCode;cachedGlobalResVal=cachedResonanceEff}
-        }
-        cachedResonanceTier=Math.floor(cachedResonanceEff/5)
-       }
-       rTier=cachedResonanceTier
-      }
-     }
-     const effOrderVer=e.hasSingle?recoveryOrderVersion:0
-     const sameFactors=
-      e.valid&&
-      e.scheduleRev===scheduleCacheRevision&&
-      e.dormMoodMask===dormMoodMask&&
-      e.centralDormKey===centralDormKey&&
-      e.powerCount===pCount&&
-      e.wanderingCount===wCount&&
-      e.suiCount===sCount&&
-      e.resonanceTier===rTier
-     if(sameFactors&&positionsMatch){
-      if(e.orderVer===effOrderVer){
-       if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
-       if(trackProviders)for(let j=0;j<e.providers.length;j++)presentProvidersScratch.add(e.providers[j]!)
-       continue
-      }
-      if(e.hasSingle){
-       const ctRoom=getConfirmedTargets()?.get(room.roomId)
-       let curSig=''
-       if(e.providers.length===1){
-        curSig=ctRoom?.get(e.providers[0]!)??''
-       }else{
-        for(let j=0;j<e.providers.length;j++){if(j>0)curSig+='|';curSig+=ctRoom?.get(e.providers[j]!)??''}
-       }
-       if(curSig===e.confirmedSig){
-        e.orderVer=effOrderVer
-        if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
-        if(trackProviders)for(let j=0;j<e.providers.length;j++)presentProvidersScratch.add(e.providers[j]!)
-        continue
-       }
-      }
-     }
-     let targets:Map<string,string>|undefined
-     let suppressedSingleProviders:Set<string>|undefined
-     let newConfirmedSig=''
-     if(e.hasSingle){
-      singleTargetsScratch.clear()
-      suppressedSingleScratch.clear()
-      targets=singleTargetsScratch
-      suppressedSingleProviders=suppressedSingleScratch
-      const ctRoom=getConfirmedTargets()?.get(room.roomId)
-      const opMorale=c.operatorMorale
-      const getMood=(other:string)=>opMorale[other]??24
-      for(let j=0;j<e.providers.length;j++){
-       const id=e.providers[j]!
-       if(trackProviders)presentProvidersScratch.add(id)
-       const candOps=eligibleSingleRecoveryTargets(e.operators,id,getMood)
-       const candLen=candOps.length
-       singleCandIdsScratch.length=candLen
-       for(let k=0;k<candLen;k++)singleCandIdsScratch[k]=candOps[k]!.charId
-       const confirmed=ctRoom?.get(id)
-       if(j>0)newConfirmedSig+='|'
-       if(confirmed)newConfirmedSig+=confirmed
-       const requested=options.recoveryTargetByProvider?.[id]
-       if(requested!==undefined){
-        automaticRecoveryTargets.delete(id)
-        if(singleCandIdsScratch.includes(requested))targets.set(id,requested)
-        else suppressedSingleProviders.add(id)
-        continue
-       }
-       let target=confirmed&&singleCandIdsScratch.includes(confirmed)?confirmed:undefined
-       if(target)automaticRecoveryTargets.delete(id)
-       else{
-        const previous=automaticRecoveryTargets.get(id)
-        const pMop=mowerOps?.[id]
-        const pRoom=pMop?pMop.currentRoom:room.roomId
-        const pIdx=pMop?pMop.currentIndex:ids.indexOf(id)
-        const pVer=pMop?pMop.dormPositionVersion:0
-        if(previous&&previous.room===room.roomId&&singleCandIdsScratch.includes(previous.target)&&previous.pRoom===pRoom&&previous.pIdx===pIdx&&previous.pVer===pVer){
-         const tMop=mowerOps?.[previous.target]
-         const tRoom=tMop?tMop.currentRoom:room.roomId
-         const tIdx=tMop?tMop.currentIndex:ids.indexOf(previous.target)
-         const tVer=tMop?tMop.dormPositionVersion:0
-         if(previous.tRoom===tRoom&&previous.tIdx===tIdx&&previous.tVer===tVer)target=previous.target
-        }
-        if(target===undefined){
-         if(candLen===1){
-          target=singleCandIdsScratch[0]!
-         }else if(candLen>1){
-          let bestId=singleCandIdsScratch[0]!
-          let bestMood=opMorale[bestId]??24
-          for(let k=1;k<candLen;k++){
-           const cid=singleCandIdsScratch[k]!
-           const cm=opMorale[cid]??24
-           if(cm<bestMood){bestMood=cm;bestId=cid}
-          }
-          target=bestId
-         }
-         if(target){
-          const tMop=mowerOps?.[target]
-          const tRoom=tMop?tMop.currentRoom:room.roomId
-          const tIdx=tMop?tMop.currentIndex:ids.indexOf(target)
-          const tVer=tMop?tMop.dormPositionVersion:0
-          if(previous){
-           previous.room=room.roomId;previous.target=target;previous.pRoom=pRoom;previous.pIdx=pIdx;previous.pVer=pVer;previous.tRoom=tRoom;previous.tIdx=tIdx;previous.tVer=tVer
-          }else{
-           automaticRecoveryTargets.set(id,{room:room.roomId,target,pRoom,pIdx,pVer,tRoom,tIdx,tVer})
-          }
-         }else automaticRecoveryTargets.delete(id)
-        }
-       }
-       if(target)targets.set(id,target)
-      }
-     }
-     // Resolve requested, confirmed and sticky automatic targets first. Position
-     // changes can invalidate any one of them even with the same physical IDs.
-     let resolvedSig:string|undefined
-      let targetSlots=0
-     if(!orderClockFactory&&state.config.mowerSourcePlan&&!atBoundary&&ids.length<=5){
-      resolvedSig=''
-      for(let j=0;j<e.providers.length;j++){
-       const id=e.providers[j]!
-       if(j>0)resolvedSig+='|'
-        const suppressed=suppressedSingleProviders!.has(id),target=targets!.get(id)
-        resolvedSig+=suppressed?'-':target??''
-        // Each provider has one of five slots, no target, or an explicitly
-        // suppressed target. Preserve provider order, including tied moods.
-        targetSlots=targetSlots*8+(suppressed?6:target===undefined?0:ids.indexOf(target)+1)
-      }
-      if(sameFactors&&e.resolvedSig===resolvedSig){
-       e.orderVer=effOrderVer;e.confirmedSig=newConfirmedSig;e.dormMoodMoraleWriteRev=moraleWriteRevision
-       continue
-      }
-     }
-     e.resolvedSig=resolvedSig
-      const roles=e.roles
-      const recoveryKey=resolvedSig===undefined||!roles?undefined:lineupKey(roles,dormMoodMask*32768+targetSlots)
-      const lastDorm=recoveryKey===undefined?undefined:dormHistory.get(recoveryKey)
-      const slotRates=lastDorm&&roles&&lastDorm.scheduleCacheRevision===scheduleCacheRevision&&lastDorm.index===index&&
-       lastDorm.dormMoodMask===dormMoodMask&&lastDorm.centralDormKey===centralDormKey&&lastDorm.pCount===pCount&&
-       lastDorm.wCount===wCount&&lastDorm.sCount===sCount&&lastDorm.rTier===rTier&&lastDorm.targetSlots===targetSlots&&
-       sameLineup(lastDorm.ids,roles)?lastDorm.values:undefined
-     const rIds=e.rateIds,rVals=e.rateVals
-     const prevValid=e.valid&&(positionsMatch||resolvedSig!==undefined),prevLen=rIds.length
-     for(let k=0;k<prevLen;k++)staleRecoveryIds.push(rIds[k]!)
-      let ratesChanged=!prevValid
-      if(slotRates){
-       for(let k=0;k<ids.length;k++){
-        if(!ratesChanged&&(rIds[k]!==ids[k]||rVals[k]!==slotRates[k]))ratesChanged=true
-        rIds[k]=ids[k]!;rVals[k]=slotRates[k]!
-       }
-       rIds.length=rVals.length=ids.length
-      }else{
-       let preparedGlobal:ReturnType<typeof buildRiicGlobalContext>|undefined
-       if(e.globalMask!==0){
-        if((e.globalMask&(GLOBAL_PROFESSION|GLOBAL_GROUP))!==0&&(STUB_WANDERING_OP===undefined||STUB_SUI_OP===undefined)){
-         preparedGlobal=getSharedGlobal()
-        }else{
-         (dormStubGlobal.effectivePowerStations as {count:number}).count=pCount>=0?pCount:0
-         ;(dormStubGlobal.silentResonance as {effective:number}).effective=cachedResonanceEff>=0?cachedResonanceEff:0
-         dormStubPresentOps.length=0
-         if((e.globalMask&GLOBAL_PROFESSION)!==0){for(let k=0;k<wCount;k++)dormStubPresentOps.push(STUB_WANDERING_OP!)}
-         if((e.globalMask&GLOBAL_GROUP)!==0){for(let k=0;k<sCount;k++)dormStubPresentOps.push(STUB_SUI_OP!)}
-         preparedGlobal=dormStubGlobal
-        }
-       }
-       const recovery=evaluateDormitoryRecovery(c,index,EMPTY_MORALE_MAP,dormAtmo!,targets,false,suppressedSingleProviders,false,preparedGlobal)
-       let rIdx=0
-       for(const [id,rate] of recovery.rates){
-        if(!ratesChanged&&(rIds[rIdx]!==id||rVals[rIdx]!==rate))ratesChanged=true
-        rIds[rIdx]=id;rVals[rIdx]=rate
-        rIdx++
-       }
-       rIds.length=rVals.length=rIdx
-       if(recoveryKey!==undefined&&roles&&recovery.unquantified.length===0&&sameLineup(rIds,ids)){
-        if(dormHistory.size>=512)dormHistory.clear()
-        dormHistory.set(recoveryKey,{ids:roles,scheduleCacheRevision,index,dormMoodMask,centralDormKey,pCount,wCount,sCount,rTier,targetSlots,values:rVals.slice()})
-       }
-       for(const message of recovery.unquantified)diagnostic('UNQUANTIFIED_RECOVERY',`${room.roomId}: ${message}`)
-     }
-      if(rIds.length!==prevLen)ratesChanged=true
-     e.valid=true;e.scheduleRev=scheduleCacheRevision;e.dormMoodMask=dormMoodMask;e.dormMoodMoraleWriteRev=atBoundary?-1:moraleWriteRevision;e.centralDormKey=centralDormKey;e.orderVer=effOrderVer;e.confirmedSig=newConfirmedSig;e.powerCount=pCount;e.wanderingCount=wCount;e.suiCount=sCount;e.resonanceTier=rTier
-     if(ratesChanged){
-      allDormsHit=false
-      dormCacheGeneration++
-     }
-    }
-    if(!allDormsHit||lastRecoveryDormGen!==dormCacheGeneration||lastRecoveryDormCount!==dorms.length){
-     if(lastRecoveryDormCount!==dorms.length){
-      cachedRecovery=Object.create(null)
-     }else{
-      for(let k=0;k<staleRecoveryIds.length;k++)cachedRecovery[staleRecoveryIds[k]!]=0
-     }
-     for(let i=0;i<dorms.length;i++){
-      const e=dormRecoveryCache[i]!,rIds=e.rateIds,rVals=e.rateVals
-      for(let j=0;j<rIds.length;j++)cachedRecovery[rIds[j]!]=rVals[j]!
-     }
-     if(options.recoveryOverrides)Object.assign(cachedRecovery,options.recoveryOverrides)
-     lastRecoveryDormGen=dormCacheGeneration
-     lastRecoveryDormCount=dorms.length
-     recoveryDataGen++
-    }
-    if(trackProviders&&automaticRecoveryTargets.size>0)for(const provider of automaticRecoveryTargets.keys())if(!presentProvidersScratch.has(provider))automaticRecoveryTargets.delete(provider)
-    recoveryValidRev=rateRevision
-    recoveryValidOrderVer=recoveryOrderVersion
+    cachedControlDormIds=cdIds
    }
+   let centralDormKey=''
+   for(let i=0;i<cachedControlDormIds.length;i++){
+    const id=cachedControlDormIds[i]!
+    if((c.operatorMorale[id]??24)>0&&(zeroMoraleOperatorIds.length===0||!zeroMoraleOperatorIds.includes(id))){
+     if(centralDormKey)centralDormKey+=','
+     centralDormKey+=id
+    }
+   }
+   let sharedGlobal:ReturnType<typeof buildRiicGlobalContext>|undefined=
+    !atBoundary&&
+    cachedGlobalContext!==undefined&&
+    cachedEvalVersion===occupancyRevision&&
+    cachedZeroMorale===zeroMoraleKey&&
+    (cachedMoodEffCode&3)===lingDuskCode
+     ? cachedGlobalContext
+     : undefined
+   const getSharedGlobal=()=>sharedGlobal??=buildRiicGlobalContext(c,undefined,EMPTY_MORALE_MAP)
+   let cachedPowerCount=-1,cachedWanderingCount=-1,cachedSuiCount=-1,cachedResonanceEff=-1,cachedResonanceTier=-1
+   let confirmedTargets:ReturnType<typeof mowerConfirmedRecoveryTargets>|undefined
+   let confirmedTargetsComputed=false
+   const getConfirmedTargets=()=>{
+    if(!confirmedTargetsComputed){
+     confirmedTargetsComputed=true
+     const src=state.mowerSource?.data
+     if(!src){
+      confirmedTargets=undefined
+     }else if(src===cachedConfirmedSource&&occupancyRevision===cachedConfirmedOccRev&&recoveryOrderVersion===cachedConfirmedOrderVer){
+      confirmedTargets=cachedConfirmedTargetsMap
+     }else{
+      confirmedTargets=mowerConfirmedRecoveryTargets(src)
+      cachedConfirmedSource=src;cachedConfirmedOccRev=occupancyRevision;cachedConfirmedOrderVer=recoveryOrderVersion
+      cachedConfirmedTargetsMap=confirmedTargets
+     }
+    }
+    return confirmedTargets
+   }
+   const trackProviders=automaticRecoveryTargets.size>0
+   if(trackProviders)presentProvidersScratch.clear()
+   const mowerOps=state.mowerSource?.data.operators
+   let allDormsHit=true
+   staleRecoveryIds.length=0
+   for(let index=0;index<dorms.length;index++){
+    const room=dorms[index]!
+    const lineup=dormIndex.rooms[index]!
+    const {ids,providers,tiredMask,globalMask,roles}=lineup
+    const hasSingle=providers.length>0
+    const dormLevel=c.facilities.dormitories[index]??0
+    const dormAtmo=cachedDormAtmospheres[index]
+    let entry=dormRecoveryCache[index]
+    const idsMatch=entry!==undefined&&entry.roomId===room.roomId&&entry.dormLevel===dormLevel&&entry.dormAtmo===dormAtmo&&
+     (entry.lineup===lineup||sameLineup(entry.lineup.ids,ids))
+    if(!idsMatch){
+     const n=ids.length
+     if(entry===undefined){
+      entry={roomId:room.roomId,dormLevel,dormAtmo,lineup,hasMop:undefined,mopRoom:undefined,mopIndex:undefined,mopVer:undefined,valid:false,scheduleRev:-1,dormMoodMask:-1,dormMoodMoraleWriteRev:-1,centralDormKey:'',orderVer:-1,powerCount:-1,wanderingCount:-1,suiCount:-1,resonanceTier:-1,confirmedSig:'',resolvedSig:undefined,rateIds:[],rateVals:[]}
+      dormRecoveryCache[index]=entry
+     }else{
+      entry.roomId=room.roomId;entry.dormLevel=dormLevel;entry.dormAtmo=dormAtmo;entry.lineup=lineup
+      entry.valid=false;entry.scheduleRev=-1;entry.dormMoodMask=-1;entry.dormMoodMoraleWriteRev=-1;entry.orderVer=-1
+      entry.confirmedSig='';entry.resolvedSig=undefined
+     }
+     if(hasSingle&&(!entry.hasMop||entry.hasMop.length<n)){
+      entry.hasMop=new Uint8Array(Math.max(5,n))
+      entry.mopRoom=new Array<string>(Math.max(5,n))
+      entry.mopIndex=new Array<number>(Math.max(5,n))
+      entry.mopVer=new Array<number>(Math.max(5,n))
+     }
+    }
+    const e=entry!
+    let positionsMatch=idsMatch
+    if(hasSingle){
+     const hasMop=e.hasMop!,mopRoom=e.mopRoom!,mopIndex=e.mopIndex!,mopVer=e.mopVer!
+     for(let j=0;j<ids.length;j++){
+      const mop=mowerOps?.[ids[j]!]
+      if(mop!==undefined){
+       if(hasMop[j]===1&&mopRoom[j]===mop.currentRoom&&mopIndex[j]===mop.currentIndex&&mopVer[j]===mop.dormPositionVersion)continue
+       hasMop[j]=1;mopRoom[j]=mop.currentRoom;mopIndex[j]=mop.currentIndex;mopVer[j]=mop.dormPositionVersion
+      }else{
+       if(hasMop[j]===0)continue
+       hasMop[j]=0;mopRoom[j]='';mopIndex[j]=j;mopVer[j]=0
+      }
+      positionsMatch=false
+     }
+    }
+    let dormMoodMask:number
+    if(!atBoundary&&e.valid&&e.dormMoodMoraleWriteRev===moraleWriteRevision){
+     dormMoodMask=e.dormMoodMask
+    }else{
+     dormMoodMask=0
+     for(let j=0;j<ids.length;j++){
+      const m=c.operatorMorale[ids[j]!]??24
+      let bits=m<24-EPS?1:0
+      if((tiredMask&MASK_18)!==0&&m<=18)bits|=2
+      if((tiredMask&MASK_20)!==0&&m<=20)bits|=4
+      dormMoodMask|=bits<<(j*3)
+     }
+    }
+    let pCount=-1,wCount=-1,sCount=-1,rTier=-1
+    if(globalMask!==0){
+     const gm=globalMask
+     if((gm&GLOBAL_POWER)!==0){
+      if(cachedPowerCount===-1){
+       if(!atBoundary&&cachedGlobalPowerOccRev===occupancyRevision&&cachedGlobalPowerZeroKey===zeroMoraleKey){
+        cachedPowerCount=cachedGlobalPowerVal
+       }else{
+        cachedPowerCount=sharedGlobal!==undefined?sharedGlobal.effectivePowerStations.count:computeEffectivePowerCount(c,zeroMoraleOperatorIds)
+        if(!atBoundary){cachedGlobalPowerOccRev=occupancyRevision;cachedGlobalPowerZeroKey=zeroMoraleKey;cachedGlobalPowerVal=cachedPowerCount}
+       }
+      }
+      pCount=cachedPowerCount
+     }
+     if((gm&GLOBAL_PROFESSION)!==0){
+      if(cachedWanderingCount===-1){
+       if(cachedGlobalWanderingOccRev===occupancyRevision)cachedWanderingCount=cachedGlobalWanderingVal
+       else{cachedWanderingCount=countPresentFlagCapped4(c,OP_FLAG_WANDERING);cachedGlobalWanderingOccRev=occupancyRevision;cachedGlobalWanderingVal=cachedWanderingCount}
+      }
+      wCount=cachedWanderingCount
+     }
+     if((gm&GLOBAL_GROUP)!==0){
+      if(cachedSuiCount===-1){
+       if(cachedGlobalSuiOccRev===occupancyRevision)cachedSuiCount=cachedGlobalSuiVal
+       else{cachedSuiCount=countPresentFlagCapped4(c,OP_FLAG_SUI);cachedGlobalSuiOccRev=occupancyRevision;cachedGlobalSuiVal=cachedSuiCount}
+      }
+      sCount=cachedSuiCount
+     }
+     if((gm&GLOBAL_BD)!==0){
+      if(cachedResonanceTier===-1){
+       if(!atBoundary&&cachedGlobalResOccRev===occupancyRevision&&cachedGlobalResZeroKey===zeroMoraleKey&&cachedGlobalResLingDusk===lingDuskCode){
+        cachedResonanceEff=cachedGlobalResVal
+       }else{
+        cachedResonanceEff=sharedGlobal!==undefined?sharedGlobal.silentResonance.effective:computeSilentResonanceEffective(c,zeroMoraleOperatorIds)
+        if(!atBoundary){cachedGlobalResOccRev=occupancyRevision;cachedGlobalResZeroKey=zeroMoraleKey;cachedGlobalResLingDusk=lingDuskCode;cachedGlobalResVal=cachedResonanceEff}
+       }
+       cachedResonanceTier=Math.floor(cachedResonanceEff/5)
+      }
+      rTier=cachedResonanceTier
+     }
+    }
+    const effOrderVer=hasSingle?recoveryOrderVersion:0
+    const sameFactors=
+     e.valid&&
+     e.scheduleRev===scheduleCacheRevision&&
+     e.dormMoodMask===dormMoodMask&&
+     e.centralDormKey===centralDormKey&&
+     e.powerCount===pCount&&
+     e.wanderingCount===wCount&&
+     e.suiCount===sCount&&
+     e.resonanceTier===rTier
+    if(sameFactors&&positionsMatch){
+     if(e.orderVer===effOrderVer){
+      if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
+      if(trackProviders)for(let j=0;j<providers.length;j++)presentProvidersScratch.add(providers[j]!)
+      continue
+     }
+     if(hasSingle){
+      const ctRoom=getConfirmedTargets()?.get(room.roomId)
+      let curSig=''
+      if(providers.length===1){
+       curSig=ctRoom?.get(providers[0]!)??''
+      }else{
+       for(let j=0;j<providers.length;j++){if(j>0)curSig+='|';curSig+=ctRoom?.get(providers[j]!)??''}
+      }
+      if(curSig===e.confirmedSig){
+       e.orderVer=effOrderVer
+       if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
+       if(trackProviders)for(let j=0;j<providers.length;j++)presentProvidersScratch.add(providers[j]!)
+       continue
+      }
+     }
+    }
+    let targets:Map<string,string>|undefined
+    let suppressedSingleProviders:Set<string>|undefined
+    let newConfirmedSig=''
+    if(hasSingle){
+     singleTargetsScratch.clear()
+     suppressedSingleScratch.clear()
+     targets=singleTargetsScratch
+     suppressedSingleProviders=suppressedSingleScratch
+     const ctRoom=getConfirmedTargets()?.get(room.roomId)
+     const opMorale=c.operatorMorale
+     for(let j=0;j<providers.length;j++){
+      const id=providers[j]!
+      if(trackProviders)presentProvidersScratch.add(id)
+      const candLen=fillSingleRecoveryCandidates(lineup,id,dormMoodMask,opMorale,singleCandIdsScratch)
+      const confirmed=ctRoom?.get(id)
+      if(j>0)newConfirmedSig+='|'
+      if(confirmed)newConfirmedSig+=confirmed
+      const requested=options.recoveryTargetByProvider?.[id]
+      if(requested!==undefined){
+       automaticRecoveryTargets.delete(id)
+       if(singleCandIdsScratch.includes(requested))targets.set(id,requested)
+       else suppressedSingleProviders.add(id)
+       continue
+      }
+      let target=confirmed&&singleCandIdsScratch.includes(confirmed)?confirmed:undefined
+      if(target)automaticRecoveryTargets.delete(id)
+      else{
+       const previous=automaticRecoveryTargets.get(id)
+       const pMop=mowerOps?.[id]
+       const pRoom=pMop?pMop.currentRoom:room.roomId
+       const pIdx=pMop?pMop.currentIndex:ids.indexOf(id)
+       const pVer=pMop?pMop.dormPositionVersion:0
+       if(previous&&previous.room===room.roomId&&singleCandIdsScratch.includes(previous.target)&&previous.pRoom===pRoom&&previous.pIdx===pIdx&&previous.pVer===pVer){
+        const tMop=mowerOps?.[previous.target]
+        const tRoom=tMop?tMop.currentRoom:room.roomId
+        const tIdx=tMop?tMop.currentIndex:ids.indexOf(previous.target)
+        const tVer=tMop?tMop.dormPositionVersion:0
+        if(previous.tRoom===tRoom&&previous.tIdx===tIdx&&previous.tVer===tVer)target=previous.target
+       }
+       if(target===undefined){
+        if(candLen===1){
+         target=singleCandIdsScratch[0]!
+        }else if(candLen>1){
+         let bestId=singleCandIdsScratch[0]!
+         let bestMood=opMorale[bestId]??24
+         for(let k=1;k<candLen;k++){
+          const cid=singleCandIdsScratch[k]!
+          const cm=opMorale[cid]??24
+          if(cm<bestMood){bestMood=cm;bestId=cid}
+         }
+         target=bestId
+        }
+        if(target){
+         const tMop=mowerOps?.[target]
+         const tRoom=tMop?tMop.currentRoom:room.roomId
+         const tIdx=tMop?tMop.currentIndex:ids.indexOf(target)
+         const tVer=tMop?tMop.dormPositionVersion:0
+         if(previous){
+          previous.room=room.roomId;previous.target=target;previous.pRoom=pRoom;previous.pIdx=pIdx;previous.pVer=pVer;previous.tRoom=tRoom;previous.tIdx=tIdx;previous.tVer=tVer
+         }else{
+          automaticRecoveryTargets.set(id,{room:room.roomId,target,pRoom,pIdx,pVer,tRoom,tIdx,tVer})
+         }
+        }else automaticRecoveryTargets.delete(id)
+       }
+      }
+      if(target)targets.set(id,target)
+     }
+    }
+    // Resolve requested, confirmed and sticky automatic targets first. Position
+    // changes can invalidate any one of them even with the same physical IDs.
+    let resolvedSig:string|undefined
+     let targetSlots=0
+    if(!orderClockFactory&&state.config.mowerSourcePlan&&!atBoundary&&ids.length<=5){
+     resolvedSig=''
+     for(let j=0;j<providers.length;j++){
+      const id=providers[j]!
+      if(j>0)resolvedSig+='|'
+       const suppressed=suppressedSingleProviders!.has(id),target=targets!.get(id)
+       resolvedSig+=suppressed?'-':target??''
+       // Each provider has one of five slots, no target, or an explicitly
+       // suppressed target. Preserve provider order, including tied moods.
+       targetSlots=targetSlots*8+(suppressed?6:target===undefined?0:ids.indexOf(target)+1)
+     }
+     if(sameFactors&&e.resolvedSig===resolvedSig){
+      e.orderVer=effOrderVer;e.confirmedSig=newConfirmedSig;e.dormMoodMoraleWriteRev=moraleWriteRevision
+      continue
+     }
+    }
+    e.resolvedSig=resolvedSig
+     const recoveryKey=resolvedSig===undefined||!roles?undefined:lineupKey(roles,(dormMoodMask*32768+targetSlots)*4+index)
+     const lastDorm=recoveryKey===undefined?undefined:dormHistory.get(recoveryKey)
+     const slotRates=lastDorm&&roles&&lastDorm.scheduleCacheRevision===scheduleCacheRevision&&lastDorm.index===index&&
+      lastDorm.dormMoodMask===dormMoodMask&&lastDorm.centralDormKey===centralDormKey&&lastDorm.pCount===pCount&&
+      lastDorm.wCount===wCount&&lastDorm.sCount===sCount&&lastDorm.rTier===rTier&&lastDorm.targetSlots===targetSlots&&
+      sameLineup(lastDorm.ids,roles)?lastDorm.values:undefined
+    const rIds=e.rateIds,rVals=e.rateVals
+    const prevValid=e.valid&&(positionsMatch||resolvedSig!==undefined),prevLen=rIds.length
+    for(let k=0;k<prevLen;k++)staleRecoveryIds.push(rIds[k]!)
+     let ratesChanged=!prevValid
+     if(slotRates){
+      for(let k=0;k<ids.length;k++){
+       if(!ratesChanged&&(rIds[k]!==ids[k]||rVals[k]!==slotRates[k]))ratesChanged=true
+       rIds[k]=ids[k]!;rVals[k]=slotRates[k]!
+      }
+      rIds.length=rVals.length=ids.length
+     }else{
+      let preparedGlobal:ReturnType<typeof buildRiicGlobalContext>|undefined
+      if(globalMask!==0){
+       if((globalMask&(GLOBAL_PROFESSION|GLOBAL_GROUP))!==0&&(STUB_WANDERING_OP===undefined||STUB_SUI_OP===undefined)){
+        preparedGlobal=getSharedGlobal()
+       }else{
+        (dormStubGlobal.effectivePowerStations as {count:number}).count=pCount>=0?pCount:0
+        ;(dormStubGlobal.silentResonance as {effective:number}).effective=cachedResonanceEff>=0?cachedResonanceEff:0
+        dormStubPresentOps.length=0
+        if((globalMask&GLOBAL_PROFESSION)!==0){for(let k=0;k<wCount;k++)dormStubPresentOps.push(STUB_WANDERING_OP!)}
+        if((globalMask&GLOBAL_GROUP)!==0){for(let k=0;k<sCount;k++)dormStubPresentOps.push(STUB_SUI_OP!)}
+        preparedGlobal=dormStubGlobal
+       }
+      }
+      const recovery=evaluateDormitoryRecovery(c,index,EMPTY_MORALE_MAP,dormAtmo!,targets,false,suppressedSingleProviders,false,preparedGlobal)
+      let rIdx=0
+      for(const [id,rate] of recovery.rates){
+       if(!ratesChanged&&(rIds[rIdx]!==id||rVals[rIdx]!==rate))ratesChanged=true
+       rIds[rIdx]=id;rVals[rIdx]=rate
+       rIdx++
+      }
+      rIds.length=rVals.length=rIdx
+      if(recoveryKey!==undefined&&roles&&recovery.unquantified.length===0&&sameLineup(rIds,ids)){
+       if(dormHistory.size>=512)dormHistory.clear()
+       dormHistory.set(recoveryKey,{ids:roles,scheduleCacheRevision,index,dormMoodMask,centralDormKey,pCount,wCount,sCount,rTier,targetSlots,values:rVals.slice()})
+      }
+      for(const message of recovery.unquantified)diagnostic('UNQUANTIFIED_RECOVERY',`${room.roomId}: ${message}`)
+    }
+     if(rIds.length!==prevLen)ratesChanged=true
+    e.valid=true;e.scheduleRev=scheduleCacheRevision;e.dormMoodMask=dormMoodMask;e.dormMoodMoraleWriteRev=atBoundary?-1:moraleWriteRevision;e.centralDormKey=centralDormKey;e.orderVer=effOrderVer;e.confirmedSig=newConfirmedSig;e.powerCount=pCount;e.wanderingCount=wCount;e.suiCount=sCount;e.resonanceTier=rTier
+    if(ratesChanged){
+     allDormsHit=false
+     dormCacheGeneration++
+    }
+   }
+   if(!allDormsHit||lastRecoveryDormGen!==dormCacheGeneration||lastRecoveryDormCount!==dorms.length){
+    if(lastRecoveryDormCount!==dorms.length){
+     cachedRecovery=Object.create(null)
+    }else{
+     for(let k=0;k<staleRecoveryIds.length;k++)cachedRecovery[staleRecoveryIds[k]!]=0
+    }
+    for(let i=0;i<dorms.length;i++){
+     const e=dormRecoveryCache[i]!,rIds=e.rateIds,rVals=e.rateVals
+     for(let j=0;j<rIds.length;j++)cachedRecovery[rIds[j]!]=rVals[j]!
+    }
+    if(options.recoveryOverrides)Object.assign(cachedRecovery,options.recoveryOverrides)
+    lastRecoveryDormGen=dormCacheGeneration
+    lastRecoveryDormCount=dorms.length
+    recoveryDataGen++
+   }
+   if(trackProviders&&automaticRecoveryTargets.size>0)for(const provider of automaticRecoveryTargets.keys())if(!presentProvidersScratch.has(provider))automaticRecoveryTargets.delete(provider)
+   recoveryValidRev=rateRevision
+   recoveryValidOrderVer=recoveryOrderVersion
   }
   const rates:RuntimeRates={
    workRate:id=>{
@@ -2298,7 +2217,9 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    }
    if(steadyStateSynced&&!inSettle&&!orderClockFactory&&state.config.mowerSourcePlan&&!hasUnsnappedMorale){
     if(derivativeScratch?.keys!==cachedMoraleKeys)derivativeScratch=createIndexedMoraleScratch(cachedMoraleKeys,moraleKeyToIndex,lastMoraleVals)
-    derivatives=derivativeScratch.fill(state,cachedWork,cachedRecovery)
+    // A work generation changes whenever either the slot map or an input
+    // to its rates changes. Bed transfers still have precedence on every fill.
+    derivatives=derivativeScratch.fill(state,cachedWork,cachedRecovery,privateInputs?workDataGen:undefined)
     movingExternalGen=moraleExternalWriteGen
     // The lookup object is reused, but the ordered indices were just filled.
     cachedAdvanceIdx=derivativeScratch.advance
@@ -2595,7 +2516,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   return changed
  }
  // Only the built-in closed clock has exclusive access to the native queue.
- const closedClock=!orderClockFactory&&state.config.mowerSourcePlan&&backups?.isNoopBackup?createClosedMowerClock(state,rates):undefined
+ const closedClock=privateInputs&&state.config.mowerSourcePlan&&backups?.isNoopBackup?createClosedMowerClock(state,rates):undefined
  const nextNativeAction=closedClock?.nextActionHours??(()=>nextRosterActionHours(state,rates))
  let backupFailed=false
  const settleUnsafe=(canFastNoop:boolean):boolean=>{
@@ -2747,15 +2668,15 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   additiveTemporal?:{staticSkillBonus:number;waaiFuStaticCopyable:number|undefined;analysis:AdditiveTemporalAnalysis}
  }
  interface RoomFastEvalSlot {
-  roomRef:AppConfig['rooms'][number]|undefined
+  roomRef:AppConfig['rooms'][number]
   activeBits:number
-  sessRev:number
   ownKey:string
   depMask:number
+  dormMode:number
   isTemporalRoom:boolean
   hasJaye:boolean
   controlKey:string
-  scalarKey:string
+  scalarKey:string|number
   moodEffCode:number
   lastResult:OperatorEfficiencyResult|undefined
  }
@@ -2773,12 +2694,32 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   rosterKeyIds.set(key,token)
   return token
  }
- const rememberRoomEval=(history:Map<string,RoomEvalCacheEntry>,key:string,entry:RoomEvalCacheEntry)=>{
-  // One busy room can revisit older combinations after the next shift.
-  // Keep the 32-entry bound without evicting every other combination at once.
-  if(history.size>=32&&!history.has(key))history.delete(history.keys().next().value!)
+ const rememberRoomEval=(history:Map<string,RoomEvalCacheEntry>,key:string,depMask:number,entry:RoomEvalCacheEntry)=>{
+  // Perception can change on every bed movement. Retain the preceding
+  // duty combinations as well as the current shift within a bounded history.
+  const limit=(depMask&EVAL_DEP_PERCEPTION)!==0?128:32
+  if(history.size>=limit&&!history.has(key))history.delete(history.keys().next().value!)
   history.set(key,entry)
  }
+ // A roster, selected inventory and activity bits determine all static
+ // dependencies. Changes to other sessions need not rebuild this binding.
+ const bindRoom=(room:AppConfig['rooms'][number],c:AppConfig,activeBits:number):RoomFastEvalSlot=>{
+  let key=`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
+  let depMask=0,dormMode=0,isTemporalRoom=false,hasJaye=false
+  for(let j=0;j<room.operatorIds.length;j++){
+   const id=room.operatorIds[j]!
+   key+=(activeBits&(1<<j))!==0?`|${id}:1`:`|${id}:0`
+   if(room.type==='trading'&&id==='char_272_strong')hasJaye=true
+   const op=operatorFor(c,id)
+   if(op!==undefined)depMask|=getOperatorEvalDepMask(op)
+   if(hasActiveTemporalSkills&&temporalOperatorSet.has(id))isTemporalRoom=true
+   if(id==='char_391_rosmon'||id==='char_4046_ebnhlz'||id==='char_455_nothin')dormMode=2
+  }
+  if((depMask&EVAL_DEP_DORM_OCC)!==0&&dormMode===0)dormMode=1
+  return {roomRef:room,activeBits,ownKey:compactRosterKey(key),depMask,dormMode,isTemporalRoom,hasJaye,
+   controlKey:'',scalarKey:'',moodEffCode:-1,lastResult:undefined}
+ }
+ let boundTemporalRoster:typeof temporalEntered|undefined
  const roomFastEvalSlots:RoomFastEvalSlot[]=[]
  const currentRoomAdditiveTemporal=new Map<string,AdditiveTemporalRoomPlan>()
  const reusableWorkHours=new Map<string,number>()
@@ -3255,6 +3196,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    anyPresentDep,dormSigMode,manuControlKey,tradeControlKey}
  }
  let cachedControlKeys:ReturnType<typeof buildControlKeys>|undefined
+ const frameGlobalContext=privateInputs?createFrameGlobalContext():buildRiicGlobalContext
  const frameAtSlow=(offset:number,preparedDerivatives?:Record<string,number>):ProductionFrame=>{
   const stateMorale=state.morale
   const base=ensureBaseConfig()
@@ -3316,7 +3258,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   let evaluations=cachedEvaluations
   const fullEvaluationChanged=!evaluations||!isEvalOccupancyUnchanged()||zeroMoraleKey!==cachedZeroMorale||moodEffCode!==cachedMoodEffCode
   if(fullEvaluationChanged){
-   const context=buildRiicGlobalContext(c,active,morale)
+   const context=frameGlobalContext(c,active,morale)
    cachedGlobalContext=context
    // getActiveSet creates a new set on any activity change. With the same
    // schedule, each room slot still describes the previous full evaluation.
@@ -3335,6 +3277,8 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    let fullScalarKey:string|undefined
    let workHoursReady=false
    let allTemporalAdditiveNonPower=true
+   const temporalRosterChanged=boundTemporalRoster!==temporalEntered
+   boundTemporalRoster=temporalEntered
    currentRoomAdditiveTemporal.clear()
    evaluations={}
    for(let i=0;i<c.rooms.length;i++){
@@ -3345,62 +3289,30 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     if(sameActivity&&slot?.roomRef===room)activeBits=slot.activeBits
     else for(let j=0;j<opIds.length;j++){if(active.has(opIds[j]!))activeBits|=1<<j}
     let controlKey=room.type==='manufacture'?manuControlKey:room.type==='trading'?tradeControlKey:''
-    let ownKey:string,depMask:number,isTemporalRoom:boolean,hasJaye:boolean
-    if(slot!==undefined&&slot.roomRef===room&&slot.activeBits===activeBits&&slot.sessRev===sessionRevision){
-     depMask=slot.depMask
-     isTemporalRoom=slot.isTemporalRoom
-     hasJaye=slot.hasJaye
-     if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
-     else if((depMask&EVAL_DEP_DORM_OCC)!==0){
-      if(dormSigMode<2){
-       for(let j=0;j<opIds.length;j++){
-        const id=opIds[j]!
-        if(id==='char_391_rosmon'||id==='char_4046_ebnhlz'||id==='char_455_nothin'){dormSigMode=2;break}
-       }
-       if(dormSigMode<1)dormSigMode=1
-      }
+    if(slot===undefined||slot.roomRef!==room||slot.activeBits!==activeBits){
+     slot=bindRoom(room,c,activeBits)
+     roomFastEvalSlots[i]=slot
+    }else if(temporalRosterChanged){
+     // A session may start, disappear or reset even if the visible roster
+     // is unchanged. Rebind only the time-dependent classification here.
+     let temporal=false
+     if(hasActiveTemporalSkills){
+      for(let j=0;j<opIds.length;j++){if(temporalOperatorSet.has(opIds[j]!)){temporal=true;break}}
      }
-     ownKey=slot.ownKey
-    }else{
-     // A shift elsewhere changes the session revision. The immutable room
-     // and the run's fixed inventory still determine its static dependencies.
-     const sameRoom=slot!==undefined&&slot.roomRef===room&&slot.activeBits===activeBits?slot:undefined
-     ownKey=sameRoom?.ownKey??`${room.type}|${room.level}|${room.product}|${room.strategy}|${room.skillBonus}`
-     depMask=sameRoom?.depMask??0
-     hasJaye=sameRoom?.hasJaye??false
-     isTemporalRoom=false
-     for(let j=0;j<opIds.length;j++){
-      const id=opIds[j]!
-      if(!sameRoom){
-       ownKey+=(activeBits&(1<<j))!==0?`|${id}:1`:`|${id}:0`
-       if(room.type==='trading'&&id==='char_272_strong')hasJaye=true
-       const op=operatorFor(c,id)
-       if(op!==undefined)depMask|=getOperatorEvalDepMask(op)
-      }
-      if(hasActiveTemporalSkills&&temporalOperatorSet.has(id))isTemporalRoom=true
-      if(id==='char_391_rosmon'||id==='char_4046_ebnhlz'||id==='char_455_nothin')dormSigMode=2
-     }
-     if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
-     else if((depMask&EVAL_DEP_DORM_OCC)!==0&&dormSigMode<1)dormSigMode=1
-     if(!sameRoom)ownKey=compactRosterKey(ownKey)
-     if(slot===undefined){
-      slot={roomRef:room,activeBits,sessRev:sessionRevision,ownKey,depMask,isTemporalRoom,hasJaye,controlKey:'',scalarKey:'',moodEffCode:-1,lastResult:undefined}
-      roomFastEvalSlots[i]=slot
-     }else{
-      if(!sameRoom||slot.isTemporalRoom||isTemporalRoom)slot.lastResult=undefined
-      slot.roomRef=room;slot.activeBits=activeBits;slot.sessRev=sessionRevision;slot.ownKey=ownKey
-      slot.depMask=depMask;slot.isTemporalRoom=isTemporalRoom;slot.hasJaye=hasJaye
-     }
+     if(temporal!==slot.isTemporalRoom){slot.isTemporalRoom=temporal;slot.lastResult=undefined}
     }
+    const {ownKey,depMask,isTemporalRoom,hasJaye}=slot
+    if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
+    else if(dormSigMode<slot.dormMode)dormSigMode=slot.dormMode
     // A pure perception consumer reads just one final resource. Even another
     // facility-count skill in this room must retain the full dependency key.
-    let globalScalarKey=''
+    let globalScalarKey:string|number=''
     if(depMask&EVAL_DEP_SCALAR){
      if(!(depMask&EVAL_DEP_DORM_OCC))globalScalarKey=facilityScalarKey
      else if(depMask===(EVAL_DEP_DORM_OCC|EVAL_DEP_PERCEPTION)&&room.type==='manufacture'){
-      globalScalarKey=scheduleCacheRevision+'|T'+context.thoughtChain.effective
+      globalScalarKey=context.thoughtChain.effective
      }else if(depMask===(EVAL_DEP_DORM_OCC|EVAL_DEP_PERCEPTION)&&room.type==='trading'){
-      globalScalarKey=scheduleCacheRevision+'|S'+context.silentResonance.effective
+      globalScalarKey=context.silentResonance.effective
      }else{
       fullScalarKey??=`${facilityScalarKey}|${context.dreamLayers}|${context.thoughtChain.effective}|${context.silentResonance.effective}|${context.goldProductionLines.effective}|${context.physicalGoldProductionLines}|${context.durinGoldProductionLines}|${context.monsterCuisine}|${context.worldlyFireworks}|${context.suiFacilities}|${context.eliteFacilities}|${context.woodCatnip}`
       globalScalarKey=fullScalarKey
@@ -3440,7 +3352,8 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     let cacheKey=''
     let prev:RoomEvalCacheEntry|undefined
     if(canCache){
-     cacheKey=ownKey+'#'+controlKey+((depMask&EVAL_DEP_SCALAR)!==0?'#'+globalScalarKey:'')+((depMask&EVAL_DEP_TOTTER)!==0?'#'+moodEffCode:'')
+     const resourceKey=typeof globalScalarKey==='number'?scheduleCacheRevision+'|'+globalScalarKey:globalScalarKey
+     cacheKey=ownKey+'#'+controlKey+((depMask&EVAL_DEP_SCALAR)!==0?'#'+resourceKey:'')+((depMask&EVAL_DEP_TOTTER)!==0?'#'+moodEffCode:'')
      roomCache=prevRoomEvals.get(room.id)
      if(roomCache===undefined){roomCache=new Map();prevRoomEvals.set(room.id,roomCache)}
      prev=roomCache.get(cacheKey)
@@ -3454,7 +3367,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      const result=evaluateOperators(room,c,active,morale,context,undefined,hasJaye?undefined:NO_DETAILS)
      evaluations[room.id]=result
      if(roomCache!==undefined){
-      rememberRoomEval(roomCache,cacheKey,{result})
+      rememberRoomEval(roomCache,cacheKey,depMask,{result})
       slot.controlKey=controlKey;slot.scalarKey=globalScalarKey;slot.moodEffCode=moodEffCode;slot.lastResult=result
      }
      for(const text of result.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
@@ -3476,7 +3389,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       baseResult=evaluateOperators(room,c,active,morale,context,undefined,NO_DETAILS)
       staticSkillBonus=baseResult.skillBonus-additive.stableSum
       if(roomCache!==undefined){
-       rememberRoomEval(roomCache,cacheKey,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable:undefined,analysis:additive}})
+       rememberRoomEval(roomCache,cacheKey,depMask,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable:undefined,analysis:additive}})
       }
       for(const text of baseResult.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
      }else{
@@ -3487,7 +3400,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
        staticSkillBonus=extracted.staticSkillBonus
        waaiFuStaticCopyable=extracted.waaiFuStaticCopyable
        if(roomCache!==undefined){
-        rememberRoomEval(roomCache,cacheKey,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable,analysis:additive}})
+        rememberRoomEval(roomCache,cacheKey,depMask,{result:baseResult,additiveTemporal:{staticSkillBonus,waaiFuStaticCopyable,analysis:additive}})
        }
        for(const text of baseResult.unquantifiedSkills)diagnostic('UNQUANTIFIED_EFFICIENCY',`${room.id}: ${text}`)
       }
@@ -3756,7 +3669,10 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(cacheHint!==undefined&&dt>0)clueCachePrimed=true
  }
  const getZeroFrame=()=>frameAt(0)
- production=options.production?createProductionTimeline(schedule,state,options.production,warmupHours,diagnostic,!!state.config.mowerSourcePlan,fastScreening):undefined
+ // Hourly evaluations change by replacement. Continuous midpoint frames can
+ // reuse scratch storage, and custom observers may edit the frame in place.
+ const ownedConstantFrames=privateInputs&&warmupModel==='hourly'
+ production=options.production?createProductionTimeline(schedule,state,options.production,warmupHours,diagnostic,!!state.config.mowerSourcePlan,fastScreening,ownedConstantFrames):undefined
  // Real facilities exist before native scheduling first reads a countdown.
  production?.settle(getZeroFrame)
  if(production&&state.config.mowerSourcePlan){
@@ -3779,7 +3695,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  // Production-only subdivisions preserve the independent morale clock. Inventory/product
  // conditions can change staffing at those boundaries and must recompute from live morale.
  const independentMoraleClock=(!!production||!!orderClock)&&!state.mowerBackupObservationWakeMicros&&(options.production?.runOrderMode??'ideal')==='ideal'
- let moraleStep:{end:number;ids:string[];values:number[];actionAt:number;occRev:number}|undefined
+ const eventClock=new ScheduleEventClock(!privateInputs)
  const reportProgress=()=>{
   if(!onProgress)return
   const percent=Math.floor(state.time/total*100),phase=state.time<warmupHours-EPS?'warmup':'sampling'
@@ -3975,7 +3891,6 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(frame.config.facilities.recycle)efficiencyPercent.recycle=recycleEff
   rows.push({start:state.time,end:state.time+dt,occupants,bedOccupants,morale,efficiencyPercent})
  }
- const recorder=orderClockFactory?undefined:timeline?.recorder
  let previousStart=0,previousEnd=0
  const recordSegment=(dt:number,frame:ProductionFrame,recycleEff:number)=>{
   const rows=report.segments
@@ -3997,131 +3912,41 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   segmentOccRev=occMapRevision;segmentBedRev=bedMapRevision;segmentMoraleRev=moraleKeysRevision
   timeline?.append(rows,sameState)
  }
- let cachedNextAction=NaN
- const returnDeadlineCache=orderClockFactory?undefined:{at:Infinity}
- while(state.time<total&&!backupFailed){
-  reportProgress()
-  if(steps++>=maxEvents){diagnostic('SIMULATION_EVENT_LIMIT',`达到 ${maxEvents} 个积分区间，结果未完成`);break}
-  let action:number
-  if(moraleStep){
-   action=moraleStep.actionAt-state.time
-   cachedNextAction=NaN
-  }else if(state.config.mowerSourcePlan){
-   if(cachedNextAction===cachedNextAction){action=cachedNextAction;cachedNextAction=NaN}
-   else action=nextNativeAction()
-  }else{
-   action=nextRosterActionHours(state,rates,derivativeRates())
+ // Sampling happens before either clock advances. Warmup shares the same
+ // event boundaries but skips the operator and room report entirely.
+ const sampleInterval=(dt:number,stepDerivs:Record<string,number>)=>{
+  const keys=getMoraleKeys()
+  if(statsMoraleKeysRev!==moraleKeysRevision){
+   statsMoraleKeysRev=moraleKeysRevision
+   for(let i=0;i<keys.length;i++){
+    const id=keys[i]!
+    if(!stats.has(id)){
+     const initialMorale=initial[id]??state.config.initialMorale?.[id]??schedule.assumptions.initialMorale
+     stats.set(id,{operatorId:id,operatorName:OPERATOR_MAP.get(id)?.name??id,mainWorkHours:0,substituteWorkHours:0,workHours:0,exhaustedHours:0,restHours:0,idleHours:0,permanentPrimaryOccupancyHours:0,workFraction:0,workRestRatio:null,initialMorale,finalMorale:state.morale[id]!})
+     statsOccRevision=-1;statsOccMapRevision=-1
+    }
+   }
   }
-  if(action<=(state.config.mowerSourcePlan?0:EPS)){
-   moraleStep=undefined;cachedNextAction=NaN;settle();settleFacilities()
-   action=state.config.mowerSourcePlan?nextNativeAction():nextRosterActionHours(state,rates,derivativeRates())
-   if(action<=(state.config.mowerSourcePlan?0:EPS)){diagnostic('SIMULATION_SAME_TIME_ACTION','同刻调度未能稳定，结果未完成');break}
-  }
-  const stepDerivs=derivativeRates()
-  currentStepDerivs=stepDerivs
-  let dt:number
-  if(moraleStep){dt=moraleStep.end-state.time}
-  else{
-   const stepCap=Math.min(maxStepHours,total-state.time,state.time<warmupHours-EPS?warmupHours-state.time:Infinity)
-   if(state.config.mowerSourcePlan){
-    const next=state.config.mowerPolicy&&action<stepCap?action:stepCap
-    dt=nextMoraleEventCapped(capRosterDeadlines(state,next,returnDeadlineCache),stepDerivs)
+  const midFrame=stepFrame(dt/2)
+  const hasRecycle=!!midFrame.config.facilities.recycle
+  let recycleEff=0
+  if(hasRecycle){
+   if(midFrame.config===lastSimRecycleConfig&&midFrame.active===lastSimRecycleActive){
+    recycleEff=cachedSimRecycleEff
    }else{
-    dt=nextRosterEventHours(state,rates,true,stepDerivs,stepCap)
+    lastSimRecycleConfig=midFrame.config;lastSimRecycleActive=midFrame.active
+    cachedSimRecycleEff=evaluateRecycleEfficiency(midFrame.config,{activeIds:midFrame.active}).efficiencyPercent
+    recycleEff=cachedSimRecycleEff
    }
   }
-  if(!moraleStep&&hasActiveTemporalSkills&&state.time<maxTemporalCapTime){
-   // Skill hours are sorted. Each session can contribute just its first future
-   // boundary until that time is reached or refreshSessions changes the roster.
-   const time=state.time
-   if(orderClockFactory||nextTemporalBoundary-time<=EPS){
-    nextTemporalBoundary=Infinity
-    for(let i=0;i<temporalEntered.length;i++){
-     const entry=temporalEntered[i]!,boundaries=entry.boundaries
-     if(entry.time+entry.maxBoundary<=time)continue
-     for(let j=0;j<boundaries.length;j++){
-      const at=boundaries[j]!+entry.time
-      if(at-time>EPS){
-       if(at<nextTemporalBoundary)nextTemporalBoundary=at
-       break
-      }
-     }
-    }
-   }
-   const delay=nextTemporalBoundary-time
-   if(delay<dt)dt=delay
-  }
-  const rosterDt=dt
-  stepZeroFrame=undefined
-  stepLastOffset=NaN;stepLastFrame=undefined
-  if(stepFrames&&stepFrames.size>0)stepFrames.clear()
-  if(production)dt=production.nextStep(dt,stepFrame)
-  if(orderClock?.nextStep)dt=orderClock.nextStep(dt,stepFrame)
-  if(independentMoraleClock&&!moraleStep&&dt<rosterDt){
-   const active=activeMoraleRatesCache.get(stepDerivs)
-   const stateMorale=state.morale
-   if(active){
-    const aIds=active.ids,aRates=active.rates,len=aIds.length
-    const values=new Array<number>(len)
-    for(let i=0;i<len;i++){
-     const raw=stateMorale[aIds[i]!]!+aRates[i]!*rosterDt
-     values[i]=raw<=EPS?0:raw>=24-EPS?24:raw
-    }
-    moraleStep={end:state.time+rosterDt,ids:aIds,values,actionAt:state.time+action,occRev:occupancyRevision}
-   }else{
-    const keys=getMoraleKeys()
-    const ids:string[]=[]
-    const values:number[]=[]
-    for(let i=0;i<keys.length;i++){
-     const id=keys[i]!
-     const d=stepDerivs[id]??0
-     if(d!==0){
-      const raw=stateMorale[id]!+d*rosterDt
-      ids.push(id)
-      values.push(raw<=EPS?0:raw>=24-EPS?24:raw)
-     }
-    }
-    moraleStep={end:state.time+rosterDt,ids,values,actionAt:state.time+action,occRev:occupancyRevision}
-   }
-  }
-  if(!Number.isFinite(dt)||dt<=0||state.time+dt===state.time){diagnostic('SIMULATION_STALLED','无法确定下一个正长度区间');break}
-  const observed=state.time>=warmupHours-EPS
-  if(observed){
-   const keys=getMoraleKeys()
-   if(statsMoraleKeysRev!==moraleKeysRevision){
-    statsMoraleKeysRev=moraleKeysRevision
-    for(let i=0;i<keys.length;i++){
-     const id=keys[i]!
-     if(!stats.has(id)){
-      const initialMorale=initial[id]??state.config.initialMorale?.[id]??schedule.assumptions.initialMorale
-      stats.set(id,{operatorId:id,operatorName:OPERATOR_MAP.get(id)?.name??id,mainWorkHours:0,substituteWorkHours:0,workHours:0,exhaustedHours:0,restHours:0,idleHours:0,permanentPrimaryOccupancyHours:0,workFraction:0,workRestRatio:null,initialMorale,finalMorale:state.morale[id]!})
-      statsOccRevision=-1;statsOccMapRevision=-1
-     }
-    }
-   }
-   const midFrame=stepFrame(dt/2)
-   const hasRecycle=!!midFrame.config.facilities.recycle
-   let recycleEff=0
-   if(hasRecycle){
-    if(midFrame.config===lastSimRecycleConfig&&midFrame.active===lastSimRecycleActive){
-     recycleEff=cachedSimRecycleEff
-    }else{
-     lastSimRecycleConfig=midFrame.config;lastSimRecycleActive=midFrame.active
-     cachedSimRecycleEff=evaluateRecycleEfficiency(midFrame.config,{activeIds:midFrame.active}).efficiencyPercent
-     recycleEff=cachedSimRecycleEff
-    }
-   }
-   accumulateStats(dt,midFrame.evaluations,hasRecycle?recycleEff:undefined,stepDerivs)
-   if(options.recordSegments)recordSegment(dt,midFrame,recycleEff)
-  }
-  // The production frame shortcut can reuse start-of-interval morale; clues need the true midpoint.
-  observeReceptionClues(dt,undefined,stepDerivs)
-  production?.advance(dt,stepFrame(dt/2))
-  orderClock?.advance(dt,stepFrame(dt/2))
+  accumulateStats(dt,midFrame.evaluations,hasRecycle?recycleEff:undefined,stepDerivs)
+  if(options.recordSegments)recordSegment(dt,midFrame,recycleEff)
+ }
+ const advanceMorale=(dt:number,stepDerivs:Record<string,number>)=>{
   const wasSynced=steadyStateSynced
   steadyStateSynced=false
   const activeStep=activeMoraleRatesCache.get(stepDerivs)
-  const endpoint=moraleStep&&Math.abs(state.time+dt-moraleStep.end)<=EPS?moraleStep:undefined
+  const endpoint=eventClock.suspended&&Math.abs(state.time+dt-eventClock.end)<=EPS?eventClock:undefined
   if(
    wasSynced&&
    state.morale===trackedMorale&&
@@ -4140,46 +3965,85 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    const advFlags=advanceRosterSynced(state,dt,activeStep.ids,activeStep.rates,cachedAdvanceIdx,lastMoraleVals,lastMoraleMasks,lastMoraleBands,rateMoodBandMasked,endpoint?.values,moving)
    if((advFlags&1)!==0)moraleWriteRevision++
    if((advFlags&2)!==0)rateRevision++
-   if(endpoint){state.time=endpoint.end;moraleStep=undefined;hasUnsnappedMorale=false}
+   if(endpoint){state.time=endpoint.end;eventClock.interrupt();hasUnsnappedMorale=false}
   }else{
    advanceRoster(state,dt,rates,stepDerivs)
    let snappedIds:readonly string[]|undefined
-   if(moraleStep&&Math.abs(state.time-moraleStep.end)<=EPS){
-    state.time=moraleStep.end
-    const {ids,values}=moraleStep
+   if(eventClock.suspended&&Math.abs(state.time-eventClock.end)<=EPS){
+    state.time=eventClock.end
+    const {ids,values}=eventClock
     const stateMorale=state.morale
     for(let i=0;i<ids.length;i++)stateMorale[ids[i]!]=values[i]!
     snappedIds=ids
     movingExternalGen=-1
-    moraleStep=undefined
+    eventClock.interrupt()
    }
    syncMoraleAfterAdvance(stepDerivs,snappedIds,wasSynced)
   }
   steadyStateSynced=!orderClockFactory
-  settleFacilities()
-  refreshProductRevision()
-  let actionDue:boolean
-  if(state.config.mowerSourcePlan){
-   if(moraleStep&&moraleStep.occRev===occupancyRevision&&state.time<moraleStep.actionAt-EPS){
-    actionDue=false
-   }else{
-    const nextAct=nextNativeAction()
-    actionDue=nextAct===0
-    if(!actionDue&&!moraleStep)cachedNextAction=nextAct
+ }
+ // Keep boundary selection and advancement in a small loop, separate from
+ // schedule setup, rule compilation and final report materialization.
+ const runIntervals=()=>{
+  while(state.time<total&&!backupFailed){
+   reportProgress()
+   if(steps++>=maxEvents){diagnostic('SIMULATION_EVENT_LIMIT',`达到 ${maxEvents} 个积分区间，结果未完成`);break}
+   let action=eventClock.suspended||state.config.mowerSourcePlan
+    ?eventClock.delay(state.time,nextNativeAction)
+    :nextRosterActionHours(state,rates,derivativeRates())
+   if(action<=(state.config.mowerSourcePlan?0:EPS)){
+    eventClock.interrupt();settle();settleFacilities()
+    action=state.config.mowerSourcePlan?nextNativeAction():nextRosterActionHours(state,rates,derivativeRates())
+    if(action<=(state.config.mowerSourcePlan?0:EPS)){diagnostic('SIMULATION_SAME_TIME_ACTION','同刻调度未能稳定，结果未完成');break}
    }
-  }else{
-   actionDue=Math.abs(dt-action)<=EPS
-  }
-  if(actionDue){
-   moraleStep=undefined
-   cachedNextAction=NaN
-   const beforeProdMut=production?.getNativeMutationVersion()??0
-   const noop=settle()
-   if(!noop||orderClock!==undefined||(production!==undefined&&production.getNativeMutationVersion()!==beforeProdMut)){
-    settleFacilities()
+   const stepDerivs=derivativeRates()
+   currentStepDerivs=stepDerivs
+   let dt:number
+   if(eventClock.suspended){dt=eventClock.end-state.time}
+   else{
+    const stepCap=Math.min(maxStepHours,total-state.time,state.time<warmupHours-EPS?warmupHours-state.time:Infinity)
+    if(state.config.mowerSourcePlan){
+     const next=state.config.mowerPolicy&&action<stepCap?action:stepCap
+     dt=nextMoraleEventCapped(eventClock.capDeadlines(state,next),stepDerivs)
+    }else{
+     dt=nextRosterEventHours(state,rates,true,stepDerivs,stepCap)
+    }
+   }
+   if(!eventClock.suspended&&hasActiveTemporalSkills&&state.time<maxTemporalCapTime){
+    dt=eventClock.capSkills(state.time,dt,temporalEntered)
+   }
+   const rosterDt=dt
+   stepZeroFrame=undefined
+   stepLastOffset=NaN;stepLastFrame=undefined
+   if(stepFrames&&stepFrames.size>0)stepFrames.clear()
+   if(production)dt=production.nextStep(dt,stepFrame)
+   if(orderClock?.nextStep)dt=orderClock.nextStep(dt,stepFrame)
+   if(independentMoraleClock&&!eventClock.suspended&&dt<rosterDt){
+    eventClock.suspend(state,rosterDt,action,occupancyRevision,stepDerivs,activeMoraleRatesCache.get(stepDerivs),getMoraleKeys)
+   }
+   if(!Number.isFinite(dt)||dt<=0||state.time+dt===state.time){diagnostic('SIMULATION_STALLED','无法确定下一个正长度区间');break}
+   if(state.time>=warmupHours-EPS)sampleInterval(dt,stepDerivs)
+   // The production frame shortcut can reuse start-of-interval morale; clues need the true midpoint.
+   observeReceptionClues(dt,undefined,stepDerivs)
+   production?.advance(dt,stepFrame(dt/2))
+   orderClock?.advance(dt,stepFrame(dt/2))
+   advanceMorale(dt,stepDerivs)
+   settleFacilities()
+   refreshProductRevision()
+   const actionDue=state.config.mowerSourcePlan
+    ?eventClock.nativeDue(state.time,occupancyRevision,nextNativeAction)
+    :Math.abs(dt-action)<=EPS
+   if(actionDue){
+    eventClock.interrupt()
+    const beforeProdMut=production?.getNativeMutationVersion()??0
+    const noop=settle()
+    if(!noop||orderClock!==undefined||(production!==undefined&&production.getNativeMutationVersion()!==beforeProdMut)){
+     settleFacilities()
+    }
    }
   }
  }
+ runIntervals()
  const unresolvedFailures=state.mowerSource?.queue.tasks.filter(task=>task.executionFailure&&!task.coordinationDependencyWait)??[]
  for(const task of unresolvedFailures)diagnostic('MOWER_PENDING_TASK_FAILURE',`统计结束仍有未恢复的${task.type.displayValue}任务（${Object.keys(task.plan).join('、')}）：${task.executionFailure!.reason}；保留原任务和时间，本次收益演算未完整完成`)
  report.elapsedHours=state.time;report.success=!backupFailed&&!unresolvedFailures.length&&Math.abs(state.time-total)<EPS

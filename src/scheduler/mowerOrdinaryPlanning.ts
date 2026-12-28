@@ -12,6 +12,7 @@ import {MowerDormState,type MowerSchedulingData} from './mowerSchedulingData'
 import {mowerActiveHighRestingCount,mowerAvailableFree,mowerAssignDorm,mowerAssignDormGroup,mowerAverageMood,mowerStandbyCandidates,tryMowerPriorityDormAdmissions} from './mowerDormAssignment'
 import {planMowerMetadata} from './mowerMetadata'
 import {mowerDormCandidateMood,mowerDormCandidateMoodForOp} from './mowerDormMood'
+import {alphaDormExcluded} from './mowerDormPolicy'
 import {alphaPosition,alphaRestingTier,alphaSlotTakable,alphaFullDormFiller,mowerMatchReplacements,alphaPrioritizeRecovery} from './mowerAlphaDorm'
 import {MowerTask,MOWER_TASK_TYPES as T,type MowerTaskPlan,type MowerTaskQueue,fromMowerMicros,toMowerMicros} from './mowerTaskQueue'
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
@@ -118,7 +119,7 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:readonly string[],ex
  }
  let shared:MowerOperatorState[]|undefined
  if(data.hasMultiGroup()){
-  const ops=data.operatorList()
+  const ops=data._roleList('multi')
   for(let i=0;i<ops.length;i++){const op=ops[i]!;if(op.multiGroup)(shared??=[]).push(op)}
  }
  const previousState=data.groupShiftState,previousFull=data.groupRecoveryFullMembers,previousReturn=data.groupRecoveryReturnMicros
@@ -415,7 +416,17 @@ function atRestThreshold(op:MowerOperatorState,mood:number,policy:MowerSchedulin
 }
 /** The common negative pass needs no sorted list. A positive pass still ranks all
  * workers, including those that can affect capacity without taking a bed. */
-function hasOrdinaryRestCandidate(data:MowerSchedulingData,ops:readonly MowerOperatorState[],mastery:boolean):boolean {
+function hasOrdinaryRestCandidate(data:MowerSchedulingData,mastery:boolean):boolean {
+ const indices=data._ordinaryRoster()?.rest,ops=data.operatorList()
+ if(indices){
+  for(let i=0;i<indices.length;i++){
+   const op=ops[indices[i]!]!
+   if(op.isResting()||op.currentRoom==='factory'||mastery&&(op.room==='train'||op.currentRoom==='train'))continue
+   const mood=mowerDormCandidateMoodForOp(data,op)
+   if(mood!==undefined&&atRestThreshold(op,mood,data.policy))return true
+  }
+  return false
+ }
  for(let i=0;i<ops.length;i++){
   const op=ops[i]!
   if(!highRestingOperator(data,op)||!ordinaryRestAllowed(op,mastery))continue
@@ -426,22 +437,21 @@ function hasOrdinaryRestCandidate(data:MowerSchedulingData,ops:readonly MowerOpe
 }
 function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean):MowerTaskPlan {
  if(data.policy.experimentalDormLogic)throw new Error('Experimental ordinary resting requires its source port')
- const ops=data.alpha?data._roleList('workers'):data.operatorList()
- if(data.alpha&&!hasOrdinaryRestCandidate(data,ops,!!options.hasActiveMastery)){
+ if(data.alpha&&!hasOrdinaryRestCandidate(data,!!options.hasActiveMastery)){
   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
   return {}
  }
- return rankResting(data,queue,options,metadataPrepared,ops)
+ return rankResting(data,queue,options,metadataPrepared,data.alpha?data._roleList('workers'):data.operatorList())
 }
 function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean,ops:readonly MowerOperatorState[]):MowerTaskPlan {
  const now=data.nowMicros
  if(data.alpha){
-  const hasActiveMastery=!!options.hasActiveMastery,policy=data.policy
+  const hasActiveMastery=!!options.hasActiveMastery,policy=data.policy,owned=data._isPrivateRoster()
   const highOps:{op:MowerOperatorState;mood:number}[]=[]
   for(let i=0;i<ops.length;i++){
    const op=ops[i]!
    if(!highRestingOperator(data,op))continue
-   const mood=mowerDormCandidateMood(data,op.name)
+   const mood=owned?mowerDormCandidateMoodForOp(data,op):mowerDormCandidateMood(data,op.name)
    // Unknown observations always sorted last and never participated in capacity.
    if(mood!==undefined)highOps.push({op,mood})
   }
@@ -449,13 +459,15 @@ function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:Mower
   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
   if(highOps.length>1)highOps.sort((a,b)=>(a.mood-a.op.lowerLimit)-(b.mood-b.op.lowerLimit))
   const planOptions:MowerRestingOptions={...options,dormAdmissions:new Map(),tasks:queue.tasks}
-  const current=mowerActiveHighRestingCount(data)
-  let effective=0
+  let current=0,effective=0
   const dorms=data.dorms,gDorms=data.groupDorms,dPlan=data.plan,dOps=data.operators
   let autoFreeGroups:Set<string>|undefined
   for(let i=0;i<dorms.length;i++){
    const b=dorms[i]!
-   if(data.effectiveFreeSlot(b))effective++
+   if(data.effectiveFreeSlot(b)){
+    effective++
+    if(dOps[b.name]?.isHigh()&&alphaRestingTier(data,b.name)!==6)current++
+   }
    if(b.autoFree){const g=dOps[dPlan[b.position[0]]?.[b.position[1]]??'']?.group;if(g)(autoFreeGroups??=new Set()).add(g)}
   }
   for(let i=0;i<gDorms.length;i++){
@@ -473,20 +485,17 @@ function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:Mower
   const ordinaryRequests:string[]=[],replacements:string[]=[],plan:MowerTaskPlan={},attempted=new Set<string>()
   const forcedWork=mowerForcedWorkGroups(data)
   let highDone=false,availHigh=-1
-  const bedTiers=new Int8Array(dorms.length)
-  let bedTiersValid=false,hasTakableTierBed=false
-  const ensureBedTiers=()=>{
-   if(bedTiersValid)return
-   let hasTakable=false
+  // Only full-capacity requests need takeover candidates. Keep those beds in
+  // original order and drop the list after a successful admission.
+  let takeoverBeds:number[]|undefined
+  const eligibleBeds=()=>{
+   if(takeoverBeds)return takeoverBeds
+   const beds:number[]=[]
    for(let j=0;j<dorms.length;j++){
     const b=dorms[j]!
-    if(b.name&&data.effectiveFreeSlot(b)){
-     const t=alphaRestingTier(data,b.name)
-     bedTiers[j]=t
-     if(t>3)hasTakable=true
-    }else bedTiers[j]=-1
+    if(b.name&&data.effectiveFreeSlot(b)&&alphaRestingTier(data,b.name)>3)beds.push(j)
    }
-   hasTakableTierBed=hasTakable;bedTiersValid=true
+   return takeoverBeds=beds
   }
   const hasStandbyCandidateFor=(op:MowerOperatorState):boolean=>{
    if(!op.group)return data.canStandby(op)&&mowerStandbyCandidates(data,[op.name]).size>0
@@ -495,16 +504,12 @@ function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:Mower
    for(let j=0;j<members.length;j++){if(data.canStandby(dOps[members[j]!]!)){anyStandby=true;break}}
    return anyStandby&&mowerStandbyCandidates(data,members.slice()).size>0
   }
-  const hasTakeoverException=(op:MowerOperatorState,tier:number):boolean=>{
+  const hasTakeoverException=(op:MowerOperatorState):boolean=>{
    if(op.group&&autoFreeGroups&&autoFreeGroups.has(op.group))return true
    if(hasStandbyCandidateFor(op))return true
-   if(tier<=2){
-    ensureBedTiers()
-    if(hasTakableTierBed){
-     for(let j=0;j<dorms.length;j++){
-      if(bedTiers[j]!>3&&alphaSlotTakable(data,dorms[j]!,op.name))return true
-     }
-    }
+   if(alphaRestingTier(data,op.name)<=2){
+    const beds=eligibleBeds()
+    for(let j=0;j<beds.length;j++)if(alphaSlotTakable(data,dorms[beds[j]!]!,op.name))return true
    }
    return false
   }
@@ -523,16 +528,15 @@ function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:Mower
    const {op,mood}=highOps[i]!
    if(op.group&&forcedWork.has(op.group))continue
    if((hasResProd&&reservedProd.has(op.name))||(hasReturning&&returningSet!.has(op.name))||(hasReturningGroups&&returningGroupsSet!.has(op.group))||(returningMemberGroups&&op.group&&returningMemberGroups.has(op.group))||replacements.includes(op.name))continue
-   const tier=alphaRestingTier(data,op.name)
-   if(tier===7)continue
+   if(alphaDormExcluded(data,op.name))continue
    const thresholdPassed=ordinaryRestAllowed(op,hasActiveMastery)&&atRestThreshold(op,mood,policy)
    if(!op.workshop){
     if(highDone){
      if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
      if(op.group&&(attempted.has(op.group)||(exhaustGroups??=mowerExhaustGroups(data)).has(op.group)))continue
-     if(!hasTakeoverException(op,tier))continue
+     if(!hasTakeoverException(op))continue
     }else if(atIdeal(current+replacements.length)&&(availHigh>=0?availHigh:(availHigh=mowerAvailableFree(data)))===0){
-     if(!hasTakeoverException(op,tier)){highDone=true;continue}
+     if(!hasTakeoverException(op)){highDone=true;continue}
      if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
     }else{
      if(!thresholdPassed||data.isStandby(op.name)||(op.independentRest&&mowerRestingBindingGroups(data,op).length))continue
@@ -559,7 +563,7 @@ function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:Mower
     if(!hasExhaustTask){
      const task=new MowerTask({type:T.EXHAUST_OFF,metadata:op.name});task.ordinaryCoordination=true;task.coordinationRequestNames=[op.name];task.timeMicros=now;queue.tasks.push(task)
     }
-   }else{availHigh=-1;bedTiersValid=false;ordinaryRequests.push(op.name)}
+   }else{availHigh=-1;takeoverBeds=undefined;ordinaryRequests.push(op.name)}
   }
   if(hasOwnKeys(plan)){const task=new MowerTask({plan,type:T.SHIFT_OFF});task.ordinaryCoordination=ordinaryRequests.length>0;task.coordinationRequestNames=ordinaryRequests;task.timeMicros=now;queue.tasks.push(task)}
   return plan

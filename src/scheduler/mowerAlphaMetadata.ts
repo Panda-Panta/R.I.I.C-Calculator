@@ -393,10 +393,10 @@ function hasClosingAutoFreeDorm(data:MowerSchedulingData,plan:MowerTaskPlan):boo
 }
 
 function hasPreferredRestoreCandidate(actual:MowerSchedulingData):boolean {
- const ops=actual._roleList('workers'),opMap=actual.operators,busy=actual.busyRestingNames,excl=actual.excludedCandidates,resProd=actual.reservedProductReplacements
+ const indices=actual._ordinaryRoster()?.preferred,ops=actual.operatorList(),opMap=actual.operators,busy=actual.busyRestingNames,excl=actual.excludedCandidates,resProd=actual.reservedProductReplacements
  const hasBusy=busy.size>0,hasExcl=excl.size>0,hasResProd=resProd.size>0
- for(let i=0;i<ops.length;i++){
-  const owner=ops[i]!
+ for(let i=0,len=indices?.length??ops.length;i<len;i++){
+  const owner=ops[indices?indices[i]!:i]!
   if(!owner.isHigh()||(!owner.multiGroup&&owner.replacement.length<=1)||(owner.currentRoom&&!owner.isResting())||(owner.room.charCodeAt(0)===100&&owner.room.startsWith('dorm'))||(hasBusy&&busy.has(owner.name)))continue
   const current=actual.currentOperator(owner.room,owner.index)
   if(!current||(hasBusy&&busy.has(current.name))||(hasExcl&&excl.has(current.name))||(hasResProd&&resProd.has(current.name)))continue

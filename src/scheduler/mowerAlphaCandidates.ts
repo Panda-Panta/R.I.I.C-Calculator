@@ -41,11 +41,12 @@ function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded:Read
  const tier=(name:string):number=>{let value=tiers.get(name);if(value===undefined){value=alphaRestingTier(data,name);tiers.set(name,value)}return value}
  const support=data.currentOperator('train',0)?.name
  const recovering:string[]=[],full:string[]=[],specialUnknown:string[]=[]
+ const indices=data._ordinaryRoster()?.idle
  const opList=data.operatorList(),nowMicros=data.nowMicros,busy=data.busyRestingNames,alpha=data.alpha
  const hasExcluded=excluded.size>0,hasBusy=busy.size>0,hasResidents=currentResidents.size>0
  const hasFreeBlacklist=data.freeBlacklist.length>0
- for(let i=0;i<opList.length;i++){
-  const op=opList[i]!,name=op.name
+ for(let i=0,len=indices?.length??opList.length;i<len;i++){
+  const op=opList[indices?indices[i]!:i]!,name=op.name
   if((hasExcluded&&excluded.has(name))||(hasBusy&&busy.has(name))||name===support)continue
   if(op.currentRoom&&!(hasResidents&&currentResidents.has(name)&&op.isResting()))continue
   const isHigh=op.operatorType==='high'
@@ -311,13 +312,13 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
  const excluded=reserved.names,busy=data.busyRestingNames,hasExcluded=excluded.size>0,hasBusy=busy.size>0
  const hasFreeBlacklist=data.freeBlacklist.length>0,nowMicros=data.nowMicros,alpha=data.alpha
  const support=data.currentOperator('train',0)?.name
- const opList=data.operatorList()
+ const indices=data._ordinaryRoster()?.idle,opList=data.operatorList()
  const origRecovering:string[]=[],estRecovering:string[]=[],fullOps:string[]=[],specialUnknown:string[]=[]
  const moods=new Map<string,number>(),tiers=new Map<string,number>()
  const getTier=(name:string):number=>{let v=tiers.get(name);if(v===undefined){v=alphaRestingTier(data,name);tiers.set(name,v)}return v}
  let hasUnknown=false
- for(let i=0;i<opList.length;i++){
-  const op=opList[i]!,name=op.name
+ for(let i=0,len=indices?.length??opList.length;i<len;i++){
+  const op=opList[indices?indices[i]!:i]!,name=op.name
   if((hasExcluded&&excluded.has(name))||(hasBusy&&busy.has(name))||name===support)continue
   if(op.currentRoom)continue
   const isHigh=op.operatorType==='high'
@@ -519,9 +520,9 @@ function mayFillDorms(data:MowerSchedulingData):boolean{
  const beds=data.dorms
  if(!beds.length)return false
  for(let i=0;i<beds.length;i++)if(!beds[i]!.name)return true
- const ops=data.operatorList()
- for(let i=0;i<ops.length;i++){
-  const op=ops[i]!
+ const indices=data._ordinaryRoster()?.idle,ops=data.operatorList()
+ for(let i=0,len=indices?.length??ops.length;i<len;i++){
+  const op=ops[indices?indices[i]!:i]!
   if(op.currentRoom||op.workaholic||op.isHigh()&&op.restingPriority!=='standby')continue
   const mood=mowerDormCandidateMoodForOp(data,op)
   if(mood!==undefined&&mood<op.upperLimit)return true

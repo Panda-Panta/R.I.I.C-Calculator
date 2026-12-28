@@ -1,6 +1,6 @@
 // Mower alpha ae9fc322, base_schedule.py group_shift_expected (MIT).
 // Explicit execution targets outlive completed rooms; only observations confirm a shift.
-import {alphaPosition,alphaRestingTier} from './mowerAlphaDorm'
+import {alphaPosition,alphaDormExcluded} from './mowerDormPolicy'
 import type {MowerSchedulingData} from './mowerSchedulingData'
 import {commitMowerGroupShifts,mowerArrangementGroupTransitions,mowerRestingBindingGroups,mowerSharedReplacements} from './mowerSharedGroups'
 import type {MowerTaskPlan} from './mowerTaskQueue'
@@ -72,7 +72,7 @@ function cancelRecoveryTargets(data:MowerSchedulingData,task:MowerGroupConfirmat
   for(let index=0;index<row.length;index++){
    const name=row[index]!
    if(!explicit(name)||task.simpleDormFill&&data.currentOperator(room,index)?.name===name||!dynamicPosition(data,room,index,name,transitions))continue
-   if(alphaRestingTier(data,name)!==7&&!data.restMoodComplete(name))continue
+   if(!alphaDormExcluded(data,name)&&!data.restMoodComplete(name))continue
    const key=alphaPosition(room,index)
    if(expected[key]===name){
     delete expected[key]
@@ -124,7 +124,7 @@ export function prepareMowerGroupExecutionTargets(data:MowerSchedulingData,task:
      if(owner?.group&&owner.room.startsWith('dorm')&&owner.nativeName!=='菲亚梅塔'&&name!==primary)maybeDynamic=true
     }
     if(maybeDynamic&&!(simpleFill&&data.currentOperator(room,index)?.name===name)){
-     if(alphaRestingTier(data,name)===7||data.restMoodComplete(name)){needsFull=true;break}
+     if(alphaDormExcluded(data,name)||data.restMoodComplete(name)){needsFull=true;break}
     }
    }
   }
@@ -175,6 +175,29 @@ export function relocateMowerGroupTargets(task:MowerGroupConfirmationTask,room:s
 export function relocateAndCheckMowerGroupTargets(task:MowerGroupConfirmationTask,room:string,agents:readonly string[]):boolean {
  const expected=task.groupShiftExpected
  if(!expected)return true
+ const roomLen=room.length
+ // Unchanged targets still move to the end in their original key order.
+ // Only write those keys if another room follows. Noncanonical, displaced or
+ // duplicate targets retain the original collision and repair rules.
+ let matched:string[]|undefined,suffix=true
+ for(const key in expected){
+  if(key.charCodeAt(roomLen)!==0||!key.startsWith(room)||key.indexOf('\0',roomLen+1)>=0){
+   if(matched)suffix=false
+   continue
+  }
+  const name=expected[key]!,index=agents.indexOf(name)
+  if(index<0||index>9||key.length!==roomLen+2||key.charCodeAt(roomLen+1)!==index+48||agents.indexOf(name,index+1)>=0){
+   return relocateChangedTargets(expected,room,agents)
+  }
+  ;(matched??=[]).push(key)
+ }
+ if(matched&&!suffix)for(const key of matched){
+  const name=expected[key]!
+  delete expected[key];expected[key]=name
+ }
+ return true
+}
+function relocateChangedTargets(expected:MowerGroupExpectedTargets,room:string,agents:readonly string[]):boolean {
  const roomLen=room.length
  let complete=true
  let relocated:MowerGroupExpectedTargets|undefined

@@ -102,9 +102,19 @@ export function createIndexedMoraleScratch(keys: readonly string[], indices: Rea
   const previous: string[] = [], slots: number[] = []
   const seen = new Uint8Array(keys.length), advance = new Int32Array(keys.length)
   const moving = { index: new Int32Array(keys.length), count: 0 }
-  const fill = (s: RuntimeState, work: Readonly<Record<string, number>>, recovery: Readonly<Record<string, number>>) => {
+  const applied = new Float64Array(keys.length).fill(NaN)
+  const workRates: number[] = []
+  let cachedConfig: RuntimeState['config'] | undefined, cachedWorkGeneration: number | undefined
+  const fill = (
+    s: RuntimeState, work: Readonly<Record<string, number>>, recovery: Readonly<Record<string, number>>,
+    // Only the closed simulator tracks changes to both workers and their rates.
+    workGeneration?: number,
+  ) => {
     const { positions, beds, fiammetta } = s.config
     const count = beds.length + positions.length
+    const reuseWork = workGeneration !== undefined && workGeneration === cachedWorkGeneration && s.config === cachedConfig
+    if (!reuseWork) workRates.length = 0
+    cachedWorkGeneration = undefined
     const ids: string[] = [], rates: number[] = []
     moving.count = 0
     seen.fill(0)
@@ -113,20 +123,31 @@ export function createIndexedMoraleScratch(keys: readonly string[], indices: Rea
     const len = Math.max(count, previous.length)
     for (let i = 0; i < len; i++) {
       const p = i < beds.length || i >= count ? undefined : positions[i - beds.length]!
-      const id = i >= count ? '' : (p ? positionOccupant(s, p) : bedOccupant(s, beds[i]!)) ?? ''
+      const worker = p && !p.dormitory
+      const id = reuseWork && worker ? previous[i]! :
+        i >= count ? '' : (p ? positionOccupant(s, p) : bedOccupant(s, beds[i]!)) ?? ''
       let idx = slots[i]!
       if (previous[i] !== id) {
         const old = previous[i]
-        if (old && idx >= 0 && !seen[idx]) (byId as Partial<Record<string, number>>)[old] = undefined
+        if (old && idx >= 0 && !seen[idx]) {
+          (byId as Partial<Record<string, number>>)[old] = undefined
+          applied[idx] = NaN
+        }
         idx = id ? indices.get(id) ?? -1 : -1
         slots[i] = idx
         previous[i] = id
       }
       if (idx < 0 || seen[idx] || values[idx] === undefined) continue
       seen[idx] = 1
-      const rate = p && !p.dormitory ? -(work[id] ?? 0) : id === fiammetta?.operatorId ? 2 : (recovery[id] ?? 0)
+      // A transfer can temporarily hide a work slot behind a bed. Populate
+      // that slot only when it wins, including after the bed is vacated.
+      const rate = worker ? (workRates[i] ??= -(work[id] ?? 0)) :
+        id === fiammetta?.operatorId ? 2 : (recovery[id] ?? 0)
       if (!Number.isFinite(rate)) throw new Error(`Non-finite morale rate: ${id}`)
-      byId[id] = rate === 0 ? 0 : rate
+      if (workGeneration === undefined || applied[idx] !== rate) {
+        byId[id] = rate === 0 ? 0 : rate
+        applied[idx] = rate
+      }
       if (rate === 0) continue
       // Keep every active rate for event queries and saved endpoints. Ordinary
       // integration need not revisit an exact endpoint with an outward rate.
@@ -136,6 +157,8 @@ export function createIndexedMoraleScratch(keys: readonly string[], indices: Rea
       rates.push(rate)
     }
     previous.length = slots.length = count
+    cachedConfig = s.config
+    cachedWorkGeneration = workGeneration
     activeMoraleRatesCache.set(byId, { ids, rates, unsnappedZeroIds: [] })
     return byId
   }
