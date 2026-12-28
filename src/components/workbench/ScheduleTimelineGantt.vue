@@ -7,11 +7,15 @@ import {
   type TimelineDataset,
   type FacilityTrack,
   type OperatorTrack,
-  type TimelineInterval,
   type TimelineMarkerEvent,
 } from '../../workbench/timeline/timelineModel'
 import { visibleTimelineIntervals, type TimelineDisplayInterval } from '../../workbench/timeline/timelineDisplay'
 import { buildTimelineExportLayout, createTimelineAxis } from '../../workbench/timeline/timelinePresentation'
+import TimelineGanttLane from './TimelineGanttLane.vue'
+import TimelineGanttMarkers from './TimelineGanttMarkers.vue'
+import TimelineGanttPreview from './TimelineGanttPreview.vue'
+import { useTimelineGanttInteraction } from './TimelineGanttInteraction'
+import { createTimelineMarkerLookup, type TimelineGanttMarker } from './TimelineGanttViewport'
 
 const props = withDefaults(defineProps<{
   report: ScheduleSimulationReport | null
@@ -38,14 +42,7 @@ const isTimelineExpanded = ref(!props.initiallyCollapsed)
 const zoomPreset = ref<'6' | '12' | '24' | '48' | '72' | '168' | 'all'>(props.initialWindowHours === 24 ? '24' : '72')
 const customWindowStart = ref(0)
 const customWindowEnd = ref<number>(props.initialWindowHours)
-const isDraggingTimeline = ref(false)
 const backupEventCursor = ref<number | null>(null)
-
-// Overview scrubber dragging state
-const overviewTrackRef = ref<HTMLElement | null>(null)
-const isDraggingOverview = ref(false)
-let overviewDragStartX = 0
-let overviewDragStartWindowStart = 0
 
 // Export modal and state (Supports Full Sampling Phase & Multi-Day Volumes for 14+ days)
 const showExportModal = ref(false)
@@ -77,20 +74,6 @@ const exportPixelsPerHour = computed(() => exportLayout.value.pixelsPerHour)
 const exportTrackWidthPx = computed(() => exportLayout.value.trackWidthPx)
 const exportTotalWidthPx = computed(() => exportLayout.value.totalWidthPx)
 
-// Hover inspector state
-const hoveredInterval = ref<TimelineDisplayInterval | null>(null)
-const hoveredEvent = ref<TimelineMarkerEvent | null>(null)
-const tooltipX = ref(0)
-const tooltipY = ref(0)
-const cursorTime = ref<number | null>(null)
-const cursorXPercent = ref<number | null>(null)
-
-// Highlighted operator when hovering an interval or searching
-const highlightedOperatorId = computed(() => {
-  if (hoveredInterval.value?.operatorId) return hoveredInterval.value.operatorId
-  return null
-})
-
 // Build dataset
 const dataset = computed(() => {
   if (props.timelineData) return props.timelineData
@@ -99,6 +82,14 @@ const dataset = computed(() => {
 })
 
 const totalObservedHours = computed(() => props.report?.observedHours ?? props.initialWindowHours)
+
+// E.g. 335.99999996 hours otherwise clamps a step=1 range to 335, omitting
+// the last hour. Leave the report, export axis and partial periods untouched.
+const sliderMax = computed(() => {
+  const hours = totalObservedHours.value
+  const whole = Math.round(hours)
+  return Math.abs(whole - hours) < 1e-6 ? whole : hours
+})
 
 watch(() => exportVolumes.value.length, (count) => {
   exportSelectedVolumeIndex.value = Math.max(0, Math.min(exportSelectedVolumeIndex.value, count - 1))
@@ -137,12 +128,6 @@ function setWindowDuration(targetDur: number): void {
   }
   customWindowStart.value = Math.round(start * 10) / 10
   customWindowEnd.value = Math.round(end * 10) / 10
-}
-
-function onWindowSliderInput(e: Event): void {
-  const val = Number((e.target as HTMLInputElement).value)
-  if (!Number.isFinite(val)) return
-  setWindowDuration(val)
 }
 
 function setZoomPreset(preset: '6' | '12' | '24' | '48' | '72' | '168' | 'all'): void {
@@ -287,79 +272,27 @@ const overviewDayTicks = computed<OverviewDayTick[]>(() => {
   return ticks
 })
 
-// Overview scrubber dragging
-function handleOverviewThumbMouseDown(e: MouseEvent): void {
-  if (e.button !== 0) return
-  e.stopPropagation()
-  e.preventDefault()
+const interaction = useTimelineGanttInteraction({
+  start: customWindowStart,
+  end: customWindowEnd,
+  duration: windowDuration,
+  total: totalObservedHours,
+  panTo: panWindowTo,
+  resize: setWindowDuration,
+})
+const {
+  preview, screen, dragging, enterEvent, clearPreview, handleMouseMove,
+  resizeWindow, dragOverview, dragTimeline, resetInteraction,
+} = interaction
 
-  isDraggingOverview.value = true
-  overviewDragStartX = e.clientX
-  overviewDragStartWindowStart = customWindowStart.value
-
-  const trackEl = overviewTrackRef.value
-  const trackWidth = trackEl ? trackEl.getBoundingClientRect().width : 800
-
-  const onMouseMove = (moveEv: MouseEvent) => {
-    if (!isDraggingOverview.value) return
-    const dx = moveEv.clientX - overviewDragStartX
-    const timeDelta = (dx / trackWidth) * totalObservedHours.value
-    panWindowTo(overviewDragStartWindowStart + timeDelta)
-  }
-
-  const onMouseUp = () => {
-    isDraggingOverview.value = false
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
-  }
-
-  window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('mouseup', onMouseUp)
-}
-
-function handleOverviewTrackMouseDown(e: MouseEvent): void {
-  if (e.button !== 0) return
-  const trackEl = overviewTrackRef.value
-  if (!trackEl) return
-  const rect = trackEl.getBoundingClientRect()
-  const mouseX = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
-  const frac = mouseX / rect.width
-  const clickHour = frac * totalObservedHours.value
-  panWindowTo(clickHour - windowDuration.value / 2)
-
-  isDraggingOverview.value = true
-  overviewDragStartX = e.clientX
-  overviewDragStartWindowStart = customWindowStart.value
-  const trackWidth = rect.width
-
-  const onMouseMove = (moveEv: MouseEvent) => {
-    if (!isDraggingOverview.value) return
-    const dx = moveEv.clientX - overviewDragStartX
-    const timeDelta = (dx / trackWidth) * totalObservedHours.value
-    panWindowTo(overviewDragStartWindowStart + timeDelta)
-  }
-
-  const onMouseUp = () => {
-    isDraggingOverview.value = false
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
-  }
-
-  window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('mouseup', onMouseUp)
-}
+watch([
+  () => props.report, () => props.timelineData, isTimelineExpanded, viewMode,
+  searchQuery, facilityFilter, showEventMarkers, showExportModal,
+], resetInteraction)
 
 // Export facility gantt (Supports Full Sampling Phase & Multi-Day Volumes)
 const exportAxis = computed(() => createTimelineAxis(activeExportStart.value, activeExportEnd.value, 'export'))
 const exportRulerTicks = computed(() => exportAxis.value.ticks)
-
-function getExportOffsetPercent(time: number): number {
-  return exportAxis.value.offsetPercent(time)
-}
-
-function getExportWidthPercent(start: number, end: number): number {
-  return exportAxis.value.widthPercent(start, end)
-}
 
 function openExportModal(): void {
   viewMode.value = 'facility'
@@ -426,62 +359,15 @@ async function handleCopyGanttImage(): Promise<void> {
   }
 }
 
-// Drag & Wheel interactions
-let dragStartX = 0
-let dragStartWindowStart = 0
-
-function getTimelineLane(e: MouseEvent): HTMLElement | null {
-  return e.target instanceof Element
-    ? e.target.closest<HTMLElement>('.track-content-lane, .ruler-track')
-    : null
-}
-
-function handleTimelineMouseDown(e: MouseEvent): void {
-  if (e.button !== 0) return
-  const target = e.target as HTMLElement
-  if (target.closest('button, a, input, select, textarea, .event-marker, .gantt-block')) return
-  const lane = getTimelineLane(e)
-  if (!lane || lane.getBoundingClientRect().width <= 0) return
-
-  isDraggingTimeline.value = true
-  dragStartX = e.clientX
-  dragStartWindowStart = customWindowStart.value
-
-  const onMouseMove = (moveEvent: MouseEvent) => {
-    if (!isDraggingTimeline.value) return
-    const dx = moveEvent.clientX - dragStartX
-    const laneWidth = lane.getBoundingClientRect().width
-    if (laneWidth <= 0) return
-    const timeDelta = -(dx / laneWidth) * windowDuration.value
-    panWindowTo(dragStartWindowStart + timeDelta)
-  }
-
-  const onMouseUp = () => {
-    isDraggingTimeline.value = false
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
-  }
-
-  window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('mouseup', onMouseUp)
-}
-
 function handleTimelineWheel(e: WheelEvent): void {
   if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
     const delta = e.deltaX !== 0 ? e.deltaX : e.deltaY
+    // At either end, allow the browser to scroll the wider track itself.
+    if (delta < 0 ? customWindowStart.value <= 0 : customWindowEnd.value >= totalObservedHours.value - 1e-6) return
     const step = (delta / 400) * windowDuration.value
     panWindow(step)
     e.preventDefault()
   }
-}
-
-// Calculate percentage position and width on timeline
-function getOffsetPercent(time: number): number {
-  return screenAxis.value.offsetPercent(time)
-}
-
-function getWidthPercent(start: number, end: number): number {
-  return screenAxis.value.widthPercent(start, end)
 }
 
 const rulerTicks = computed(() => screenAxis.value.ticks)
@@ -525,22 +411,6 @@ const filteredOperatorTracks = computed<OperatorTrack[]>(() => {
   })
 })
 
-const visibleFacilityIntervals = computed(() => {
-  const result = new Map<string, TimelineDisplayInterval[]>()
-  for (const track of filteredFacilityTracks.value) for (const slot of track.slots) {
-    result.set(slot.slotKey, visibleTimelineIntervals(slot.intervals, customWindowStart.value, customWindowEnd.value, 900))
-  }
-  return result
-})
-
-const visibleOperatorIntervals = computed(() => {
-  const result = new Map<string, TimelineDisplayInterval[]>()
-  for (const track of filteredOperatorTracks.value) {
-    result.set(track.operatorId, visibleTimelineIntervals(track.intervals, customWindowStart.value, customWindowEnd.value, 900))
-  }
-  return result
-})
-
 const exportFacilityIntervals = computed(() => {
   const result = new Map<string, TimelineDisplayInterval[]>()
   for (const track of filteredFacilityTracks.value) for (const slot of track.slots) {
@@ -549,12 +419,14 @@ const exportFacilityIntervals = computed(() => {
   return result
 })
 
-// Filtered Events within zoom window
-const visibleEvents = computed<TimelineMarkerEvent[]>(() => {
-  if (!dataset.value || !showEventMarkers.value) return []
-  return dataset.value.events.filter(
-    (e) => e.time >= customWindowStart.value && e.time <= customWindowEnd.value,
-  )
+const markerLookup = computed(() => createTimelineMarkerLookup(dataset.value?.events ?? []))
+const visibleEvents = computed<TimelineGanttMarker[]>((previous) => {
+  if (!showEventMarkers.value) return []
+  return markerLookup.value(customWindowStart.value, customWindowEnd.value, previous)
+})
+
+watch(visibleEvents, markers => {
+  if (preview.event && !markers.some(m => m.event === preview.event)) preview.event = null
 })
 
 // All backup plan and task events across the entire simulation
@@ -577,55 +449,6 @@ function jumpToNextBackupEvent(): void {
   const next = events[selectedIndex]!
   panWindowTo(Math.max(0, next.time - windowDuration.value / 3))
   backupEventCursor.value = selectedIndex
-}
-
-// Track mouse cursor over timeline
-function handleMouseMove(e: MouseEvent): void {
-  const lane = getTimelineLane(e)
-  if (!lane) {
-    handleMouseLeave()
-    return
-  }
-  const rect = lane.getBoundingClientRect()
-  if (rect.width <= 0) {
-    handleMouseLeave()
-    return
-  }
-  const mouseX = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
-  const frac = mouseX / rect.width
-  cursorXPercent.value = frac * 100
-  cursorTime.value = customWindowStart.value + frac * windowDuration.value
-}
-
-function handleMouseLeave(): void {
-  cursorTime.value = null
-  cursorXPercent.value = null
-  hoveredInterval.value = null
-  hoveredEvent.value = null
-}
-
-function handleIntervalHover(interval: TimelineDisplayInterval, e: MouseEvent): void {
-  hoveredInterval.value = interval
-  tooltipX.value = e.clientX + 12
-  tooltipY.value = e.clientY + 12
-}
-
-function handleEventHover(event: TimelineMarkerEvent, e: MouseEvent): void {
-  hoveredEvent.value = event
-  tooltipX.value = e.clientX + 12
-  tooltipY.value = e.clientY + 12
-}
-
-function formatHour(h: number | null | undefined): string {
-  if (h === null || h === undefined || !Number.isFinite(h)) return '0.0h'
-  return h.toFixed(1) + 'h'
-}
-
-function getStatusBadgeClass(status: TimelineInterval['status'], roomType: string): string {
-  if (status === 'exhausted') return 'status-exhausted'
-  if (status === 'resting') return 'status-resting'
-  if (status === 'idle') return 'status-idle'
-  return `type-${roomType}`
 }
 </script>
 
@@ -724,10 +547,11 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
             class="window-size-slider"
             data-test="window-size-slider"
             :min="6"
-            :max="totalObservedHours"
+            :max="sliderMax"
             :step="1"
             :value="windowDuration"
-            @input="onWindowSliderInput"
+            @input="resizeWindow"
+            @change="resizeWindow"
           />
           <span class="slider-val-badge">
             {{ windowDuration >= totalObservedHours - 0.05 ? `全周期 (${totalObservedHours.toFixed(0)}h)` : `${windowDuration.toFixed(0)}h` }}
@@ -861,10 +685,10 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
           </span>
         </div>
         <div
-          ref="overviewTrackRef"
+          :ref="interaction.overviewTrackRef"
           class="overview-track"
-          :class="{ 'is-dragging': isDraggingOverview }"
-          @mousedown="handleOverviewTrackMouseDown"
+          :class="{ 'is-dragging': dragging === 'overview' }"
+          @mousedown="dragOverview($event, false)"
         >
           <!-- Day divider lines -->
           <div
@@ -879,12 +703,12 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
           <!-- Viewport highlight thumb (draggable) -->
           <div
             class="overview-window-viewport"
-            :class="{ 'is-dragging': isDraggingOverview }"
+            :class="{ 'is-dragging': dragging === 'overview' }"
             :style="{
               left: `${(customWindowStart / totalObservedHours) * 100}%`,
               width: `${((customWindowEnd - customWindowStart) / totalObservedHours) * 100}%`,
             }"
-            @mousedown.stop="handleOverviewThumbMouseDown"
+            @mousedown.stop="dragOverview($event, true)"
           >
             <span class="viewport-tag">
               T+{{ customWindowStart.toFixed(0) }}h ~ T+{{ customWindowEnd.toFixed(0) }}h
@@ -896,8 +720,8 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
       <!-- Time Window Info Bar -->
       <div v-if="isTimelineExpanded" class="time-window-info">
         <span>当前视窗：<strong>T+{{ customWindowStart.toFixed(1) }}h</strong> 至 <strong>T+{{ customWindowEnd.toFixed(1) }}h</strong>（共 {{ windowDuration.toFixed(1) }} 小时 / {{ (windowDuration / 24).toFixed(1) }} 天 · 按住鼠标左键可拖拽时间轴平移）</span>
-        <span v-if="cursorTime !== null" class="cursor-info">
-          🎯 光标定位：<strong>T+{{ cursorTime.toFixed(2) }}h</strong>（第 {{ Math.floor(cursorTime / 24) + 1 }} 天 {{ String(Math.floor(cursorTime % 24)).padStart(2, '0') }}:{{ String(Math.floor((cursorTime % 1) * 60)).padStart(2, '0') }}）
+        <span class="cursor-slot">
+          <TimelineGanttPreview part="info" :preview="preview" />
         </span>
       </div>
     </div>
@@ -914,7 +738,14 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
 
     <!-- Gantt Chart Main Area -->
     <div v-else-if="isTimelineExpanded" id="gantt-visualization" class="gantt-container" data-test="gantt-container">
-      <div class="gantt-scroll-wrapper">
+      <div
+        class="gantt-scroll-wrapper"
+        :style="{
+          '--window-start': customWindowStart,
+          '--window-end': customWindowEnd,
+          '--hour-width': (100 / windowDuration) + '%',
+        }"
+      >
         <!-- Ruler Row (Sticky Header) -->
         <div class="gantt-ruler-row">
           <div class="gantt-axis-label-col">
@@ -923,8 +754,8 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
           <div
             class="gantt-timeline-track ruler-track"
             @mousemove="handleMouseMove"
-            @mouseleave="handleMouseLeave"
-            @mousedown="handleTimelineMouseDown"
+            @mouseleave="clearPreview"
+            @mousedown="dragTimeline"
           >
             <!-- Ruler Ticks -->
             <div
@@ -939,36 +770,30 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
             </div>
 
             <!-- Visible Event Markers on Ruler -->
-            <div
-              v-for="(ev, idx) in visibleEvents"
-              :key="idx"
-              class="event-marker"
-              :style="{ left: `${getOffsetPercent(ev.time)}%`, backgroundColor: ev.color }"
-              @mouseenter="handleEventHover(ev, $event)"
-              @mouseleave="hoveredEvent = null"
-            >
-              <span class="marker-icon">{{ ev.icon }}</span>
-            </div>
+            <TimelineGanttMarkers
+              v-if="visibleEvents.length"
+              :markers="visibleEvents"
+              :revision="screen.revision"
+              :window-start="customWindowStart"
+              :window-duration="windowDuration"
+              @enter="enterEvent"
+              @leave="preview.event = null"
+            />
 
             <!-- Vertical Hairline Cursor -->
-            <div
-              v-if="cursorXPercent !== null"
-              class="scrubber-cursor"
-              :style="{ left: `${cursorXPercent}%` }"
-            >
-              <span class="scrubber-badge">T+{{ cursorTime?.toFixed(1) }}h</span>
-            </div>
+            <TimelineGanttPreview part="ruler" :preview="preview" />
           </div>
         </div>
 
         <!-- Tracks Body -->
         <div
+          :ref="interaction.tracksBodyRef"
           class="gantt-tracks-body"
-          :class="{ 'is-dragging': isDraggingTimeline }"
+          :class="{ 'is-dragging': dragging === 'timeline' }"
           @mousemove="handleMouseMove"
-          @mouseleave="handleMouseLeave"
-          @mousedown="handleTimelineMouseDown"
-          @wheel.passive="handleTimelineWheel"
+          @mouseleave="clearPreview"
+          @mousedown="dragTimeline"
+          @wheel="handleTimelineWheel"
         >
           <!-- Background Grid Lines -->
           <div class="gantt-grid-overlay">
@@ -979,11 +804,7 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
               :class="{ 'major-grid': tick.isMajorDay }"
               :style="{ left: `${tick.percent}%` }"
             />
-            <div
-              v-if="cursorXPercent !== null"
-              class="scrubber-line"
-              :style="{ left: `${cursorXPercent}%` }"
-            />
+            <TimelineGanttPreview part="grid" :preview="preview" />
           </div>
 
           <!-- FACILITY VIEW -->
@@ -1016,41 +837,7 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
                   <span v-else-if="slot.role === 'fiammetta'" class="role-badge fiammetta">互换</span>
                 </div>
 
-                <div class="track-content-lane">
-                  <div
-                    v-for="interval in visibleFacilityIntervals.get(slot.slotKey) ?? []"
-                    :key="interval.id"
-                    class="gantt-block"
-                    :class="[
-                      getStatusBadgeClass(interval.status, interval.roomType),
-                      {
-                        highlighted: highlightedOperatorId === interval.operatorId && interval.operatorId,
-                        dimmed: highlightedOperatorId && highlightedOperatorId !== interval.operatorId,
-                        'status-condensed': Boolean(interval.condensedCount),
-                      },
-                    ]"
-                    :style="{
-                      left: `${getOffsetPercent(interval.start)}%`,
-                      width: `${getWidthPercent(interval.start, interval.end)}%`,
-                    }"
-                    @mouseenter="handleIntervalHover(interval, $event)"
-                    @mouseleave="hoveredInterval = null"
-                  >
-                    <div class="block-content">
-                      <img
-                        v-if="interval.avatarUrl"
-                        :src="interval.avatarUrl"
-                        :alt="interval.operatorName"
-                        class="block-avatar"
-                        onerror="this.style.display='none'"
-                      />
-                      <span class="block-name">{{ interval.operatorName || '空置' }}</span>
-                      <span v-if="interval.duration >= 3" class="block-duration">
-                        {{ formatHour(interval.duration) }}
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                <TimelineGanttLane :screen="screen" :intervals="slot.intervals" />
               </div>
             </div>
           </template>
@@ -1078,101 +865,14 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
                 </div>
               </div>
 
-              <div class="track-content-lane">
-                <div
-                  v-for="interval in visibleOperatorIntervals.get(op.operatorId) ?? []"
-                  :key="interval.id"
-                  class="gantt-block"
-                  :class="[
-                    getStatusBadgeClass(interval.status, interval.roomType),
-                    {
-                        highlighted: highlightedOperatorId === interval.operatorId && interval.operatorId,
-                        dimmed: highlightedOperatorId && highlightedOperatorId !== interval.operatorId,
-                        'status-condensed': Boolean(interval.condensedCount),
-                    },
-                  ]"
-                  :style="{
-                    left: `${getOffsetPercent(interval.start)}%`,
-                    width: `${getWidthPercent(interval.start, interval.end)}%`,
-                  }"
-                  @mouseenter="handleIntervalHover(interval, $event)"
-                  @mouseleave="hoveredInterval = null"
-                >
-                  <div class="block-content">
-                    <span class="block-status-icon">
-                      {{ interval.status === 'working' ? '💼' : interval.status === 'resting' ? '🛏️' : interval.status === 'exhausted' ? '⚠️' : '💤' }}
-                    </span>
-                    <span class="block-name">{{ interval.condensedCount ? interval.operatorName : interval.roomName }}</span>
-                    <span v-if="interval.duration >= 3" class="block-duration">
-                      {{ formatHour(interval.duration) }}
-                    </span>
-                  </div>
-                </div>
-              </div>
+              <TimelineGanttLane :screen="screen" :intervals="op.intervals" operator />
             </div>
           </template>
         </div>
       </div>
     </div>
 
-    <!-- Floating Inspector Tooltip -->
-    <div
-      v-if="isTimelineExpanded && hoveredInterval"
-      class="gantt-tooltip"
-      :style="{ left: `${tooltipX}px`, top: `${tooltipY}px` }"
-    >
-      <div class="tooltip-header">
-        <img
-          v-if="hoveredInterval.avatarUrl"
-          :src="hoveredInterval.avatarUrl"
-          :alt="hoveredInterval.operatorName"
-          class="tooltip-avatar"
-        />
-        <div class="tooltip-title-box">
-          <span class="tooltip-title">{{ hoveredInterval.operatorName || '空置槽位' }}</span>
-          <span class="tooltip-subtitle">{{ hoveredInterval.roomName }} · 槽位 {{ hoveredInterval.slotIndex + 1 }}</span>
-        </div>
-        <span class="tooltip-status-tag" :class="hoveredInterval.status">
-          {{ hoveredInterval.condensedCount ? `${hoveredInterval.condensedCount} 段合并显示` : hoveredInterval.status === 'working' ? '在岗作业' : hoveredInterval.status === 'resting' ? '宿舍恢复' : hoveredInterval.status === 'exhausted' ? '疲劳工作' : '待机闲置' }}
-        </span>
-      </div>
-      <div class="tooltip-body">
-        <div class="tooltip-row">
-          <span class="row-label">时间区间：</span>
-          <span class="row-val">T+{{ hoveredInterval.start.toFixed(2) }}h ~ T+{{ hoveredInterval.end.toFixed(2) }}h</span>
-        </div>
-        <div class="tooltip-row">
-          <span class="row-label">持续时长：</span>
-          <span class="row-val highlight">{{ hoveredInterval.duration.toFixed(2) }} 小时</span>
-        </div>
-        <div v-if="hoveredInterval.startMorale !== undefined" class="tooltip-row">
-          <span class="row-label">心情演化：</span>
-          <span class="row-val">
-            {{ hoveredInterval.startMorale.toFixed(1) }} → {{ hoveredInterval.endMorale?.toFixed(1) }} / 24
-          </span>
-        </div>
-        <div v-if="hoveredInterval.efficiencyPercent !== undefined" class="tooltip-row">
-          <span class="row-label">设施效率：</span>
-          <span class="row-val eff-val">+{{ hoveredInterval.efficiencyPercent.toFixed(1) }}%</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- Event Tooltip -->
-    <div
-      v-if="isTimelineExpanded && hoveredEvent"
-      class="gantt-tooltip event-tooltip"
-      :style="{ left: `${tooltipX}px`, top: `${tooltipY}px` }"
-    >
-      <div class="tooltip-header">
-        <span class="event-icon">{{ hoveredEvent.icon }}</span>
-        <span class="tooltip-title">{{ hoveredEvent.label }}</span>
-        <span class="tooltip-time">T+{{ hoveredEvent.time.toFixed(2) }}h</span>
-      </div>
-      <div class="tooltip-body">
-        <p class="event-desc">{{ hoveredEvent.description }}</p>
-      </div>
-    </div>
+    <TimelineGanttPreview v-if="isTimelineExpanded" part="tooltip" :preview="preview" />
 
     <!-- Export Modal for Facility Swimlane Gantt (Full Sampling Phase) -->
     <div
@@ -1376,32 +1076,11 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
                       <span v-else-if="slot.role === 'fiammetta'" class="role-badge fiammetta">互换</span>
                     </div>
 
-                    <div class="track-content-lane" :style="{ width: `${exportTrackWidthPx}px` }">
-                      <div
-                        v-for="interval in exportFacilityIntervals.get(slot.slotKey) ?? []"
-                        :key="interval.id"
-                        class="gantt-block"
-                        :class="[getStatusBadgeClass(interval.status, interval.roomType), { 'status-condensed': Boolean(interval.condensedCount) }]"
-                        :style="{
-                          left: `${getExportOffsetPercent(interval.start)}%`,
-                          width: `${getExportWidthPercent(interval.start, interval.end)}%`,
-                        }"
-                      >
-                        <div class="block-content">
-                          <img
-                            v-if="interval.avatarUrl"
-                            :src="interval.avatarUrl"
-                            :alt="interval.operatorName"
-                            class="block-avatar"
-                            onerror="this.style.display='none'"
-                          />
-                          <span class="block-name">{{ interval.operatorName || '空置' }}</span>
-                          <span v-if="interval.duration >= 0.8" class="block-duration">
-                            {{ formatHour(interval.duration) }}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
+                    <TimelineGanttLane
+                      :intervals="exportFacilityIntervals.get(slot.slotKey) ?? []"
+                      :export-axis="exportAxis"
+                      :style="{ width: exportTrackWidthPx + 'px' }"
+                    />
                   </div>
                 </div>
               </div>
@@ -1863,12 +1542,17 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
   border-top: 1px solid rgba(255, 255, 255, 0.05);
 }
 
-.time-window-info strong {
-  color: #e9f2f4;
+/* Reserve a wrapped line even when the crosshair is hidden. Otherwise the
+   first hover moves the entire timeline out from under the pointer. */
+.cursor-slot {
+  width: min(100%, 270px);
+  line-height: 16px;
+  height: 16px;
+  font-variant-numeric: tabular-nums;
 }
 
-.cursor-info strong {
-  color: #42d6c7;
+.time-window-info strong {
+  color: #e9f2f4;
 }
 
 /* Empty State */
@@ -1939,6 +1623,7 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
 
 /* Ruler Row */
 .gantt-ruler-row {
+  will-change: transform;
   display: flex;
   height: 38px;
   background: #10151c;
@@ -1976,6 +1661,7 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
 
 .ruler-track {
   height: 100%;
+  content-visibility: auto;
 }
 
 .ruler-tick {
@@ -2013,49 +1699,6 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
   font-weight: 600;
 }
 
-/* Event marker on ruler */
-.event-marker {
-  position: absolute;
-  top: 4px;
-  transform: translateX(-50%);
-  padding: 2px 5px;
-  border-radius: 10px;
-  font-size: 10px;
-  cursor: pointer;
-  z-index: 5;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-}
-
-.marker-icon {
-  font-size: 10px;
-}
-
-/* Scrubber / Crosshair */
-.scrubber-cursor {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: #42d6c7;
-  pointer-events: none;
-  z-index: 20;
-}
-
-.scrubber-badge {
-  position: absolute;
-  top: 2px;
-  left: 3px;
-  background: #42d6c7;
-  color: #0b1e1b;
-  font-size: 9px;
-  font-weight: 700;
-  padding: 1px 4px;
-  border-radius: 2px;
-  white-space: nowrap;
-}
-
 /* Tracks Body */
 .gantt-tracks-body {
   position: relative;
@@ -2084,15 +1727,6 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
   background: rgba(66, 214, 199, 0.08);
 }
 
-.scrubber-line {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: rgba(66, 214, 199, 0.6);
-  box-shadow: 0 0 6px rgba(66, 214, 199, 0.4);
-}
-
 /* Facility Group */
 .facility-group {
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
@@ -2113,6 +1747,29 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
   align-items: center;
   gap: 8px;
   border-right: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.gantt-tracks-body .group-title-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: 'name efficiency' 'tag efficiency';
+  gap: 1px 6px;
+  padding: 0 10px;
+  line-height: 1.1;
+}
+
+.gantt-tracks-body .facility-name {
+  grid-area: name;
+  white-space: nowrap;
+}
+
+.gantt-tracks-body .facility-tag {
+  grid-area: tag;
+  justify-self: start;
+}
+
+.gantt-tracks-body .facility-eff {
+  grid-area: efficiency;
 }
 
 .facility-tag {
@@ -2213,224 +1870,6 @@ function getStatusBadgeClass(status: TimelineInterval['status'], roomType: strin
 .op-duty-badge {
   font-size: 9px;
   color: #8da5ac;
-}
-
-.track-content-lane {
-  position: relative;
-  flex: 1;
-  height: 100%;
-  overflow: hidden;
-  z-index: 3;
-}
-
-/* Gantt Block */
-.gantt-block {
-  position: absolute;
-  top: 4px;
-  bottom: 4px;
-  border-radius: 3px;
-  padding: 0 6px;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  transition: transform 0.1s, opacity 0.2s, box-shadow 0.2s;
-  box-sizing: border-box;
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-}
-
-.gantt-block:hover {
-  transform: translateY(-1px);
-  z-index: 10;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
-}
-
-.gantt-block.highlighted {
-  border-color: #fff !important;
-  box-shadow: 0 0 10px rgba(66, 214, 199, 0.7);
-  z-index: 12;
-}
-
-.gantt-block.dimmed {
-  opacity: 0.35;
-}
-
-.block-content {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  overflow: hidden;
-}
-
-.block-avatar {
-  width: 16px;
-  height: 16px;
-  border-radius: 2px;
-  object-fit: cover;
-}
-
-.block-name {
-  font-size: 11px;
-  font-weight: 500;
-  color: #ffffff;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.block-duration {
-  font-size: 9px;
-  opacity: 0.8;
-  margin-left: 4px;
-}
-
-.block-status-icon {
-  font-size: 10px;
-}
-
-/* Category Color Coding */
-.type-manufacture {
-  background: linear-gradient(90deg, #064e3b, #047857);
-  border-color: #10b981;
-}
-
-.type-trading {
-  background: linear-gradient(90deg, #78350f, #b45309);
-  border-color: #f59e0b;
-}
-
-.type-power {
-  background: linear-gradient(90deg, #0c4a6e, #0369a1);
-  border-color: #0ea5e9;
-}
-
-.type-central {
-  background: linear-gradient(90deg, #4c1d95, #6d28d9);
-  border-color: #8b5cf6;
-}
-
-.status-resting {
-  background: linear-gradient(90deg, #312e81, #4338ca);
-  border-color: #6366f1;
-}
-
-.status-exhausted {
-  background: repeating-linear-gradient(45deg, #7f1d1d, #7f1d1d 8px, #991b1b 8px, #991b1b 16px);
-  border-color: #ef4444;
-}
-
-.status-idle {
-  background: #1e293b;
-  border-color: #475569;
-  border-style: dashed;
-}
-
-.gantt-block.status-condensed {
-  background: repeating-linear-gradient(45deg, #334155, #334155 5px, #64748b 5px, #64748b 10px);
-  border-color: #cbd5e1;
-}
-
-/* Floating Tooltip */
-.gantt-tooltip {
-  position: fixed;
-  z-index: 1000;
-  background: #1a222c;
-  border: 1px solid rgba(66, 214, 199, 0.5);
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
-  border-radius: 4px;
-  padding: 10px 12px;
-  pointer-events: none;
-  font-size: 11px;
-  color: #e9f2f4;
-  min-width: 200px;
-  max-width: 280px;
-}
-
-.tooltip-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.tooltip-avatar {
-  width: 28px;
-  height: 28px;
-  border-radius: 3px;
-  object-fit: cover;
-}
-
-.tooltip-title-box {
-  display: flex;
-  flex-direction: column;
-}
-
-.tooltip-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: #fff;
-}
-
-.tooltip-subtitle {
-  font-size: 10px;
-  color: #8da5ac;
-}
-
-.tooltip-status-tag {
-  margin-left: auto;
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 2px;
-  font-weight: 600;
-}
-
-.tooltip-status-tag.working { background: rgba(16, 185, 129, 0.2); color: #34d399; }
-.tooltip-status-tag.resting { background: rgba(99, 102, 241, 0.2); color: #818cf8; }
-.tooltip-status-tag.exhausted { background: rgba(239, 68, 68, 0.2); color: #f87171; }
-.tooltip-status-tag.idle { background: rgba(255, 255, 255, 0.1); color: #94a3b8; }
-
-.tooltip-body {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.tooltip-row {
-  display: flex;
-  justify-content: space-between;
-}
-
-.row-label {
-  color: #8da5ac;
-}
-
-.row-val {
-  color: #e9f2f4;
-  font-family: Consolas, monospace;
-}
-
-.row-val.highlight {
-  color: #f0bd5b;
-  font-weight: 600;
-}
-
-.row-val.eff-val {
-  color: #42d6c7;
-  font-weight: 600;
-}
-
-.event-tooltip .event-desc {
-  margin: 0;
-  line-height: 1.5;
-  color: #cbd5e1;
-}
-
-.tooltip-time {
-  margin-left: auto;
-  color: #f0bd5b;
-  font-family: Consolas, monospace;
 }
 
 .backup-events-pill {

@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { toPng } from 'html-to-image'
-import { nextTick } from 'vue'
+import { markRaw, nextTick } from 'vue'
 import ScheduleTimelineGantt from './ScheduleTimelineGantt.vue'
 import type { ScheduleSimulationReport } from '../../simulator/scheduleSimulation'
 import { buildTimelineData } from '../../workbench/timeline/timelineModel'
@@ -143,7 +143,16 @@ function createLongReport(backupEventTimes: number[] = [80, 160]): ScheduleSimul
   return report
 }
 
+function fakeAnimationFrames() {
+  vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] })
+  return async () => {
+    vi.advanceTimersToNextFrame()
+    await nextTick()
+  }
+}
+
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -520,6 +529,7 @@ describe('ScheduleTimelineGantt.vue', () => {
   })
 
   it.each(['facility', 'operator'] as const)('aligns the %s lane cursor with the ruler and excludes the label column', async mode => {
+    const frame = fakeAnimationFrames()
     const wrapper = mount(ScheduleTimelineGantt, {
       props: { report: createLongReport(), initialWindowHours: 24 },
     })
@@ -533,9 +543,11 @@ describe('ScheduleTimelineGantt.vue', () => {
       vi.spyOn(ruler.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(290, 0, 710, 38))
       for (const [clientX, time] of [[290, '0.00'], [645, '12.00'], [1000, '24.00']] as const) {
         await lane.trigger('mousemove', { clientX })
+        await frame()
         expect(wrapper.get('.cursor-info').text()).toContain(`T+${time}h`)
         const laneCursor = wrapper.get('.scrubber-line').attributes('style')
         await ruler.trigger('mousemove', { clientX })
+        await frame()
         expect(wrapper.get('.cursor-info').text()).toContain(`T+${time}h`)
         expect(wrapper.get('.scrubber-line').attributes('style')).toBe(laneCursor)
       }
@@ -548,6 +560,7 @@ describe('ScheduleTimelineGantt.vue', () => {
   })
 
   it('uses the scrolled lane rectangle and current zoom window for cursor time', async () => {
+    const frame = fakeAnimationFrames()
     const wrapper = mount(ScheduleTimelineGantt, {
       props: { report: createLongReport(), initialWindowHours: 24 },
     })
@@ -558,6 +571,7 @@ describe('ScheduleTimelineGantt.vue', () => {
       await wrapper.get('[data-test="window-size-slider"]').setValue('6')
       await wrapper.get('[data-test="nav-next-window"]').trigger('click')
       await lane.trigger('mousemove', { clientX: 285 })
+      await frame()
       expect(wrapper.get('.cursor-info').text()).toContain('T+9.00h')
       expect(wrapper.get('.scrubber-line').attributes('style')).toContain('left: 50%')
     } finally {
@@ -566,6 +580,7 @@ describe('ScheduleTimelineGantt.vue', () => {
   })
 
   it('pans by the real lane width when dragging a zoomed timeline', async () => {
+    const frame = fakeAnimationFrames()
     const wrapper = mount(ScheduleTimelineGantt, {
       props: { report: createLongReport(), initialWindowHours: 24 },
     })
@@ -577,10 +592,301 @@ describe('ScheduleTimelineGantt.vue', () => {
       await wrapper.get('[data-test="nav-next-window"]').trigger('click')
       await lane.trigger('mousedown', { button: 0, clientX: 645 })
       window.dispatchEvent(new MouseEvent('mousemove', { clientX: 290 }))
-      await nextTick()
+      await frame()
       expect(wrapper.get('.time-window-info').text()).toContain('T+36.0h 至 T+60.0h')
     } finally {
       window.dispatchEvent(new MouseEvent('mouseup'))
+      wrapper.unmount()
+    }
+  })
+
+  it('coalesces pointer moves without redrawing blocks or resurrecting a departed cursor', async () => {
+    const frame = fakeAnimationFrames()
+    const report = createSampleReport()
+    const timelineData = buildTimelineData(report)
+    const interval = timelineData.facilityTracks[0]!.slots[0]!.intervals[0]!
+    const label = interval.operatorName
+    const readLabel = vi.fn(() => label)
+    Object.defineProperty(interval, 'operatorName', { get: readLabel })
+    const wrapper = mount(ScheduleTimelineGantt, { props: { report, timelineData } })
+    try {
+      const lane = wrapper.get('.track-content-lane')
+      const measure = vi.spyOn(lane.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 0, 480, 34))
+      const block = lane.get('.gantt-block')
+      await block.trigger('mouseenter', { clientX: 120, clientY: 30 })
+      expect(wrapper.get('.gantt-tooltip').text()).toContain(label)
+      expect(wrapper.findAll('.gantt-block.highlighted')).toHaveLength(2)
+      readLabel.mockClear()
+      for (const clientX of [140, 170, 220]) await block.trigger('mousemove', { clientX })
+      await frame()
+      expect(measure).toHaveBeenCalledTimes(1)
+      expect(wrapper.get('.cursor-info').text()).toContain('T+12.00h')
+      expect(readLabel).not.toHaveBeenCalled()
+      await block.trigger('mousemove', { clientX: 230 })
+      await wrapper.get('.gantt-tracks-body').trigger('mouseleave')
+      await frame()
+      expect(wrapper.find('.cursor-info').exists()).toBe(false)
+      expect(wrapper.find('.highlighted').exists()).toBe(false)
+      expect(wrapper.find('.gantt-tooltip').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('updates the overview live and flushes release coordinates before the next frame', async () => {
+    const frame = fakeAnimationFrames()
+    const wrapper = mount(ScheduleTimelineGantt, {
+      props: { report: createLongReport(), initialWindowHours: 24 },
+    })
+    try {
+      const track = wrapper.get('.overview-track')
+      vi.spyOn(track.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 0, 672, 20))
+      await wrapper.get('.overview-window-viewport').trigger('mousedown', { clientX: 120 })
+      for (const clientX of [150, 170, 210]) window.dispatchEvent(new MouseEvent('mousemove', { clientX }))
+      await frame()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+45.0h 至 T+69.0h')
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 240 }))
+      window.dispatchEvent(new MouseEvent('mouseup', { clientX: 270 }))
+      await nextTick()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+75.0h 至 T+99.0h')
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 320 }))
+      await frame()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+75.0h 至 T+99.0h')
+      expect(track.classes()).not.toContain('is-dragging')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps the visible block when panning inside it and uses an independent export axis', async () => {
+    const report = createSampleReport()
+    const timelineData = markRaw(buildTimelineData(report))
+    const interval = timelineData.facilityTracks[0]!.slots[0]!.intervals[0]!
+    const readLabel = vi.fn(() => '德克萨斯')
+    Object.defineProperty(interval, 'operatorName', { get: readLabel })
+    const wrapper = mount(ScheduleTimelineGantt, { props: { report, timelineData } })
+    try {
+      await wrapper.get('[data-test="window-size-slider"]').setValue('6')
+      const block = wrapper.get<HTMLElement>('.gantt-block').element
+      readLabel.mockClear()
+      await wrapper.get('[data-test="nav-step-forward"]').trigger('click')
+      expect(wrapper.get('.gantt-block').element).toBe(block)
+      expect(readLabel).not.toHaveBeenCalled()
+      const axis = wrapper.get<HTMLElement>('.gantt-scroll-wrapper').element.style
+      expect(axis.getPropertyValue('--window-start')).toBe('3')
+      expect(axis.getPropertyValue('--window-end')).toBe('9')
+      expect(block.style.getPropertyValue('--block-start')).toBe('0')
+      expect(block.style.getPropertyValue('--block-end')).toBe('24')
+      await wrapper.get('[data-test="export-gantt-btn"]').trigger('click')
+      const exported = wrapper.get<HTMLElement>('.export-tracks-body .gantt-block').element
+      expect(exported.style.left).toBe('0%')
+      expect(exported.style.width).toBe('50%')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps simultaneous markers and their tooltips attached to the same events while panning', async () => {
+    const wrapper = mount(ScheduleTimelineGantt, {
+      props: { report: createLongReport([1, 20, 20, 25]), initialWindowHours: 24 },
+    })
+    try {
+      const initial = wrapper.findAll('.event-marker')
+      expect(initial).toHaveLength(3)
+      await wrapper.get('[data-test="nav-step-forward"]').trigger('click')
+      const moved = wrapper.findAll('.event-marker')
+      expect(moved).toHaveLength(3)
+      expect(moved[0]!.element).toBe(initial[1]!.element)
+      expect(moved[1]!.element).toBe(initial[2]!.element)
+      await moved[1]!.trigger('mouseenter', { clientX: 145, clientY: 30 })
+      expect(wrapper.get('.event-tooltip').text()).toContain('副表3')
+      expect(wrapper.get('.event-tooltip').text()).toContain('T+20.00h')
+      await moved[1]!.trigger('mouseleave')
+      expect(wrapper.find('.event-tooltip').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('includes the last hour when the simulated end is just below an integer', async () => {
+    const report = createLongReport([335.5])
+    report.observedHours = 335.9999999626769
+    const wrapper = mount(ScheduleTimelineGantt, { props: { report, initialWindowHours: 24 } })
+    try {
+      const slider = wrapper.get<HTMLInputElement>('[data-test="window-size-slider"]')
+      expect(slider.attributes('max')).toBe('336')
+      await slider.setValue('336')
+      expect(wrapper.get('.time-window-info').text()).toContain('T+336.0h')
+      expect(wrapper.find('.event-marker').exists()).toBe(true)
+      expect(report.observedHours).toBe(335.9999999626769)
+      await wrapper.setProps({ report: { ...report, observedHours: 17.75 } })
+      expect(slider.attributes('max')).toBe('17.75')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('clears an event tooltip after keyboard navigation removes its marker', async () => {
+    const wrapper = mount(ScheduleTimelineGantt, {
+      props: { report: createLongReport([6, 42]), initialWindowHours: 24 },
+    })
+    try {
+      await wrapper.get('.event-marker').trigger('mouseenter')
+      expect(wrapper.get('.event-tooltip').text()).toContain('T+6.00h')
+      await wrapper.get('[data-test="nav-next-window"]').trigger('click')
+      expect(wrapper.find('.event-tooltip').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('lets horizontal scrolling continue outside the time range at the end', async () => {
+    const wrapper = mount(ScheduleTimelineGantt, { props: { report: createSampleReport() } })
+    try {
+      const tracks = wrapper.get('.gantt-tracks-body').element
+      const scroll = () => tracks.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaX: 200 }))
+      expect(scroll()).toBe(true)
+      await wrapper.get('[data-test="window-size-slider"]').setValue('24')
+      expect(scroll()).toBe(false)
+      await nextTick()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+12.0h 至 T+36.0h')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('coalesces duration input, clamps the right edge and commits the final slider value', async () => {
+    const frame = fakeAnimationFrames()
+    const report = createLongReport()
+    report.observedHours = report.elapsedHours = report.assumptions.sampleHours = 1440
+    const wrapper = mount(ScheduleTimelineGantt, { props: { report, initialWindowHours: 24 } })
+    try {
+      const slider = wrapper.get<HTMLInputElement>('[data-test="window-size-slider"]')
+      await wrapper.get('[data-test="nav-jump-end"]').trigger('click')
+      for (const value of ['48', '72', '168']) {
+        slider.element.value = value
+        await slider.trigger('input')
+      }
+      expect(wrapper.get('.time-window-info').text()).toContain('T+1416.0h 至 T+1440.0h')
+      await frame()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+1272.0h 至 T+1440.0h')
+      slider.element.value = '300'
+      await slider.trigger('input')
+      slider.element.value = '1440'
+      await slider.trigger('change')
+      expect(wrapper.get('.time-window-info').text()).toContain('T+0.0h 至 T+1440.0h')
+      await frame()
+      expect(wrapper.find('.overview-track').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('stops active drags on blur, report replacement and unmount', async () => {
+    const frame = fakeAnimationFrames()
+    const wrapper = mount(ScheduleTimelineGantt, {
+      props: { report: createLongReport(), initialWindowHours: 24 },
+    })
+    const track = wrapper.get('.overview-track')
+    vi.spyOn(track.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 0, 672, 20))
+    const move = () => window.dispatchEvent(new MouseEvent('mousemove', { clientX: 500 }))
+    try {
+      await track.trigger('mousedown', { clientX: 400 })
+      expect(wrapper.get('.time-window-info').text()).toContain('T+138.0h 至 T+162.0h')
+      move()
+      window.dispatchEvent(new Event('blur'))
+      await nextTick()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+188.0h 至 T+212.0h')
+      expect(track.classes()).not.toContain('is-dragging')
+      await track.trigger('mousedown', { clientX: 200 })
+      move()
+      await wrapper.setProps({ report: createSampleReport() })
+      await frame()
+      expect(wrapper.get('.time-window-info').text()).toContain('T+0.0h 至 T+24.0h')
+      expect(track.classes()).not.toContain('is-dragging')
+      await track.trigger('mousedown', { clientX: 200 })
+      move()
+      expect(vi.getTimerCount()).toBe(1)
+    } finally {
+      wrapper.unmount()
+    }
+    expect(vi.getTimerCount()).toBe(0)
+    move()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('mounts viewport rows on demand, clears hidden hovers, and keeps every export row', async () => {
+    type Entry = { target: Element; isIntersecting: boolean }
+    let update!: (entries: Entry[]) => void
+    const observed = new Set<Element>()
+    const disconnect = vi.fn()
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof update) { update = callback }
+      observe(el: Element) { observed.add(el) }
+      unobserve(el: Element) { observed.delete(el) }
+      disconnect = disconnect
+    })
+    const report = createSampleReport()
+    const timelineData = markRaw(buildTimelineData(report))
+    const first = timelineData.facilityTracks[0]!.slots[0]!.intervals[0]!
+    const readBadge = vi.fn(() => 'manufacture')
+    Object.defineProperty(first, 'roomType', { get: readBadge })
+    const wrapper = mount(ScheduleTimelineGantt, { props: { report, timelineData } })
+    try {
+      const lanes = wrapper.findAll('.track-content-lane')
+      const target = lanes[0]!.element
+      expect(observed.size).toBe(lanes.length)
+      expect(wrapper.find('.gantt-block').exists()).toBe(false)
+      update([{ target, isIntersecting: true }])
+      await nextTick()
+      expect(lanes[0]!.findAll('.gantt-block')).toHaveLength(2)
+      expect(lanes[1]!.find('.gantt-block').exists()).toBe(false)
+      readBadge.mockClear()
+      await lanes[0]!.get('.gantt-block').trigger('mouseenter')
+      expect(wrapper.find('.gantt-tooltip').exists()).toBe(true)
+      expect(wrapper.find('.highlighted').exists()).toBe(true)
+      expect(readBadge).not.toHaveBeenCalled()
+      update([{ target, isIntersecting: false }])
+      await nextTick()
+      expect(wrapper.find('.gantt-tooltip').exists()).toBe(false)
+      expect(lanes[0]!.find('.gantt-block').exists()).toBe(false)
+      await wrapper.get('[data-test="window-size-slider"]').setValue('24')
+      await wrapper.get('[data-test="nav-next-window"]').trigger('click')
+      expect(readBadge).not.toHaveBeenCalled()
+      update([{ target, isIntersecting: true }])
+      await nextTick()
+      expect(lanes[0]!.findAll('.gantt-block')).toHaveLength(1)
+      const replacement = timelineData.facilityTracks[0]!.slots[0]!.intervals[1]!
+      expect(lanes[0]!.get('.block-name').text()).toBe(replacement.operatorName)
+      await wrapper.get('[data-test="export-gantt-btn"]').trigger('click')
+      const exported = wrapper.findAll('.export-tracks-body .track-content-lane')
+      expect(exported).toHaveLength(lanes.length)
+      expect(exported.every(lane => lane.find('.gantt-block').exists())).toBe(true)
+      expect(observed.size).toBe(lanes.length)
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+    expect(observed.size).toBe(0)
+    expect(disconnect).toHaveBeenCalledOnce()
+  })
+
+  it.each([[0, 24, 24, 48], [24, 0, 48, 24]])('includes both ends in marker windows starting with %d', async (...times) => {
+    const wrapper = mount(ScheduleTimelineGantt, {
+      props: { report: createLongReport(times), initialWindowHours: 24 },
+    })
+    try {
+      expect(wrapper.findAll('.event-marker')).toHaveLength(3)
+      await wrapper.get('[data-test="nav-next-window"]').trigger('click')
+      const markers = wrapper.findAll('.event-marker')
+      expect(markers).toHaveLength(3)
+      const expected = times.map((time, i) => ({ time, i })).filter(({ time }) => time >= 24)
+      for (const [index, marker] of markers.entries()) {
+        await marker.trigger('mouseenter')
+        expect(wrapper.get('.event-tooltip').text()).toContain('副表' + (expected[index]!.i + 1))
+        await marker.trigger('mouseleave')
+      }
+    } finally {
       wrapper.unmount()
     }
   })
