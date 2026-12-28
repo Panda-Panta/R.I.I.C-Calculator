@@ -163,14 +163,21 @@ function restoreColumns(next: Record<string, number>, keys: string[], values: Fl
   }
 }
 
-/** Recreate independent snapshots, including -0, NaN and all time boundaries. */
-export function appendSegmentRun(rows: unknown[], next: number, run: SegmentRun): void {
+/** Check the complete block before acknowledging it, even for on-demand reports. */
+export function validateSegmentRun(length: number, next: number, run: SegmentRun) {
   const { index, count, values, first } = run
   const keys = layout(first)
   if (!keys || index !== next || !Number.isSafeInteger(count) || count < 2 || count > maxRows
-    || index + count > rows.length || !(values instanceof ArrayBuffer)
+    || index + count > length || !(values instanceof ArrayBuffer)
     || values.byteLength !== (count - 1) * keys.width * Float64Array.BYTES_PER_ELEMENT) throw badRun()
   if (!validChanges(run.work, count) || !validChanges(run.beds, count)) throw badRun()
+  return keys
+}
+
+/** Recreate independent snapshots, including -0, NaN and all time boundaries. */
+export function appendSegmentRun(rows: unknown[], next: number, run: SegmentRun): void {
+  const keys = validateSegmentRun(rows.length, next, run)
+  const { index, count, values, first } = run
   let work = first.occupants, beds = first.bedOccupants
   let morale = first.morale, efficiencyPercent = first.efficiencyPercent
   const numbers = new Float64Array(values)

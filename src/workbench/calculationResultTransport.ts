@@ -1,6 +1,6 @@
 import type { ScheduleSegment } from '../simulator/scheduleSimulation'
 import type { WorkerSegmentRecorder } from './workerSegmentRecorder'
-import { appendSegmentRun, packSegmentRun, type SegmentRun } from './segmentRun'
+import { appendSegmentRun, packSegmentRun, validateSegmentRun, type SegmentRun } from './segmentRun'
 import type { CalculationBridgeResult } from './calculationBridge'
 import type { TimelineDataset } from './timeline/timelineModel'
 
@@ -263,17 +263,40 @@ export function createCalculationResultSender(
   return { acknowledge, sendResult }
 }
 
-type ContainerFrame = { kind: 'container'; key: string | null; value: Record<string, unknown> | unknown[]; expected: number; received: number }
+type ContainerFrame = { kind: 'container'; key: string | null; value: Record<string, unknown> | unknown[]; expected: number; received: number; runs?: SegmentRun[] }
 type TextFrame = { kind: 'text'; key: string | null; expected: number; received: number; parts: string[] }
 
-/** Assemble into the final data tree, retaining no second report or complete JSON string. */
-export function createCalculationResultReceiver() {
+function expandRows(rows: unknown[], runs: SegmentRun[]) {
+  for (const run of runs) appendSegmentRun(rows, run.index, run)
+  runs.length = 0
+}
+
+// Keep only the received blocks and the array. No worker or receiver state is
+// needed if the user exports a previous report after another calculation.
+function deferRows(report: object, rows: unknown[], runs: SegmentRun[]) {
+  function publish(value: unknown) {
+    Object.defineProperty(report, 'segments', { value, enumerable: true, writable: true, configurable: true })
+  }
+  Object.defineProperty(report, 'segments', {
+    enumerable: true, configurable: true,
+    get() {
+      expandRows(rows, runs)
+      if (Object.getOwnPropertyDescriptor(report, 'segments')?.configurable) publish(rows)
+      return rows
+    },
+    set: publish,
+  })
+}
+
+/** Only opt in for privately owned, structured-cloned worker messages. */
+export function createCalculationResultReceiver({ deferSegments = false } = {}) {
   let state: 'idle' | 'receiving' | 'complete' | 'failed' = 'idle'
   let maxChunkBytes = CALCULATION_RESULT_CHUNK_BYTES
   let chunks = 0
   let recordCount = 0
   let root: unknown
   let hasRoot = false
+  let deferred: { report: object; rows: unknown[]; runs: SegmentRun[] } | undefined
   const stack: (ContainerFrame | TextFrame)[] = []
   function assign(key: string | null, value: unknown): void {
     const parent = stack[stack.length - 1]
@@ -291,6 +314,12 @@ export function createCalculationResultReceiver() {
       parent.value[parent.received++] = value
       return
     }
+    // An out-of-order key can overlap a packed range. Restore the pending
+    // indices before the ordinary own-property check, including for 'open'.
+    if (parent.runs && Array.isArray(parent.value)) {
+      expandRows(parent.value, parent.runs)
+      delete parent.runs
+    }
     if (own(parent.value, key)) throw failure('报告字段重复或层级错误')
     if (Array.isArray(parent.value) && /^(0|[1-9]\d*)$/.test(key) && Number(key) >= parent.value.length) throw failure('报告数组索引越界')
     // defineProperty preserves __proto__/constructor keys without invoking setters.
@@ -302,7 +331,14 @@ export function createCalculationResultReceiver() {
     else if (record.kind === 'segment-run') {
       const frame = stack[stack.length - 1]
       if (frame?.kind !== 'container' || frame.key !== 'segments' || !Array.isArray(frame.value) || frame.expected !== frame.value.length) throw failure('时间段分块层级无效')
-      appendSegmentRun(frame.value, frame.received, record)
+      if (frame.runs || (deferSegments && frame.received === 0 && stack.length === 4
+        && stack[1]?.key === 'result' && stack[2]?.key === 'simulationReport')) {
+        validateSegmentRun(frame.value.length, frame.received, record)
+        frame.runs ??= []
+        frame.runs.push(record)
+      } else {
+        appendSegmentRun(frame.value, frame.received, record)
+      }
       frame.received += record.count
     } else if (record.kind === 'open') {
       if (stack.length >= MAX_DEPTH || !Number.isSafeInteger(record.entries) || record.entries < 0) throw failure('报告容器计数无效')
@@ -323,6 +359,11 @@ export function createCalculationResultReceiver() {
       const frame = stack.pop()
       if (!frame || frame.received !== frame.expected) throw failure('报告容器或文本尚未完整')
       if (frame.kind === 'text') assign(frame.key, frame.parts.join(''))
+      else if (frame.runs && Array.isArray(frame.value)) {
+        const parent = stack[stack.length - 1]
+        if (parent?.kind !== 'container') throw failure('时间段分块层级无效')
+        deferred = { report: parent.value, rows: frame.value, runs: frame.runs }
+      }
     } else throw failure('报告记录类型无效')
   }
   function payload(value: unknown): CalculationResultPayload {
@@ -361,12 +402,17 @@ export function createCalculationResultReceiver() {
       }
       if (message.type !== 'result-end' || message.chunks !== chunks || message.records !== recordCount || !hasRoot || stack.length) throw failure('报告被截断或完成计数不一致')
       const complete = payload(root)
+      if (deferred) {
+        deferRows(deferred.report, deferred.rows, deferred.runs)
+        deferred = undefined
+      }
       root = undefined
       state = 'complete'
       return { complete }
     } catch (error) {
       state = 'failed'
       root = undefined
+      deferred = undefined
       stack.length = 0
       throw error
     }

@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest'
+import { serializeReportJson } from './reportExport'
 import { CALCULATION_RESULT_CHUNK_BYTES, createCalculationResultReceiver, createCalculationResultSender, type CalculationResultMessage, type CalculationResultPayload } from './calculationResultTransport'
 
 function report(extra: Record<string, unknown> = {}): CalculationResultPayload {
@@ -269,11 +270,11 @@ it('preserves holes and noncanonical segment fields with the ordinary transport'
 })
 
 it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed'] as const)('rejects a corrupted segment %s before acknowledging it', async kind => {
-  const receiver = createCalculationResultReceiver()
+  const receivers = [createCalculationResultReceiver(), createCalculationResultReceiver({ deferSegments: true })]
   for (const message of await capture(segmentReport().payload, 16384)) {
     const run = message.type === 'result-chunk' && message.records.find(r => r.kind === 'segment-run')
     if (!run || run.kind !== 'segment-run') {
-      receiver.accept(message)
+      for (const receiver of receivers) receiver.accept(message)
       continue
     }
     if (kind === 'index') run.index++
@@ -283,8 +284,10 @@ it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed']
     if (kind === 'header') Object.assign(run, { extra: true })
     if (kind === 'offset') run.work[run.count] = {}
     if (kind === 'bad-bed') Object.assign(run.beds, { 1: { slot: 7 } })
-    expect(() => receiver.accept(message)).toThrow(/时间段分块|超过预算/)
-    expect(() => receiver.accept(message)).toThrow('已结束')
+    for (const receiver of receivers) {
+      expect(() => receiver.accept(message)).toThrow(/时间段分块|超过预算/)
+      expect(() => receiver.accept(message)).toThrow('已结束')
+    }
     return
   }
   throw new Error('Expected a packed segment run')
@@ -434,4 +437,60 @@ it('waits for the current ACK before reporting a future encoding error', async (
   expect(checked).toBeGreaterThan(1)
   expect(posted.filter(t => t === 'result-chunk')).toHaveLength(checked)
   expect(posted).not.toContain('result-end')
+})
+
+it('keeps packed rows out of summary exports and restores a mixed report once on full read', async () => {
+  const { payload, segments } = segmentReport()
+  Object.assign(segments[87]!, { extra: 'ordinary row' })
+  Object.assign(payload.result.simulationReport!, { observedHours: 7 })
+  const receiver = createCalculationResultReceiver({ deferSegments: true })
+  let complete: CalculationResultPayload | undefined
+  for (const message of await capture(payload, 16384)) complete = receiver.accept(message).complete
+  const report = complete!.result.simulationReport!, original = payload.result.simulationReport!
+  expect(serializeReportJson(report, 'summary')).toBe(JSON.stringify({ ...original, segments: [] }, null, 2))
+  expect(Object.getOwnPropertyDescriptor(report, 'segments')?.get).toBeTypeOf('function')
+  expect(serializeReportJson(report, 'full')).toBe(JSON.stringify(original))
+  expect(Object.getOwnPropertyDescriptor(report, 'segments')).toMatchObject({ writable: true, enumerable: true })
+  expect(complete).toStrictEqual(payload)
+  expect(report.segments).toBe(report.segments)
+  expect(new Set(report.segments.map(row => row.morale)).size).toBe(segments.length)
+})
+
+it('supports replacement before first read and frozen reports', async () => {
+  const { payload } = segmentReport()
+  for (const replace of [true, false]) {
+    const receiver = createCalculationResultReceiver({ deferSegments: true })
+    let complete: CalculationResultPayload | undefined
+    for (const message of await capture(payload, 16384)) complete = receiver.accept(message).complete
+    const report = complete!.result.simulationReport!
+    expect(Object.getOwnPropertyDescriptor(report, 'segments')?.get).toBeTypeOf('function')
+    if (replace) {
+      const empty: typeof report.segments = []
+      report.segments = empty
+      expect(report.segments).toBe(empty)
+    } else {
+      Object.freeze(report)
+      expect(report.segments).toStrictEqual(payload.result.simulationReport!.segments)
+      expect(report.segments).toBe(report.segments)
+    }
+  }
+})
+
+it.each([true, false])('rejects index overlap before ACK, packed block first %s', async packedFirst => {
+  const receiver = createCalculationResultReceiver({ deferSegments: true })
+  for (const message of await capture(segmentReport().payload, 16384)) {
+    if (message.type === 'result-chunk') {
+      const index = message.records.findIndex(item => item.kind === 'segment-run')
+      const run = message.records[index]
+      if (run?.kind === 'segment-run') {
+        if (!packedFirst) run.index++
+        message.records.splice(index + Number(packedFirst), 0, { kind: 'value', key: '1', value: null })
+        expect(() => receiver.accept(message)).toThrow(/报告字段重复|时间段分块/)
+        expect(() => receiver.accept(message)).toThrow('已结束')
+        return
+      }
+    }
+    receiver.accept(message)
+  }
+  throw new Error('Expected a packed segment run')
 })

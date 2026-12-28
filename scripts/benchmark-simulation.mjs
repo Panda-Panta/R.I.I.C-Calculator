@@ -19,8 +19,9 @@ if (values.help) {
 Default input is validation/mower-output-2026-09-27/roster.json.
 Both modes use seed 42, hourly warmup curves, a quarter-hour step cap and no drones.
 --report uses the worker's snapshot recorder when available, builds the timeline and
-checks a local structured-clone round trip. This excludes worker startup, browser
-messaging latency and rendering.`)
+checks a local structured-clone round trip. reportReadyMs ends at receipt and
+totalMs includes the first full read. Both exclude worker startup, browser messaging
+latency and rendering.`)
   process.exit(0)
 }
 const sampleHours = Number(values.hours), warmupHours = Number(values.warmup)
@@ -69,7 +70,7 @@ const timelineData = values.report ? engine.buildTimelineData(timelineReport, po
 const charted = performance.now()
 let chunks = 0, received
 if (values.report) {
-  const receiver = engine.createCalculationResultReceiver()
+  const receiver = engine.createCalculationResultReceiver({ deferSegments: true })
   const sender = engine.createCalculationResultSender(message => {
     const transfer = []
     if (message.type === 'result-chunk') {
@@ -82,7 +83,12 @@ if (values.report) {
   }, { prepareNext: true, recorder })
   await sender.sendResult({ result, timelineData })
 }
-const end = performance.now(), used = process.cpuUsage(cpu)
+const ready = performance.now()
+// Count the initial decode in the total even though the UI can display the
+// precomputed timeline without reading any of the individual snapshots.
+if (values.report) void received.result.simulationReport.segments
+const end = values.report ? performance.now() : ready
+const used = process.cpuUsage(cpu)
 if (values.report && !isDeepStrictEqual(received, { result, timelineData })) throw new Error('Report changed during transport')
 
 if (index && !isDeepStrictEqual(timelineData, engine.buildTimelineData(report))) throw new Error('Indexed timeline differs from the full timeline')
@@ -95,6 +101,7 @@ console.log(JSON.stringify({
   node: process.version, bundle: sha256(outputFiles[0].contents), input: sha256(input), simulationOptions,
   observedHours: report.observedHours, events: report.events.length, segments: report.segments.length, timelineSegments: points?.length ?? timelineReport.segments.length, chunks,
   simulationMs: simulated - start, timelineMs: charted - simulated, localTransportMs: end - charted,
+  ...(values.report && { reportReadyMs: ready - start, firstReadMs: end - ready }),
   totalMs: end - start, cpuMs: (used.user + used.system) / 1000,
   resultHash: sha256(JSON.stringify(result, (_k, value) => value === report.segments ? segmentHash : value)),
   timelineHash: timelineData ? sha256(JSON.stringify(timelineData)) : null,

@@ -11,10 +11,12 @@ export type ExportReportMode = 'summary' | 'full'
  * diagnostics, and shift deferrals.
  */
 export function createSummaryReport(report: ScheduleSimulationReport): ScheduleSimulationReport {
-  return {
-    ...report,
-    segments: [],
-  }
+  // A spread would read the entire on-demand trajectory before discarding it.
+  const summary: Partial<ScheduleSimulationReport> = Object.fromEntries(Object.keys(report).map(key =>
+    [key, key === 'segments' ? [] : report[key as keyof ScheduleSimulationReport]],
+  ))
+  summary.segments ??= []
+  return summary as ScheduleSimulationReport
 }
 
 /**
