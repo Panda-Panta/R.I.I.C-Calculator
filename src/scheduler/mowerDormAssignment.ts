@@ -2,8 +2,10 @@ import type {MowerTaskPlan} from './mowerTaskQueue'
 // Port of default available_free / _find_dorm_slot / assign_dorm(_group).
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88 (MIT, Copyright 2021 Nano).
 import {hasRestingMood,rescueMoodThreshold,restingMood,type MowerOperatorState} from './mowerOperatorState'
-import type {MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
-import {alphaRestingTier,alphaRestingKey,compareAlphaKeys,alphaSlotTakable,alphaFindDormSlot,alphaFullDynamicCandidate} from './mowerAlphaDorm'
+import {MowerDormState,type MowerSchedulingData} from './mowerSchedulingData'
+import {alphaRestingTier,alphaRestingKey,compareAlphaKeys,alphaSlotTakable,alphaFindDormSlot,alphaFullDynamicCandidate,alphaBedTakeoverAllowed,alphaFullDormFiller,alphaPosition} from './mowerAlphaDorm'
+import {orderMowerAlphaDormIndices} from './mowerDormOrder'
+import {mowerDormCandidateMoodForOp} from './mowerDormMood'
 const NO_STANDBY:ReadonlySet<string>=new Set()
 function defaultOnly(data:MowerSchedulingData){if(data.policy.experimentalDormLogic)throw new Error('Experimental resting tiers require their source port')}
 export function mowerStandbyCanYield(data:MowerSchedulingData,op:MowerOperatorState):boolean {
@@ -83,6 +85,53 @@ export function mowerStandbyCandidates(data:MowerSchedulingData,names:string[]):
  const anchors=new Set(names.map(n=>data.operators[n]!).filter(op=>op.group&&op.isHigh()&&(data.alpha?!data.canStandby(op):op.restingPriority==='high')&&!op.workaholic&&(data.alpha||data.policy.experimentalDormLogic||!op.workshop)&&!op.room.startsWith('dorm')&&op.mood>=0&&op.mood<op.upperLimit&&op.currentMood(data.nowMicros)<op.upperLimit).map(op=>op.group))
  const hasAnchor=data.dorms.some(b=>{const op=data.operators[b.name];return !!op&&data.effectiveFreeSlot(b)&&op.isHigh()&&(data.alpha?!data.canStandby(op)&&!data.restMoodComplete(op.name):op.restingPriority==='high')})
  return new Set(names.filter(n=>{const op=data.operators[n]!;return data.canStandby(op)&&(anchors.has(op.group)||op.independentRest&&op.groupBindings.some(binding=>!!binding.group&&anchors.has(binding.group))||!op.group&&hasAnchor)}))
+}
+/** Try the shared ranking for priority workers on permanent Free beds. The
+ * caller falls back to the full projected allocation on any uncertainty. */
+export function tryMowerPriorityDormAdmissions(data:MowerSchedulingData,names:readonly string[],plan:MowerTaskPlan,reservedSlots:ReadonlySet<string>):MowerDormState[]|undefined{
+ if(!names.length||!data.alpha||data.policy.experimentalDormLogic||data.groupDorms.length||data.dormIsolation.length||data.reservedProductBeds.size||data.hasMultiGroup()||!data.canReadDormPrioritiesWithoutCaching())return
+ for(const _ in data.pendingGroupTransitions)return
+ const ops=data.operators
+ // A cover leaving a bed, a dorm edit or a conditional Free quota requires the projection.
+ for(const room in plan){
+  if(!room||room.startsWith('dorm'))return
+  for(const name of plan[room]!)if(ops[name]?.isResting()||names.includes(name))return
+ }
+ for(const room in data.plan)if(room.startsWith('dorm'))for(const name of data.plan[room]!){
+  if(name==='Free')continue
+  const op=ops[name]
+  if(op&&(op.replacement.includes('Free')||op.groupBindings.some(b=>b.replacement.includes('Free'))))return
+ }
+ const workers:{name:string;key:[number,number]}[]=[]
+ for(const name of names){
+  const op=ops[name]
+  if(!op||op.name!==name||op.multiGroup||op.restMoodLimit||op.singleRecoveryManager||data.canStandby(op)||op.isResting()||op.currentRoom==='train')return
+  const mood=mowerDormCandidateMoodForOp(data,op)
+  if(mood===undefined||!Number.isFinite(op.upperLimit)||mood>=op.upperLimit)return
+  const tier=alphaRestingTier(data,name)
+  if(tier>1)return
+  workers.push({name,key:[tier,mood-op.upperLimit]})
+ }
+ // Tiers 0 and 1 below their caps can take exactly the same occupants. With
+ // no isolation or single-manager cost the best remaining bed is independent
+ // of the worker, so sort once in the stable alphaFindDormSlot order.
+ const beds:{bed:MowerDormState;kind:number;tier:number;deficit:number}[]=[]
+ for(const index of orderMowerAlphaDormIndices(data)){
+  const bed=data.dorms[index]!,[room,slot]=bed.position
+  if(bed.autoFree||!room.startsWith('dorm')||data.plan[room]?.[slot]!=='Free'||(data.currentOperator(room,slot)?.name??'')!==bed.name)return
+  if(reservedSlots.size&&reservedSlots.has(alphaPosition(room,slot)))continue
+  if(!bed.name){beds.push({bed,kind:0,tier:0,deficit:0});continue}
+  const occupant=ops[bed.name]
+  if(!occupant||occupant.currentRoom!==room||occupant.currentIndex!==slot||occupant.multiGroup)return
+  if(data.freeRoomExcluded(bed.name)||!alphaBedTakeoverAllowed(data,names[0]!,bed.name))continue
+  const [tier,deficit]=alphaRestingKey(data,bed.name)
+  if(!Number.isFinite(deficit))return
+  beds.push({bed,kind:alphaFullDormFiller(data,bed.name)?1:2,tier,deficit})
+ }
+ if(beds.length<workers.length)return
+ workers.sort((a,b)=>compareAlphaKeys(a.key,b.key))
+ beds.sort((a,b)=>a.kind-b.kind||b.tier-a.tier||b.deficit-a.deficit)
+ return workers.map(({name},i)=>new MowerDormState(beds[i]!.bed.position,name))
 }
 export function mowerAssignDormGroup(data:MowerSchedulingData,names:string[],activeGroups?:Set<string>,departingNames?:ReadonlySet<string>,plan:MowerTaskPlan={},reservedSlots:ReadonlySet<string>=new Set()):MowerDormState[]|undefined {
  defaultOnly(data)

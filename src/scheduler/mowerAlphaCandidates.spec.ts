@@ -21,6 +21,28 @@ function inventoryData() {
 }
 
 describe('large-library dorm candidate ordering', () => {
+  it('orders equal peer estimates by recovery status, personal limit and registration order', () => {
+    const data = inventoryData()
+    for (let i = 0; i < 200; i++) {
+      const key = 'idle-' + i, op = data.operators[key]!
+      op.upperLimit = i % 3 === 0 ? 18 : 24
+      op.mood = i % 5 === 0 ? 24 : 12
+      if (i % 7 === 0) {
+        op.timeStampMicros = undefined
+        data.dormMoodEstimates.set(key, [12, 0])
+      }
+      if (i % 9 === 0) op.idleRestCheck = [op.upperLimit, op.mood, op.timeStampMicros]
+      if (i % 13 === 0) data.busyRestingNames.add(key)
+    }
+    data.unregisteredIdleNames = ['new-1', 'new-2']
+    data.dormMoodEstimates.set('new-2', [12, 0])
+    for (const hour of [0, 1]) {
+      data.nowMicros = toMowerMicros(hour)
+      const expected = mowerAlphaDormCandidates(data).filling.filter(name => data.operators[name])
+      expect(mowerRegisteredDormPeers(data)).toEqual(expected)
+    }
+  })
+
   it('preserves the relative order of registered peers while ignoring unregistered cards', () => {
     const data = inventoryData()
     data.unregisteredIdleNames = ['new-1', 'new-2', 'idle-80', 'new-3']
@@ -86,6 +108,40 @@ function takeoverData() {
 
 
 describe('native priority replacement bed takeover', () => {
+  it('rechecks the full dorm when an idle worker starts losing mood or receives a newer estimate', () => {
+    const data = takeoverData(), worker = data.operators.R!
+    worker.mood = worker.upperLimit
+    expect(mowerAlphaFillPlan(data, [])).toEqual({})
+    worker.depletionRate = 1
+    data.nowMicros = toMowerMicros(1)
+    expect(mowerAlphaFillPlan(data, []).dormitory_1).toEqual(['R'])
+    worker.depletionRate = 0
+    data.dormMoodEstimates.set('R', [3, 1])
+    expect(mowerAlphaFillPlan(data, []).dormitory_1).toEqual(['R'])
+    data.nowMicros++
+    expect(mowerAlphaFillPlan(data, [])).toEqual({})
+    expect(data.dorms[0]!.name).toBe('S')
+  })
+  it('rechecks an occupied dorm when an idle worker falls below their personal cap', () => {
+    const data = takeoverData(), queue = new MowerTaskQueue(), op = data.operators.R!
+    op.mood = op.upperLimit = 18
+    op.depletionRate = 1
+    expect(mowerAlphaFillPlan(data, [])).toEqual({})
+    expect(planMowerAlphaDormFill(data, queue)).toBeUndefined()
+    data.nowMicros = toMowerMicros(1)
+    expect(mowerAlphaFillPlan(data, []).dormitory_1).toEqual(['R'])
+    expect(planMowerAlphaDormFill(data, queue)?.plan.dormitory_1).toEqual(['R'])
+    expect(op.mood).toBe(18)
+  })
+  it('checks newer card estimates before skipping a full dorm', () => {
+    const data = takeoverData()
+    data.operators.R!.mood = 24
+    data.nowMicros = 1
+    data.dormMoodEstimates.set('R', [2, 1])
+    expect(mowerAlphaFillPlan(data, []).dormitory_1).toEqual(['R'])
+    data.nowMicros += toMowerMicros(1)
+    expect(mowerAlphaFillPlan(data, [])).toEqual({})
+  })
   it.each([false,true])('reserves confirmed targets from completed rooms during a partial arrangement (retained=%s)',retained=>{
     const data=takeoverData(),task=new MowerTask({type:T.SHIFT_ON,plan:{room_1_1:['Current']}})
     task.executionRetained=retained
@@ -279,4 +335,71 @@ describe('future releases and recovery priority', () => {
     const fill = planMowerAlphaDormFill(data, queue, true)
     expect(fill?.plan.dormitory_2).toBeUndefined()
   })
+})
+
+it('allows a caller to promote a newly idle card after a single registered peer', () => {
+  const A = new MowerOperatorState({ name: 'A', mood: 10, timeStampMicros: 0 })
+  const B = new MowerOperatorState({
+    name: 'B', mood: 10, timeStampMicros: 0, currentRoom: 'room_1_1', currentIndex: 0,
+  })
+  const data = new MowerSchedulingData({
+    alpha: true, nowMicros: 1, operators: { A, B },
+    plan: { room_1_1: ['B'] }, dorms: [],
+    restingPriorityNames: ['X', 'Y', 'Z', 'P', 'Q'],
+  })
+  expect(mowerRegisteredDormPeers(data)).toEqual(['A'])
+  data.restingPriorityNames[0] = 'B'
+  B.currentRoom = ''
+  B.currentIndex = -1
+  expect(mowerRegisteredDormPeers(data)).toEqual(['B', 'A'])
+  expect(data.isRestingPriority('B')).toBe(true)
+})
+
+it('honours a new standby priority on a bed skipped by the previous takeover', () => {
+  const owner = new MowerOperatorState({
+    name: 'owner', room: 'room_1_1', index: 0, currentRoom: 'room_1_1', currentIndex: 0,
+    operatorType: 'high', replacement: ['R'], mood: 24, timeStampMicros: 0,
+  })
+  const R = new MowerOperatorState({ name: 'R', mood: 5, timeStampMicros: 0 })
+  const S = new MowerOperatorState({
+    name: 'S', currentRoom: 'dormitory_1', currentIndex: 0, mood: 24, timeStampMicros: 0,
+  })
+  const B = new MowerOperatorState({
+    name: 'B', currentRoom: 'dormitory_1', currentIndex: 1, mood: 10, timeStampMicros: 0,
+  })
+  const data = new MowerSchedulingData({
+    alpha: true, freeRoom: false, nowMicros: 0, operators: { owner, R, S, B },
+    standbyNames: ['X', 'Y', 'Z', 'P', 'Q'], restingPriorityNames: ['R'],
+    plan: { room_1_1: ['owner'], dormitory_1: ['Free', 'Free'] },
+    dorms: [new MowerDormState(['dormitory_1', 0], 'S', 0), new MowerDormState(['dormitory_1', 1], 'B', 100)],
+  })
+  expect(mowerAlphaFillPlan(data, [])).toEqual({ dormitory_1: ['R', 'Current'] })
+  data.standbyNames[0] = 'B'
+  data.restingPriorityNames.length = 0
+  const queue = new MowerTaskQueue()
+  queue.tasks.push(new MowerTask({ type: T.SHIFT_OFF, plan: { dormitory_1: ['S', 'Current'] } }))
+  expect(planMowerAlphaDormFill(data, queue)).toBeUndefined()
+  expect(data.isStandbyListed('B')).toBe(true)
+  expect(queue.tasks).toHaveLength(1)
+})
+
+it('observes an in-place replacement change after a single registered peer', () => {
+  const owner = new MowerOperatorState({
+    name: 'owner', room: 'room_1_1', index: 0, currentRoom: 'room_1_1', currentIndex: 0,
+    operatorType: 'high', replacement: ['X'],
+  })
+  const A = new MowerOperatorState({ name: 'A', mood: 10, timeStampMicros: 0 })
+  const B = new MowerOperatorState({
+    name: 'B', mood: 10, timeStampMicros: 0, currentRoom: 'room_1_1', currentIndex: 1,
+  })
+  const data = new MowerSchedulingData({
+    alpha: true, nowMicros: 1, operators: { owner, A, B },
+    plan: { room_1_1: ['owner', 'B'] }, dorms: [],
+  })
+  expect(mowerRegisteredDormPeers(data)).toEqual(['A'])
+  owner.replacement[0] = 'B'
+  B.currentRoom = ''
+  B.currentIndex = -1
+  expect(mowerRegisteredDormPeers(data)).toEqual(['B', 'A'])
+  expect(data.hasReferencedReplacement('B')).toBe(true)
 })

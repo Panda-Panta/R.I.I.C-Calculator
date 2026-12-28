@@ -146,6 +146,7 @@ function generateAlphaDormTasks(batches:MowerDormBatch[],data:MowerSchedulingDat
   return hasMultiOrIndep
  }
  const hasExisting=hasOwnKeys(existing)
+ const hasAutoFree=data.dorms.some(bed=>bed.autoFree)
  let lastNonNullIndex=-1
  for(let i=ordered.length-1;i>=0;i--){if(ordered[i]!.restInFull!==null){lastNonNullIndex=i;break}}
  const result:MowerTask[]=[],planned=new Set<string>(),now=data.nowMicros
@@ -153,12 +154,14 @@ function generateAlphaDormTasks(batches:MowerDormBatch[],data:MowerSchedulingDat
  for(let batchIdx=0;batchIdx<ordered.length;batchIdx++){
   const batch=ordered[batchIdx]!
   const plan:MowerTaskPlan={}
+  let nativeReturn=!cloned&&!hasAutoFree
   const batchDorms=batch.dorms
   for(let dIdx=0;dIdx<batchDorms.length;dIdx++){
    const bed=batchDorms[dIdx]!
    // A return can be postponed by backup dependencies after personal recovery completes.
    const op=shadow.operators[bed.name];if(!bed.name||!op||batch.restInFull!==null&&planned.has(op.name))continue
    if(!op.isHigh()||batch.restInFull===null){
+    nativeReturn=false
     if(batch.restInFull===null&&shadow.skipIdleDormRelease(op.name))continue
     if(!shadow.plan[op.currentRoom]||op.currentIndex<0||op.currentIndex>=shadow.plan[op.currentRoom]!.length)continue
     let projectedIdx=-1
@@ -186,7 +189,7 @@ function generateAlphaDormTasks(batches:MowerDormBatch[],data:MowerSchedulingDat
     }
     ;(plan[room]??=Array(row.length).fill('Current'))[index]='Free'
    }else{
-    const members=op.group?shadow.shiftGroupMembers(op.group):[op.name]
+    const members=op.group?shadow.shiftGroupMembersReadonly(op.group):[op.name]
     for(let m=0;m<members.length;m++){
      const name=members[m]!
      const member=shadow.operators[name]!
@@ -203,12 +206,15 @@ function generateAlphaDormTasks(batches:MowerDormBatch[],data:MowerSchedulingDat
      }
      const row=plan[room]??=Array(shadow.plan[room]!.length).fill('Current')
      if(row[index]!=='Current'&&row[index]!==name){room=member.room;index=member.index;plan[room]??=Array(shadow.plan[room]!.length).fill('Current')}
+     if(shadow.plan[room]?.[index]!==name||member.name!==name)nativeReturn=false
      plan[room]![index]=name;planned.add(name)
     }
    }
   }
   if(!hasOwnKeys(plan))continue
-  if(batch.restInFull!==null){
+  // A return to each primary's own position can only end shifts. Without
+  // shared workers or temporary beds those transitions have no consumers.
+  if(batch.restInFull!==null&&(!nativeReturn||dataHasMultiOrIndep())){
    const transitions=mowerArrangementGroupTransitions(shadow,plan)
    if(!cloned&&hasResetAutoFree&&dataHasMultiOrIndep())ensureShadow()
    if(!normalizeMowerSharedArrangement(shadow,plan,transitions))continue
@@ -256,14 +262,21 @@ function sortByTimeMicros(tasks:MowerTask[]):void {
 /** Merge only ordinary releases, keeping each resident's original identity and bed. */
 export function mergeMowerAlphaReleases(tasks:MowerTask[],intervalMinutes:number,options:MowerTaskSchedulingOptions={}):void {
  if(tasks.length<=1)return
- let hasRelease=false,hasOrder=false
+ let hasRelease=false,hasOrder=false,finite=true
  const splitOrders=options.adjustForRunOrders===false
  for(let i=0;i<tasks.length;i++){
   const t=tasks[i]!
+  if(!Number.isFinite(t.timeMicros))finite=false
   if(t.type===T.RELEASE_DORM)hasRelease=true
   if(splitOrders&&isMowerRunOrderTask(t))hasOrder=true
  }
  if(!hasRelease&&!hasOrder){sortByTimeMicros(tasks);return}
+ // With no releases, the two stable sorts and order partition reduce to a
+ // single time ordering with ordinary tasks first on exact ties.
+ if(!hasRelease&&finite){
+  tasks.sort((a,b)=>a.timeMicros-b.timeMicros||Number(isMowerRunOrderTask(a))-Number(isMowerRunOrderTask(b)))
+  return
+ }
  const orders=hasOrder?tasks.filter(isMowerRunOrderTask):[]
  const mergeable=orders.length?tasks.filter(t=>!isMowerRunOrderTask(t)):tasks
  sortByTimeMicros(mergeable)

@@ -54,6 +54,7 @@ export function prepareMowerDormSelection(data:MowerSchedulingData,names:string[
   return transitions
  }
  const ops=data.operators,planRow=data.plan[room]
+ let quotaChecks:number[]|undefined
  for(let index=0;index<len;index++){
   const name=names[index]!
   if(simpleFill&&data.currentOperator(room,index)?.name===name)continue
@@ -69,21 +70,27 @@ export function prepareMowerDormSelection(data:MowerSchedulingData,names:string[
   }
   const curName=names[index]!
   const op=ops[curName]
-  if(!op)continue
+  if(!op){
+   // An unregistered card can still have an explicit recovery priority.
+   if(alpha&&curName!==''&&curName!=='Free'&&curName!=='Current')(quotaChecks??=[]).push(index)
+   continue
+  }
   const dynamic=alpha?dynamicSelectionPosition(data,room,index,op.name,getTransitions):planRow?.[index]==='Free'
   const limited=!moodProbe&&dynamic&&op.restMoodLimit&&data.restMoodComplete(op.name)
   // Alpha cancels excluded or personally capped recovery targets, not ordinary full-mood names.
-  const excluded=alpha&&!preserve&&dynamic&&alphaRestingTier(data,op.name)===7
+  const tier=alpha&&!preserve&&dynamic?alphaRestingTier(data,op.name):undefined
+  const excluded=tier===7
   const full=!alpha&&!preserve&&op.mood===op.upperLimit&&!isDormRoom(op.room)&&!mowerDormReplacementForSlot(data,op.name,room,index)
   if(limited||full||excluded){
    if(!orig)orig=names.slice()
    names[index]='Free'
    if(!alpha&&(limited||full))op.depletionRate=0
-  }
+  }else if(alpha&&(op.name!==curName||dynamic&&(tier===undefined||tier<=3)))(quotaChecks??=[]).push(index)
  }
- // Native alpha rechecks the complete selected row after cancelling completed targets.
- if(alpha){
-  for(let index=0;index<len;index++){
+ // Eligibility is fixed during selection. Capacity still sees the complete
+ // row after cancellations and every preceding rejection, in slot order.
+ if(quotaChecks){
+  for(const index of quotaChecks){
    const name=names[index]!
    if(name===''||name==='Free'||name==='Current'||!dynamicSelectionPosition(data,room,index,name,getTransitions)||data.currentOperator(room,index)?.name===name)continue
    if(alphaRestingTier(data,name)>3)continue

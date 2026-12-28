@@ -183,3 +183,9 @@ export class MowerTaskQueue {
   const task=new MowerTask({time:now+2.5});this.tasks.push(task);return task
  }
 }
+
+/** A private task keeps the same fields on retry. Public queues retain deletion semantics. */
+export function clearMowerExecutionFailure(task:MowerTask,privateRoster:boolean):void {
+ if(privateRoster)task.executionFailure=undefined
+ else delete task.executionFailure
+}

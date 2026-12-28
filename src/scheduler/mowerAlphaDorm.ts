@@ -6,7 +6,7 @@ import {mowerSameGroupPrimaryReplacement,mowerArrangementGroupTransitions} from 
 // October 3 alpha b2d9ac85fe070e805aadf0d5f44fc095c1e95253 (Mower, MIT).
 // Shared identity and takeover rules; actual room I/O stays in the adapter.
 import {restingMood,hasRestingMood,type MowerOperatorState} from './mowerOperatorState'
-import type {MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
+import {type MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
 import {projectMowerArrangements} from './mowerObservations'
 import type {MowerTaskPlan} from './mowerTaskQueue'
 import {mowerDormCandidateMood,mowerDormCandidateMoodForOp} from './mowerDormMood'
@@ -136,6 +136,56 @@ function planTouchesDormOrResting(data:MowerSchedulingData,plan:MowerTaskPlan):b
  }
  return false
 }
+/** For ordinary Free beds the allocator only observes the final occupant
+ * and their mood/tier. It never consumes projected timer or work-room state.
+ * A move out of a Current slot and a repeated name both obey the last
+ * destination of that pass, including destinations outside the dorms. */
+function projectFixedRecoveryBeds(data:MowerSchedulingData,plans:readonly MowerTaskPlan[]){
+ // Avoid populating membership sets on the original during a speculative read.
+ if(!data.alpha||!plans.length||!data.canReadDormPrioritiesWithoutCaching()||data.hasMultiGroup()||data._getValidPosIndex().hasCollision)return
+ const beds=data.dorms
+ for(let i=0;i<beds.length;i++){
+  const bed=beds[i]!,[room,index]=bed.position
+  if(bed.autoFree||!room.startsWith('dorm')||data.plan[room]?.[index]!=='Free')return
+ }
+ const names=new Array<string>(beds.length)
+ const destinations=new Map<string,[string,number]>()
+ for(let p=0;p<plans.length;p++){
+  const plan=plans[p]!
+  destinations.clear()
+  for(const room in plan){
+   if(!Object.prototype.hasOwnProperty.call(plan,room))continue
+   const row=plan[room]!
+   for(let j=0;j<row.length;j++){
+    const name=row[j]!
+    if(name&&name!=='Current'&&name!=='Free')destinations.set(name,[room,j])
+   }
+  }
+  for(let i=0;i<beds.length;i++){
+   const [room,index]=beds[i]!.position
+   const row=Object.prototype.hasOwnProperty.call(plan,room)?plan[room]:undefined
+   const assigned=row&&index<row.length?row[index]:'Current'
+   const name=assigned==='Current'?(p?names[i]:data.currentOperator(room,index)?.name):assigned
+   const dest=name?destinations.get(name):undefined
+   names[i]=name&&name!=='Free'&&(!dest||dest[0]===room&&dest[1]===index)?name:''
+  }
+ }
+ const dorms=beds.slice(),operators:Record<string,MowerOperatorState>=Object.create(null)
+ for(let i=0;i<beds.length;i++){
+  const bed=beds[i]!,name=names[i]!
+  const op=name&&Object.prototype.hasOwnProperty.call(data.operators,name)?data.operators[name]:undefined
+  if(bed.name!==(op?.name??''))dorms[i]=new MowerDormState(bed.position,op?.name)
+  if(!op)continue
+  if(op.currentRoom===bed.position[0]&&op.currentIndex===bed.position[1])operators[name]=op
+  else{
+   const incoming=op.clone()
+   incoming.setProjectedPosition(bed.position[0],bed.position[1])
+   incoming.restMoodReleaseLimit=undefined
+   operators[name]=incoming
+  }
+ }
+ return {dorms,operators}
+}
 /** Allocate recovery tiers in configured bed order; equal tiers retain actual beds. */
 export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskPlan,preceding:MowerTaskPlan=EMPTY_PLAN,reservedSlots:ReadonlySet<string>=EMPTY_STRING_SET,reservedNames:ReadonlySet<string>=EMPTY_STRING_SET,configurationChanged=false):MowerTaskPlan{
  const hasPlan=hasOwnKeys(plan),hasPreceding=hasOwnKeys(preceding)
@@ -155,15 +205,9 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
    if(allStable)return plan
   }
  }
- const projected=hasPreceding&&hasPlan
-  ?projectMowerArrangements(data,[preceding,plan])
-  :hasPlan
-   ?projectMowerArrangements(data,[plan])
-   :hasPreceding
-    ?projectMowerArrangements(data,[preceding])
-    :hasOwnKeys(data.pendingGroupTransitions)
-     ?projectMowerArrangements(data,[])
-     :data
+ const plans=hasPreceding?(hasPlan?[preceding,plan]:[preceding]):hasPlan?[plan]:[]
+ const fixed=projectFixedRecoveryBeds(data,plans)
+ const projected=fixed||!plans.length&&!hasOwnKeys(data.pendingGroupTransitions)?data:projectMowerArrangements(data,plans)
  let lockedRooms:Set<string>|undefined
  if(reservedSlots.size){
   lockedRooms=new Set<string>()
@@ -187,18 +231,20 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
   }
  }
  const orderedIndices=orderMowerAlphaDormIndices(projected)
+ const projDorms=fixed?.dorms??projected.dorms,projOps=fixed?.operators??projected.operators
  const rawTierCache=new Map<string,number>()
  const getRawTier=(name:string)=>{
   let v=rawTierCache.get(name)
-  if(v===undefined){v=alphaRestingTier(projected,name);rawTierCache.set(name,v)}
+  if(v===undefined){v=alphaRestingTier(projected,name,undefined,projOps[name]);rawTierCache.set(name,v)}
   return v
  }
- const effectiveBeds:MowerDormState[]=[],projDorms=projected.dorms,projOps=projected.operators,hasReservedNames=reservedNames.size>0
+ const effectiveBeds:MowerDormState[]=[],hasReservedNames=reservedNames.size>0
  for(let i=0;i<orderedIndices.length;i++){
   const bed=projDorms[orderedIndices[i]!]!
   if(!projected.effectiveFreeSlot(bed))continue
   effectiveBeds.push(bed)
-  if(bed.name&&(!projOps[bed.name]||(hasReservedNames&&reservedNames.has(bed.name))||projected.freeRoomExcluded(bed.name)||(projOps[bed.name]!.restMoodLimit&&projected.restMoodComplete(bed.name))||getRawTier(bed.name)===7))(lockedRooms??=new Set<string>()).add(bed.position[0])
+  const op=projOps[bed.name]
+  if(bed.name&&(!op||(hasReservedNames&&reservedNames.has(bed.name))||projected.freeRoomExcluded(bed.name,op)||projected.restMoodComplete(bed.name,op)||getRawTier(bed.name)===7))(lockedRooms??=new Set<string>()).add(bed.position[0])
  }
  const beds:MowerDormState[]=[]
  if(lockedRooms){

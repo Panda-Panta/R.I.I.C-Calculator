@@ -40,6 +40,7 @@ const NAMED_SINGLE_TARGETS: Record<string, string> = {
   'dorm_rec_single_P[001]': '嘉维尔',
   'dorm_rec_single_P[002]': '蓝毒',
 }
+const namedSingleRecipients = new Set(Object.values(NAMED_SINGLE_TARGETS))
 
 // 0 = unrelated, 1 = all +0.05, 2 = elite +0.1, 3 = unquantified
 type ControlDormKind = 0 | 1 | 2 | 3
@@ -176,6 +177,7 @@ interface CompiledDormSkillEntry {
 }
 
 interface DormOpMeta {
+  hasDormSkill: boolean
   hasControlDorm: boolean
   controlAllMax: number
   controlEliteMax: number
@@ -238,6 +240,7 @@ function getDormOpMeta(op: OperatorRecord): DormOpMeta {
   }
 
   cached = {
+    hasDormSkill: skills.some(skill => skill.roomType === 'DORMITORY'),
     hasControlDorm,
     controlAllMax,
     controlEliteMax,
@@ -255,6 +258,19 @@ function getDormOpMeta(op: OperatorRecord): DormOpMeta {
   }
   dormOpMetaCache.set(op, cached)
   return cached
+}
+
+/**
+ * Only residents without dorm skills or special recipient rules are
+ * interchangeable. Morale bands, resolved single targets, and all cross-room
+ * factors must still match. Keep new target predicates in this check too.
+ */
+export function dormRecoveryRole(op: OperatorRecord): string {
+  const meta = getDormOpMeta(op)
+  return meta.hasDormSkill || meta.hasDormExcludeOther || meta.hasDormToOne ||
+    meta.isElite || meta.isLaios || meta.isGlasgow || meta.isMonsterOrBubbleHunter ||
+    meta.isSami || meta.isLaterano || meta.isSiege || namedSingleRecipients.has(op.name)
+    ? op.charId : ''
 }
 
 // Synchronous non-recursive scratch buffers to avoid per-call array allocations.

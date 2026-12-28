@@ -1,7 +1,7 @@
 import { describe,it,expect } from 'vitest'
 import { createDefaultConfig } from '../domain/defaults'
 import { OPERATORS } from '../domain/operators'
-import { evaluateDormitoryRecovery } from './dormitoryRecovery'
+import { dormRecoveryRole, evaluateDormitoryRecovery } from './dormitoryRecovery'
 import { compileOperatorInventory } from '../domain/operatorInventory'
 import { inventoryOperatorRecords } from '../domain/operatorContext'
 const id=(n:string)=>OPERATORS.find(o=>o.name===n)!.charId
@@ -95,4 +95,22 @@ it('uses only unlocked single skills when deciding recipient eligibility',()=>{
  c.operatorRecords=inventoryOperatorRecords(compileOperatorInventory([{operator:'蜜莓',elitePhase:0,level:1}]))
  const result=evaluateDormitoryRecovery(c,0,new Map([[id('蜜莓'),1],[id('芬'),10]]),5000,new Map([[id('闪灵'),id('蜜莓')]]))
  expect(result.rates.get(id('蜜莓'))).toBeCloseTo(4.75)
+})
+
+it('validates interchangeable residents against the actual full-skill catalog, including low morale and zero',()=>{
+ const ordinary=OPERATORS.filter(op=>dormRecoveryRole(op)==='')
+ const ordinaryNames=new Set(ordinary.map(op=>op.name))
+ expect(ordinaryNames.has('芬')&&ordinaryNames.has('香草')).toBe(true)
+ for(const name of ['锡兰','蓝毒','嘉维尔','远山','送葬人','焰狐龙梓兰','煌','莱欧斯','摩根','闪灵','菲亚梅塔']){
+  expect(ordinaryNames.has(name),name).toBe(false)
+ }
+ const c=dorm(['黑','刺玫','杜林','芬'])
+ c.controlOperatorIds=[id('电弧')]
+ for(const {charId,name} of ordinary){
+  c.facilityOperatorIds.dormitories[0]![3]=charId
+  for(const mood of [0,18,18+2e-8,24]){
+   const result=evaluateDormitoryRecovery(c,0,new Map([[charId,mood]]),5000,new Map([[id('黑'),charId]]))
+   expect(result.rates.get(charId),name).toBeCloseTo(4.25+(mood<24?.55:0)+(mood<=18?.1:0),8)
+  }
+ }
 })

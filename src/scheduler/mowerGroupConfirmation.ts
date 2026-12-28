@@ -166,21 +166,29 @@ export function rememberMowerGroupTargets(data:MowerSchedulingData,task:MowerGro
  prepareMowerGroupExecutionTargets(data,task,options)
 }
 
-/** Final dorm compaction may move a surviving target; temporary single-recovery lists must not call this. */
 export function relocateMowerGroupTargets(task:MowerGroupConfirmationTask,room:string,agents:readonly string[]):void {
+ relocateAndCheckMowerGroupTargets(task,room,agents)
+}
+
+/** Temporary single-recovery lists must not relocate final targets. When every
+ * target occurs exactly once, relocation itself establishes the required row. */
+export function relocateAndCheckMowerGroupTargets(task:MowerGroupConfirmationTask,room:string,agents:readonly string[]):boolean {
  const expected=task.groupShiftExpected
- if(!expected||!hasOwnKeys(expected))return
+ if(!expected)return true
  const roomLen=room.length
+ let complete=true
  let relocated:MowerGroupExpectedTargets|undefined
  for(const key in expected){
   if(key.lastIndexOf('\0')!==roomLen||!key.startsWith(room))continue
   const name=expected[key]!
   const index=agents.indexOf(name)
-  if(index<0)continue
+  if(index<0){complete=false;continue}
+  if(agents.indexOf(name,index+1)>=0)complete=false
   delete expected[key]
   ;(relocated??={})[alphaPosition(room,index)]=name
  }
  if(relocated)for(const key in relocated)expected[key]=relocated[key]!
+ return complete
 }
 
 /** Restore final targets after incidental padding/recovery reordering; train is selected one slot at a time. */

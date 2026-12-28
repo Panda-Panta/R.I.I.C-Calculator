@@ -212,6 +212,33 @@ it('includes same-round preceding admissions when correcting their placement', (
   const result = alphaPrioritizeRecovery(data, {}, preceding)
   expect(positions(projectMowerArrangements(data, [preceding, result]))).toEqual(together)
 })
+it('uses the last destination across work and dorm slots after a preceding admission', () => {
+  const data = fixture()
+  const preceding = misplaced()
+  const plan = {
+    dormitory_2: ['Current', 'Current', '绮良', '绮良', '黑键'],
+    room_1_1: ['Current', '黑键']
+  }
+  const result = alphaPrioritizeRecovery(data, plan, preceding)
+  const final = projectMowerArrangements(data, [preceding, result])
+  expect(positions(final)).toEqual({ 绮良: ['dormitory_1', 2], 黑键: ['room_1_1', 1] })
+  expect(final.dorms.filter(bed => bed.name).map(bed => bed.name)).toEqual(['绮良'])
+  expect(positions(data)).toEqual({ 绮良: ['room_1_1', 0], 黑键: ['room_1_1', 1] })
+})
+it.each([false, true])('ranks arrivals by the dorm reading when work depletion crosses a personal cap (autoFree=%s)', autoFree => {
+  const data = fixture()
+  data.nowMicros = 3_600_000_000
+  data.dorms[0]!.autoFree = autoFree
+  const op = data.operators.黑键!
+  op.mood = op.upperLimit = 20
+  op.restMoodLimit = true
+  op.depletionRate = 5
+  const plan = misplaced()
+  const result = alphaPrioritizeRecovery(data, plan)
+  expect(result).toBe(plan)
+  expect(op.currentRoom).toBe('room_1_1')
+  expect(op.currentMood(data.nowMicros)).toBe(15)
+})
 it('preserves rooms containing a named reservation or a different pending admission', () => {
   const data = fixture(),
     plan = misplaced()
@@ -304,4 +331,27 @@ it('retains existing beds when displaced and resident peers have equal priority 
     ])
   }
   expect(final.currentOperator('dormitory_2', 4)?.name).toBe('冬时')
+})
+
+it('keeps the first projected recovery from caching a caller-owned blacklist', () => {
+  const A = new MowerOperatorState({
+    name: 'A', room: 'room_1_1', index: 0, currentRoom: 'room_1_1', currentIndex: 0,
+    operatorType: 'high', restingPriority: 'high', mood: 10, timeStampMicros: 0,
+  })
+  const B = new MowerOperatorState({
+    name: 'B', currentRoom: 'dormitory_1', currentIndex: 0, mood: 12, timeStampMicros: 0,
+  })
+  const data = new MowerSchedulingData({
+    alpha: true, nowMicros: 1, operators: { A, B },
+    plan: { room_1_1: ['A'], dormitory_1: ['Free', 'Free'] },
+    dorms: [new MowerDormState(['dormitory_1', 0], 'B'), new MowerDormState(['dormitory_1', 1])],
+    freeBlacklist: ['X', 'Y', 'Z', 'P', 'Q'],
+  })
+  const preview = () => alphaPrioritizeRecovery(data, { dormitory_1: ['Current', 'A'] })
+  expect(preview().dormitory_1).toEqual(['A', 'B'])
+  data.freeBlacklist[0] = 'A'
+  expect(preview().dormitory_1).toEqual(['Current', 'A'])
+  expect(data.isFreeBlacklisted('A')).toBe(true)
+  expect(data.dorms.map(bed => bed.name)).toEqual(['B', ''])
+  expect(A.currentRoom).toBe('room_1_1')
 })

@@ -45,6 +45,23 @@ describe('native task failures retain work and release dispatch',()=>{
   expect(queue.tasks).toContain(task)
   queue.removeDerived();expect(queue.tasks).toContain(task)
  })
+ it.each([false,true])('clears consecutive failures with private roster = %s',privateRoster=>{
+  const {state,data,task,queue}=fixture()
+  if(privateRoster)data._usePrivateRoster()
+  const originalKeys=Object.keys(task)
+  for(const stamp of [1,2]){
+   const suspended=cloneMowerShiftTask(task)
+   expect(resumeMowerFailedTasks(state,data,queue)).toBe(false)
+   data.operators.A!.timeStampMicros=stamp
+   expect(resumeMowerFailedTasks(state,data,queue)).toBe(true)
+   expect(task.executionFailure).toBeUndefined()
+   expect(Object.keys(task)).toEqual(privateRoster?originalKeys:originalKeys.filter(k=>k!=='executionFailure'))
+   expect(task.retainsExecution).toBe(true)
+   expect(suspended.executionFailure?.reason).toBe(stamp===1?'failed preview':'retry failed')
+   expect(cloneMowerShiftTask(task).executionFailure).toBeUndefined()
+   if(stamp===1)retainMowerFailedTask(state,data,task,'retry failed')
+  }
+ })
  it('keeps the same failed task suspended when only unrelated global backup conditions change',()=>{
   const {state,data,task,queue}=fixture(),failure=task.executionFailure,plan=structuredClone(task.plan)
   data.planConditions=[true,false,true]

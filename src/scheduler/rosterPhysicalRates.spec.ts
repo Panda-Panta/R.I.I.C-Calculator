@@ -1,10 +1,32 @@
 import {describe,expect,it} from 'vitest'
-import {advanceRoster,capRosterDeadlines,createRosterRuntime,currentMoraleDerivatives,MORALE_EPSILON,moraleDerivative,nextRosterEventHours} from './rosterRuntime'
+import {advanceRoster,advanceRosterSynced,capRosterDeadlines,createRosterRuntime,currentMoraleDerivatives,MORALE_EPSILON,moraleDerivative,nextRosterEventHours} from './rosterRuntime'
 import {activeMoraleRatesCache,createActiveMoraleDerivatives,createIndexedMoraleScratch,nextRosterMoraleEventHours} from './rosterMorale'
 
 const rates={workRate:()=>1,recoveryRate:()=>2}
 
 describe('physical morale boundaries and planner deadlines',()=>{
+ it('retains saturated residents for event lookup and split endpoints while advancing inward rates',()=>{
+  const keys=['A','B','C','D']
+  const state=createRosterRuntime({positions:keys.map((primary,i)=>({
+   primary,id:String(i),roomId:i%2?'dormitory_1':'room_1_1',dormitory:i%2===1,candidates:[],
+  })),beds:[]})
+  state.morale={A:-0,B:24,C:24,D:0}
+  const values=keys.map(id=>state.morale[id]!)
+  const scratch=createIndexedMoraleScratch(keys,new Map(keys.map((id,i)=>[id,i])),values)
+  const derivatives=scratch.fill(state,{A:1,C:1},{B:2,D:2})
+  const active=activeMoraleRatesCache.get(derivatives)!
+  expect(active.ids).toEqual(keys)
+  expect(active.rates).toEqual([-1,2,-1,2])
+  expect(scratch.moving.index.slice(0,scratch.moving.count)).toEqual(Int32Array.of(2,3))
+  const bands=[0,3,3,0]
+  const advance=(endpoint?:number[])=>advanceRosterSynced(state,.5,active.ids,active.rates,scratch.advance,values,
+   [0,0,0,0],bands,()=>{throw new Error('unmasked morale')},endpoint,scratch.moving)
+  expect(advance()).toBe(3)
+  expect(state.morale).toEqual({A:-0,B:24,C:23.5,D:1})
+  expect(advance([0,22,23,2])).toBe(3)
+  expect(state.morale).toEqual({A:0,B:22,C:23,D:2})
+  expect(bands).toEqual([0,1,1,1])
+ })
  it('keeps only a future native return deadline and always checks the live planning and Fiammetta timers',()=>{
   const state=createRosterRuntime({positions:[],beds:[],mowerSourcePlan:{}})
   const cache={at:Infinity}

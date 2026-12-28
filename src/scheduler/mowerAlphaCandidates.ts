@@ -4,7 +4,7 @@ import {mowerRetainedTaskReservations} from './mowerRetainedRecovery'
 // Shared dorm candidates and observed-card estimates, Mower alpha b2d9ac8 (MIT).
 import {orderMowerAlphaDormIndices} from './mowerDormOrder'
 import {hasRestingMood,type MowerOperatorState} from './mowerOperatorState'
-import {alphaRestingTier,compareAlphaKeys,alphaPosition,alphaFullDormFiller,alphaBedTakeoverAllowed} from './mowerDormPolicy'
+import {alphaRestingTier,compareAlphaKeys,alphaPosition,alphaFullDormFiller} from './mowerDormPolicy'
 import {alphaSlotTakable,alphaPrioritizeRecovery} from './mowerAlphaDorm'
 import {mowerDormCandidateMoodForOp} from './mowerDormMood'
 import type {MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
@@ -68,6 +68,21 @@ function mowerAlphaDormCandidatesInternal(data:MowerSchedulingData,excluded:Read
   }
  }
  const ops=data.operators
+ if(registeredOnly&&data._isPrivateRoster()){
+  // Card observations need just the registered filling order. The ordinary
+  // list is a stable sort of recovering, full and unknown, in that order.
+  // Equal recovering keys inherit the earlier sort by mood minus upper limit.
+  const keys:{name:string;full:number;mood:number;tier:number;group:number;gap:number}[]=[]
+  const append=(list:string[],group:number)=>{
+   for(const name of list){
+    const mood=moods.get(name),op=ops[name]!
+    keys.push({name,full:Number(isFullDynamicOp(data,op,name,mood)),mood:mood??24,tier:alphaRestingTier(data,name),group,gap:group===0?(mood??24)-op.upperLimit:0})
+   }
+  }
+  append(recovering,0);append(full,1);append(specialUnknown,2)
+  keys.sort((a,b)=>a.full-b.full||a.mood-b.mood||a.tier-b.tier||a.group-b.group||a.gap-b.gap)
+  return {recovering,full,unknown:specialUnknown,estimatedRecovering:[],filling:keys.map(key=>key.name)}
+ }
  const estimates=new Map<string,[number,number,number]>(),recoveryKeys=new Map<string,[number,number]>()
  const estimateKey=(name:string):[number,number,number]=>{
   let key=estimates.get(name)
@@ -278,8 +293,7 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
  const noVacancies=vacancies.size===0
  const ops=data.operators
  // When there are no vacancies, fast-exit before scanning operators if no bed has a takeover-eligible resident (tier > 3).
- let takeoverBeds:MowerDormState[]|undefined
- let takeoverFillers:boolean[]|undefined
+ let fillerCount=0
  if(noVacancies){
   let hasTakeoverBed=false
   for(let i=0;i<dorms.length;i++){
@@ -368,7 +382,7 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
   }
   estRecovering.sort((a,b)=>{const x=getEstKey(a),y=getEstKey(b);return x[0]-y[0]||x[1]-y[1]||x[2]-y[2]})
  }
- const recoveringOrigSet=origRecovering.length?new Set(origRecovering):EMPTY_STRING_SET
+ const recoveringOrigSet=noVacancies&&estRecovering.length?new Set(origRecovering):undefined
  const recovering:string[]=[]
  for(let i=0;i<origRecovering.length;i++){
   const name=origRecovering[i]!,t=getTier(name)
@@ -424,19 +438,21 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
  let beds:MowerDormState[]
  if(noVacancies){
   const fillerBeds:MowerDormState[]=[],otherBeds:MowerDormState[]=[]
-  const fillerFlags:boolean[]=[],otherFlags:boolean[]=[]
   for(let i=0;i<orderedIndices.length;i++){
    const bed=dorms[orderedIndices[i]!]!
    const pos=alphaPosition(bed.position[0],bed.position[1])
    if((hasReservedSlots&&reserved.slots.has(pos))||!data.effectiveFreeSlot(bed))continue
    const occupant=ops[bed.name]
    if(!occupant||occupant.currentRoom!==bed.position[0]||occupant.currentIndex!==bed.position[1]||data.freeRoomExcluded(occupant.name))continue
-   if(alphaFullDormFiller(data,occupant.name)){fillerBeds.push(bed);fillerFlags.push(true)}
-   else{otherBeds.push(bed);otherFlags.push(false)}
+   // Tiers 0..3 are protected. A blacklisted or workaholic resident (7)
+   // cannot be a full filler and cannot yield to a higher-priority worker.
+   const tier=getTier(occupant.name)
+   if(tier<=3||tier===7)continue
+   if(alphaFullDormFiller(data,occupant.name))fillerBeds.push(bed)
+   else otherBeds.push(bed)
   }
-  takeoverBeds=otherBeds.length?fillerBeds.concat(otherBeds):fillerBeds
-  takeoverFillers=otherFlags.length?fillerFlags.concat(otherFlags):fillerFlags
-  beds=takeoverBeds
+  fillerCount=fillerBeds.length
+  beds=otherBeds.length?fillerBeds.concat(otherBeds):fillerBeds
  }else{
   beds=[]
   for(let i=0;i<orderedIndices.length;i++){
@@ -452,10 +468,13 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
   let occupant:MowerOperatorState|undefined,incoming:string|undefined
   if(noVacancies){
    occupant=ops[bed.name]!
-   const occupantFiller=takeoverFillers![bIdx]!
+   const occupantFiller=bIdx<fillerCount,residentTier=getTier(occupant.name)
    for(let r=0;r<recovering.length;r++){
-    const name=recovering[r]!
-    if((recoveringOrigSet.has(name)||recKeys.get(name)![0]<=3||occupantFiller)&&alphaBedTakeoverAllowed(data,name,occupant.name)&&alphaSlotTakable(data,bed,name,undefined,plan)){
+    const name=recovering[r]!,tier=recKeys.get(name)![0]
+    if(!occupantFiller&&(tier>=residentTier||tier>3&&recoveringOrigSet&&!recoveringOrigSet.has(name)))continue
+    // The occupied-slot check includes the full takeover rule, including
+    // mood, reservation and capacity checks against this tentative plan.
+    if(alphaSlotTakable(data,bed,name,undefined,plan)){
      incoming=name;recovering.splice(r,1);break
     }
    }
@@ -493,7 +512,24 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
  }
  return {plan,residents,vacancies}
 }
+/** If every bed is occupied, only an off-duty registered operator with an
+ * actual or estimated recovery deficit can enter either takeover list.
+ * Reservations and isolation can only remove options at that point. */
+function mayFillDorms(data:MowerSchedulingData):boolean{
+ const beds=data.dorms
+ if(!beds.length)return false
+ for(let i=0;i<beds.length;i++)if(!beds[i]!.name)return true
+ const ops=data.operatorList()
+ for(let i=0;i<ops.length;i++){
+  const op=ops[i]!
+  if(op.currentRoom||op.workaholic||op.isHigh()&&op.restingPriority!=='standby')continue
+  const mood=mowerDormCandidateMoodForOp(data,op)
+  if(mood!==undefined&&mood<op.upperLimit)return true
+ }
+ return false
+}
 export function mowerAlphaFillPlan(data:MowerSchedulingData,pending:MowerTask[]):MowerTaskPlan{
+ if(data._isPrivateRoster()&&!mayFillDorms(data))return {}
  const reserved=pending.length?mowerDormTaskReservations(data,pending):EMPTY_RESERVED
  const plan=alphaFill(data,pending,true,reserved).plan
  if(!hasKeys(plan))return plan
@@ -501,6 +537,7 @@ export function mowerAlphaFillPlan(data:MowerSchedulingData,pending:MowerTask[])
  return data.dormIsolation.length?planMowerDormIsolation(data,prioritized,reserved.slots,reserved.names):prioritized
 }
 export function planMowerAlphaDormFill(data:MowerSchedulingData,queue:MowerTaskQueue,emptyOnly=false,options:MowerTaskSchedulingOptions={}):MowerTask|undefined {
+ if(data._isPrivateRoster()&&!mayFillDorms(data))return
  const reserved=queue.tasks.length?mowerDormTaskReservations(data,queue.tasks):EMPTY_RESERVED
  const result=alphaFill(data,queue.tasks,emptyOnly,reserved);if(!hasKeys(result.plan))return
  const task=new MowerTask({type:result.vacancies.size?T.FILL_DORM:T.NOT_SPECIFIC,plan:result.plan});task.timeMicros=data.nowMicros;task.dormFillPlan=clonePlan(result.plan);task.dormMoodResidents=result.residents

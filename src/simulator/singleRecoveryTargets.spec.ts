@@ -181,6 +181,34 @@ function recoveryWorkspace(names:string[]){
   return workspace
 }
 
+it('reapplies slot rates to the new Free resident while preserving Schwarz’s named Ceylon bonus',()=>{
+  const workspace=recoveryWorkspace(['黑'])
+  workspace.mainPlan.facilities.dormitory_1.slots.push({occupant:{kind:'free'},groupId:null,replacements:[]})
+  const room=workspace.mainPlan.facilities.room_1_1
+  room.level=3
+  const substitutes=['夜刀','黑角','克洛丝']
+  room.slots=['芬','香草','锡兰'].map((operatorId,index)=>({
+    occupant:{kind:'operator' as const,operatorId},groupId:null,replacements:[substitutes[index]!],
+  }))
+  const schedule=compileRosterSchedule(workspace,{idleOperators:[]})
+  const fang=id('芬'),vanilla=id('香草'),ceylon=id('锡兰')
+  const report=simulateSchedule(schedule,{
+    schedulingModel:'mower-alpha',sampleHours:12,maxStepHours:.25,recordSegments:true,
+    consumptionOverrides:{[fang]:5,[vanilla]:3,[ceylon]:1.7},
+  })
+  expect(report.success,JSON.stringify(report.diagnostics)).toBe(true)
+  const seen=new Set<string>()
+  for(let i=0;i+1<report.segments.length;i++){
+    const s=report.segments[i]!,next=report.segments[i+1]!,resident=s.bedOccupants.dormitory_1_1
+    if(!resident||![fang,vanilla,ceylon].includes(resident)||resident!==next.bedOccupants.dormitory_1_1)continue
+    const dt=s.end-s.start,m=s.morale[resident]!
+    if(dt<.001||m+dt*5>=24)continue
+    seen.add(resident)
+    expect((next.morale[resident]!-m)/dt).toBeCloseTo(resident===ceylon?5:4.55,8)
+  }
+  expect(seen).toEqual(new Set([fang,vanilla,ceylon]))
+})
+
 it.each(['mower-default','mower-alpha'] as const)('refreshes %s Lumen recovery on power exhaustion while keeping the selected recipient',schedulingModel=>{
   const workspace=recoveryWorkspace(['流明','闪灵','芬','香草'])
   const power=workspace.mainPlan.facilities.room_1_3

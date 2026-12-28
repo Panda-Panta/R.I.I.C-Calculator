@@ -7,7 +7,7 @@ import {MowerOperatorState} from './mowerOperatorState'
 import {mowerReplacementReservations} from './mowerReplacementCoordination'
 import type {MowerSchedulingData} from './mowerSchedulingData'
 import {mowerRestingBindingGroups,mowerSharedReplacements,mowerSameGroupPrimaryReplacement} from './mowerSharedGroups'
-import {MowerTask,MOWER_TASK_TYPES as T,fromMowerMicros,toMowerMicros,roundMowerMicros,type MowerTaskQueue} from './mowerTaskQueue'
+import {clearMowerExecutionFailure,MowerTask,MOWER_TASK_TYPES as T,fromMowerMicros,toMowerMicros,roundMowerMicros,type MowerTaskQueue} from './mowerTaskQueue'
 
 export interface MowerReplacementCheckTarget {room:string;index:number;owner:string;cover:string}
 type Observation=[room:string,index:number,mood:number|null,timeMicros:number|null,rate:number|null]
@@ -277,7 +277,7 @@ export function syncMowerReplacementChecks(data:MowerSchedulingData,queue:MowerT
   if(previous&&!task.retainsExecution&&(previous.environment!==snapshot.environment||!obsEqual(prior,observation)&&!cover.moodIsPrediction&&cover.timeStampMicros!==undefined&&finiteMood(cover.mood)&&(cover.mood<=cover.lowerLimit||rateChanged)||previous.revision!==snapshot.revision))task.timeMicros=Math.min(task.timeMicros,data.nowMicros)
   check.source=snapshot
   if(check.failure&&!snapshotsEqual(check.failure.snapshot,snapshot)){
-   delete check.failure;delete task.executionFailure;task.executionRetained=true
+   delete check.failure;clearMowerExecutionFailure(task,data._isPrivateRoster());task.executionRetained=true
   }
  }
  if(remove)queue.tasks=tasks.filter(task=>!remove!.has(task))

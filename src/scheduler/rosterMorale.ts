@@ -101,10 +101,12 @@ export function createIndexedMoraleScratch(keys: readonly string[], indices: Rea
   const byId: Record<string, number> = Object.create(null)
   const previous: string[] = [], slots: number[] = []
   const seen = new Uint8Array(keys.length), advance = new Int32Array(keys.length)
+  const moving = { index: new Int32Array(keys.length), count: 0 }
   const fill = (s: RuntimeState, work: Readonly<Record<string, number>>, recovery: Readonly<Record<string, number>>) => {
     const { positions, beds, fiammetta } = s.config
     const count = beds.length + positions.length
     const ids: string[] = [], rates: number[] = []
+    moving.count = 0
     seen.fill(0)
     // Beds win during transfers. Clear a departed operator only if it hasn't
     // already appeared in an earlier slot, including a slot with rate zero.
@@ -126,6 +128,9 @@ export function createIndexedMoraleScratch(keys: readonly string[], indices: Rea
       if (!Number.isFinite(rate)) throw new Error(`Non-finite morale rate: ${id}`)
       byId[id] = rate === 0 ? 0 : rate
       if (rate === 0) continue
+      // Keep every active rate for event queries and saved endpoints. Ordinary
+      // integration need not revisit an exact endpoint with an outward rate.
+      if (rate < 0 ? values[idx] !== 0 : values[idx] !== 24) moving.index[moving.count++] = ids.length
       advance[ids.length] = idx
       ids.push(id)
       rates.push(rate)
@@ -134,7 +139,7 @@ export function createIndexedMoraleScratch(keys: readonly string[], indices: Rea
     activeMoraleRatesCache.set(byId, { ids, rates, unsnappedZeroIds: [] })
     return byId
   }
-  return { keys, advance, fill }
+  return { keys, advance, fill, moving }
 }
 
 /** Fast internal derivative table for simulation hot loops with known work/recovery snapshots. */

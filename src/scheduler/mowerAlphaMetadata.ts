@@ -393,7 +393,7 @@ function hasClosingAutoFreeDorm(data:MowerSchedulingData,plan:MowerTaskPlan):boo
 }
 
 function hasPreferredRestoreCandidate(actual:MowerSchedulingData):boolean {
- const ops=actual.operatorList(),opMap=actual.operators,busy=actual.busyRestingNames,excl=actual.excludedCandidates,resProd=actual.reservedProductReplacements
+ const ops=actual._roleList('workers'),opMap=actual.operators,busy=actual.busyRestingNames,excl=actual.excludedCandidates,resProd=actual.reservedProductReplacements
  const hasBusy=busy.size>0,hasExcl=excl.size>0,hasResProd=resProd.size>0
  for(let i=0;i<ops.length;i++){
   const owner=ops[i]!
@@ -648,7 +648,7 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
  }
  if(generated.length)queue.tasks.push(...generated)
  let returning:Set<string>|undefined
- const opList=data.operatorList(),busyResting=data.busyRestingNames,hasBusyResting=busyResting.size>0
+ const opList=data._roleList('workers'),busyResting=data.busyRestingNames,hasBusyResting=busyResting.size>0
  for(let i=0;i<opList.length;i++){
   const op=opList[i]!
   if(op.currentRoom||!op.isHigh()||(op.room.charCodeAt(0)===100&&op.room.startsWith('dorm'))||(op.group&&data.canStandby(op))||(!op.hasNormalShift&&(!op.independentRest||mowerRestingBindingGroups(data,op).length))||waitingForActualGroup(op.name))continue

@@ -169,7 +169,7 @@ function computeRecoveryOrderPlan(data:MowerSchedulingData,room:string,names:str
 export function mowerRecoveryOrderPlan(data:MowerSchedulingData,room:string,names:string[],reserved:string[]=[]):string[]|undefined {
  return computeRecoveryOrderPlan(data,room,names,reserved)?.retained
 }
-export function ensureMowerDormRecovery(data:MowerSchedulingData,queue:MowerTaskQueue,task:MowerTask,room:string,names:string[],hooks:{arrangeTemporary:(names:string[])=>void}):boolean {
+export function ensureMowerDormRecovery(data:MowerSchedulingData,queue:MowerTaskQueue,task:MowerTask,room:string,names:string[],hooks:{arrangeTemporary:(names:string[])=>void},observed?:{current?:string[]}):boolean {
  if(!room.startsWith('dorm')||task.type===T.FIAMMETTA)return false
  const pending=task.dormRecoveryRestore
  const computed=computeRecoveryOrderPlan(data,room,names,undefined,excluded=>{
@@ -196,7 +196,9 @@ export function ensureMowerDormRecovery(data:MowerSchedulingData,queue:MowerTask
   }
  }
  if(!pending.includes(room))pending.push(room)
- let current=data.currentRoom(room,true)!
+ // The initial admission already read this room. Only an actual temporary
+ // arrangement changes its occupants, and its observed row must be verified.
+ let current=observed?.current??data.currentRoom(room,true)!
  const nLen=names.length,rLen=retained.length
  let matchesExpected=true
  for(let i=0;i<nLen;i++){if((i<rLen?retained[i]!:'')!==current[i]){matchesExpected=false;break}}
@@ -208,6 +210,7 @@ export function ensureMowerDormRecovery(data:MowerSchedulingData,queue:MowerTask
     throw new MowerArrangementError('Mower dorm recovery ordering observation failed '+JSON.stringify({room,expected,current}))
    }
   }
+  if(observed)observed.current=current
  }
  let matchesNames=true
  for(let i=0;i<nLen;i++){if(names[i]!==current[i]){matchesNames=false;break}}

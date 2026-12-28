@@ -2,7 +2,7 @@ import {mowerArrangementGroupTransitions,commitMowerGroupShifts} from './mowerSh
 // Port of default update_detail, refresh_dorm_time, correct_dorm and project_arrangements.
 // Source: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88 (MIT, Copyright 2021 Nano).
 import {hasRestingMood,EMPTY_DORM_MOOD_PEERS,MowerOperatorState} from './mowerOperatorState'
-import {MowerSchedulingData} from './mowerSchedulingData'
+import {MowerSchedulingData,type MowerDormState} from './mowerSchedulingData'
 import {toMowerMicros,fromMowerMicros,roundMowerMicros,MOWER_TASK_TYPES as T,type MowerTask,type MowerTaskPlan} from './mowerTaskQueue'
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set()
 // Reusable scratch buffers for projectMowerArrangements (non-reentrant).
@@ -53,6 +53,10 @@ export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:numb
  if(alpha&&(updateTime||roomChanged||indexChanged)&&data.dormMoodEstimates.size>0)data.dormMoodEstimates.delete(name)
  const wasResting=oldRoom.charCodeAt(0)===100&&oldRoom.startsWith('dorm')
  const previousBed=wasResting?data.getDormByName(name)?.[1]:undefined
+ // Clearing an automatic bed can change its own eligibility. Without a
+ // move or that reset, bed selection depends only on unchanged positions
+ // and group bindings; an ordinary read needs one lookup, even for keepers.
+ const sameBed=!roomChanged&&!indexChanged&&(!previousBed?.autoFree||previousBed.name!==name||data.plan[room]?.[index]==='Free')
  const retained=alpha&&previousBed?.name===name&&previousBed.position[0]===room&&previousBed.position[1]===index?previousBed.timeMicros:undefined
  const isDorm=room.charCodeAt(0)===100&&room.startsWith('dorm')
  const returned=alpha&&(oldRoom!==op.room||oldIndex!==op.index)&&room===op.room&&index===op.index
@@ -68,7 +72,7 @@ export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:numb
  }
  if(wasResting){
   if(!isDorm)op.depletionRate=0
-  if(previousBed?.name===name)previousBed.reset()
+  if(previousBed?.name===name&&(!alpha||!sameBed))previousBed.reset()
  }
  if(trueExhaustRooms.size===0||!trueExhaustRooms.has(room))op.exhaustTimeMicros=undefined
  if(roomChanged){op.currentRoom=room;onRoomChanged?.(op,!working&&!!room&&!isDorm)}
@@ -97,9 +101,7 @@ export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:numb
  else if(room&&!isDorm||mood>=24)op.restingFromTrain=false
  if(mood>=24)op.clearDormRecovery()
  if(isDorm){
-  // A fixed Free slot stays eligible after reset. Dynamic slots can depend
-  // on the previous occupant, so resolve them again after clearing the bed.
-  const bed=!roomChanged&&!indexChanged&&data.plan[room]?.[index]==='Free'?previousBed:data.getDormByName(name)?.[1]
+  const bed=sameBed?previousBed:data.getDormByName(name)?.[1]
   if(bed){bed.name=name;if(alpha)bed.timeMicros=retained;if(bed.timeMicros===undefined)return updateTime?index:undefined}
  }
  if(op.nativeName==='菲亚梅塔'&&(op.timeStampMicros===undefined||op.timeStampMicros<data.nowMicros))return updateTime?index:undefined
@@ -138,6 +140,17 @@ export function mowerRefreshDormTime(data:MowerSchedulingData,room:string,index:
   bed.timeMicros=op.mood!==24&&op.timeStampMicros!==undefined?op.timeStampMicros+roundMowerMicros((op.upperLimit-op.mood)*(timeMicros-op.timeStampMicros)/(24-op.mood)):timeMicros
  }
  if(trueExhaustRooms.size>0&&trueExhaustRooms.has(room))op.exhaustTimeMicros=Math.max(data.nowMicros,op.mood>0&&op.lowerLimit>0?data.nowMicros+roundMowerMicros((timeMicros-data.nowMicros)*(op.mood-op.lowerLimit)/op.mood):timeMicros)
+}
+/** An expired Free bed of a fully rested idle filler changes neither observation
+ * nor correction (including the sign of zero). Never extend across a deadline. */
+export function mowerSettledIdleBed(data:MowerSchedulingData,bed:MowerDormState):boolean {
+ // An external host may invalidate a mood reading between turns. Only the
+ // built-in simulator can carry observation and correction deadlines forward.
+ if(!data._isPrivateRoster()||!data.alpha||data.dormMoodEstimates.size||data.groupDorms.length||bed.timeMicros===undefined||!(bed.timeMicros<data.nowMicros))return false
+ const op=data.operators[bed.name]
+ return !!op&&op.operatorType==='low'&&!op.room&&!op.group&&!op.multiGroup&&
+  op.currentRoom===bed.position[0]&&op.currentIndex===bed.position[1]&&data.plan[op.currentRoom]?.[op.currentIndex]==='Free'&&
+  op.timeStampMicros!==undefined&&op.mood>=op.upperLimit&&Object.is(op.depletionRate,0)
 }
 export function mowerCorrectDorm(data:MowerSchedulingData):void {
  const ops=data.operators,alpha=data.alpha,nowMicros=data.nowMicros

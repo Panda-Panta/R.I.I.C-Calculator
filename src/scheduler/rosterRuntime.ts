@@ -835,12 +835,16 @@ export function advanceRosterSynced(
   lastMoraleBands: number[],
   computeBand: (mask: number, value: number) => number,
   endpointValues?: readonly number[],
+  moving?: { index: Int32Array; count: number },
 ): number {
   if (!Number.isFinite(hours) || hours <= 0) throw new Error('Roster advance must be finite and positive')
   const morale = s.morale
-  const len = activeIds.length
+  // A saved endpoint must restore every active value, including signed zero.
+  const subset = endpointValues ? undefined : moving
+  const len = subset ? subset.count : activeIds.length
   let flags = 0
-  for (let i = 0; i < len; i++) {
+  for (let k = 0; k < len; k++) {
+    const i = subset ? subset.index[k]! : k
     const idx = advIdx[i]!
     const prev = lastMoraleVals[idx]!
     const raw = endpointValues ? endpointValues[i]! : prev + activeRates[i]! * hours

@@ -30,6 +30,25 @@ function expectRetainedFullCharge(report:ScheduleSimulationReport,hours:number){
  expect(report.segments.reduce((total,segment)=>total+segment.end-segment.start,0)).toBeCloseTo(hours,8)
 }
 describe('time-dependent Mower schedule simulation',()=>{
+ it('matches the full physical clock at every boundary across exchanges and changes of duty',()=>{
+  const ws=createDefaultWorkspace()
+  const slot=(operatorId:string,replacements:string[]=[])=>({occupant:{kind:'operator' as const,operatorId},groupId:null,replacements})
+  ws.mainPlan.facilities.room_1_1.slots=[slot('砾'),slot('斑点',['芬'])]
+  ws.mainPlan.conf.workaholic=['砾']
+  ws.mainPlan.facilities.dormitory_1.slots=[slot('菲亚梅塔',['砾']),slot('闪灵'),{occupant:{kind:'free'},groupId:null,replacements:[]}]
+  const schedule=compileRosterSchedule(ws,{operatorMorale:{[id('砾')]:19.999999998,[id('斑点')]:0}})
+  const options={schedulingModel:'mower-alpha' as const,sampleHours:12.75,maxStepHours:.57,recordSegments:true}
+  const result=simulateSchedule(schedule,options)
+  // An observation host disables the indexed native advance, even if it
+  // contributes no events, rate overrides or extra boundaries.
+  const reference=simulateSchedule(schedule,options,undefined,()=>({rates:{},advance(){},diagnostics:[]}))
+  expect(result.success&&reference.success).toBe(true)
+  expect(result.events.filter(e=>e.type==='fiammetta').length).toBeGreaterThan(1)
+  expect(result.operators.find(o=>o.operatorId===id('芬'))!.substituteWorkHours).toBeGreaterThan(0)
+  expect(result.segments).toStrictEqual(reference.segments)
+  expect(result.operators).toStrictEqual(reference.operators)
+  expect(result.events).toStrictEqual(reference.events)
+ })
  it.each(['mower-default','mower-alpha'] as const)('records an explicitly selected %s model without changing caller options',schedulingModel=>{
   const options={sampleHours:.01,schedulingModel},before={...options}
   const report=simulateSchedule(scenario(),options)

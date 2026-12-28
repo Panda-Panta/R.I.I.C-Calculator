@@ -5,7 +5,7 @@ import {alphaPosition} from './mowerAlphaDorm'
 import {MowerTask,MOWER_TASK_TYPES as T} from './mowerTaskQueue'
 import {
  cancelMowerReleasedGroupTargets,completeMowerGroupConfirmation,enforceMowerGroupTargets,
- prepareMowerGroupExecutionTargets,rememberMowerGroupTargets,relocateMowerGroupTargets,type MowerGroupConfirmationTask,
+ prepareMowerGroupExecutionTargets,rememberMowerGroupTargets,relocateMowerGroupTargets,relocateAndCheckMowerGroupTargets,type MowerGroupConfirmationTask,
 } from './mowerGroupConfirmation'
 
 // Scenarios mirror ae9fc322 tests/group_shift_confirmation_tests.py:
@@ -24,6 +24,22 @@ function setup(){
 function at(op:MowerOperatorState,room:string,index:number){op.currentRoom=room;op.currentIndex=index}
 
 describe('Mower ae9fc322 observed group execution confirmation',()=>{
+ it('certifies only rows that need no further group repair after compaction',()=>{
+  const {data,task}=setup(),room='dormitory_1',choices=['Manager','A','R','Current','Free','']
+  let certified=0,repaired=0
+  for(const first of choices)for(const second of choices)for(const third of choices){
+   const row=[first,second,third]
+   task.plan[room]=row.slice()
+   task.groupShiftExpected={[alphaPosition('work',0)]:'R',[alphaPosition(room,0)]:'Manager',[alphaPosition(room,2)]:'A'}
+   const complete=relocateAndCheckMowerGroupTargets(task,room,row)
+   const changed=enforceMowerGroupTargets(data,task,room,row)
+   if(complete){expect(changed).toBe(false);certified++}
+   if(changed)repaired++
+   expect(task.groupShiftExpected[alphaPosition('work',0)]).toBe('R')
+  }
+  expect(certified).toBeGreaterThan(0)
+  expect(repaired).toBeGreaterThan(0)
+ })
  it('remembers both fixed work and recovery targets before execution without committing the group',()=>{
   const {data,task}=setup();rememberMowerGroupTargets(data,task)
   expect(task.groupShiftExpected).toEqual({[alphaPosition('work',0)]:'R',[alphaPosition('dormitory_1',1)]:'A'})
@@ -58,7 +74,7 @@ describe('Mower ae9fc322 observed group execution confirmation',()=>{
   const {data,task,operators}=setup();task.plan.dormitory_1=['Manager','R','A'];rememberMowerGroupTargets(data,task)
   Object.assign(operators.R,{restMoodLimit:true,mood:12,upperLimit:12})
   prepareMowerGroupExecutionTargets(data,task)
-  const agents=['Manager','A',''];relocateMowerGroupTargets(task,'dormitory_1',agents)
+  const agents=['Manager','A',''];expect(relocateMowerGroupTargets(task,'dormitory_1',agents)).toBeUndefined()
   expect(task.groupShiftExpected?.[alphaPosition('dormitory_1',1)]).toBe('A')
   expect(task.groupShiftExpected?.[alphaPosition('dormitory_1',2)]).toBeUndefined()
   expect(enforceMowerGroupTargets(data,task,'dormitory_1',agents)).toBe(false)

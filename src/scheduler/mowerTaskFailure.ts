@@ -3,7 +3,7 @@ import {prepareMowerCorrectionRecovery,refreshMowerDerivedCorrection} from './mo
 import {reconcileMowerRetainedRecovery} from './mowerRetainedRecovery'
 // Port of base_schedule task failure snapshots, Mower alpha 3ad69f15 (MIT).
 import {mowerDependencyGraphVersion,mowerReplacementDependencyNames,mowerReplacementReservations} from './mowerReplacementCoordination'
-import {MOWER_TASK_TYPES as T} from './mowerTaskQueue'
+import {clearMowerExecutionFailure,MOWER_TASK_TYPES as T} from './mowerTaskQueue'
 import type {RuntimeConfig,RuntimeState} from './rosterRuntime'
 import type {MowerSchedulingData} from './mowerSchedulingData'
 import type {MowerGroupBinding,MowerOperatorState} from './mowerOperatorState'
@@ -687,12 +687,12 @@ export function resumeMowerFailedTasks(state:RuntimeState,data:MowerSchedulingDa
    for(let j=0;j<task.waitingForcedRest.length;j++){if(held.has(task.waitingForcedRest[j]!)){stillHeld=true;break}}
    if(stillHeld)continue
    delete task.waitingForcedRest
-   delete task.executionFailure
+   clearMowerExecutionFailure(task,data._isPrivateRoster())
    task.executionRetained=true;changed=true
    continue
   }
   if((failure.reason.startsWith('组员尚未确认回满心情')||failure.reason.startsWith('需要回满的主班心情尚未满足要求'))&&prepareMowerCorrectionRecovery(data,task,tasks)){
-   delete task.executionFailure;task.coordinationDependencyWait=false;task.executionRetained=false;changed=true
+   clearMowerExecutionFailure(task,data._isPrivateRoster());task.coordinationDependencyWait=false;task.executionRetained=false;changed=true
    continue
   }
   const cached=failureCache.get(failure)
@@ -725,7 +725,7 @@ export function resumeMowerFailedTasks(state:RuntimeState,data:MowerSchedulingDa
    }
   }
   refreshMowerDerivedCorrection(data,task,tasks)
-  delete task.executionFailure;task.coordinationDependencyWait=false;task.executionRetained=true;changed=true
+  clearMowerExecutionFailure(task,data._isPrivateRoster());task.coordinationDependencyWait=false;task.executionRetained=true;changed=true
  }
  return changed
 }

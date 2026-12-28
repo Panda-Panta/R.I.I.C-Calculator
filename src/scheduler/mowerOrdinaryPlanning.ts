@@ -9,7 +9,7 @@ import {MowerExitError} from './mowerNativeErrors'
 import type {MowerTaskSchedulingOptions} from './mowerTaskScheduling'
 import {type MowerOperatorState,restingThresholdFor} from './mowerOperatorState'
 import {MowerDormState,type MowerSchedulingData} from './mowerSchedulingData'
-import {mowerActiveHighRestingCount,mowerAvailableFree,mowerAssignDorm,mowerAssignDormGroup,mowerAverageMood,mowerStandbyCandidates} from './mowerDormAssignment'
+import {mowerActiveHighRestingCount,mowerAvailableFree,mowerAssignDorm,mowerAssignDormGroup,mowerAverageMood,mowerStandbyCandidates,tryMowerPriorityDormAdmissions} from './mowerDormAssignment'
 import {planMowerMetadata} from './mowerMetadata'
 import {mowerDormCandidateMood,mowerDormCandidateMoodForOp} from './mowerDormMood'
 import {alphaPosition,alphaRestingTier,alphaSlotTakable,alphaFullDormFiller,mowerMatchReplacements,alphaPrioritizeRecovery} from './mowerAlphaDorm'
@@ -352,8 +352,11 @@ function alphaGetRestingPlan(data:MowerSchedulingData,names:readonly string[],ex
      if(maxPossibleBeds<requiredCount)continue
     }
    }
-   const projected=projectMowerArrangements(data,[allocation])
-   projectedAdmissions=mowerAssignDormGroup(projected,resting,activeTransitionGroups,undefined,allocation,reservedSlots)
+   projectedAdmissions=shared||hasQueued?undefined:tryMowerPriorityDormAdmissions(data,resting,allocation,reservedSlots)
+   if(!projectedAdmissions){
+    const projected=projectMowerArrangements(data,[allocation])
+    projectedAdmissions=mowerAssignDormGroup(projected,resting,activeTransitionGroups,undefined,allocation,reservedSlots)
+   }
    if(projectedAdmissions!==undefined){Object.assign(next,attemptPlan);break}
   }
   if(projectedAdmissions===undefined)return false
@@ -423,7 +426,7 @@ function hasOrdinaryRestCandidate(data:MowerSchedulingData,ops:readonly MowerOpe
 }
 function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean):MowerTaskPlan {
  if(data.policy.experimentalDormLogic)throw new Error('Experimental ordinary resting requires its source port')
- const ops=data.operatorList()
+ const ops=data.alpha?data._roleList('workers'):data.operatorList()
  if(data.alpha&&!hasOrdinaryRestCandidate(data,ops,!!options.hasActiveMastery)){
   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
   return {}
