@@ -7,6 +7,9 @@ export interface SegmentRecorder {
    * nested inputs must stay read-only, including after record returns.
    * Unmarked recorders can modify inputs and require fresh projections. */
   readonly readsInputsOnly?: true
+  /** This report receives numeric morale columns and immutable hourly
+   * evaluations. Direct calls and continuous warmup have no such guarantee. */
+  beginHourly?(rows: ScheduleSegment[]): void
   record(rows: ScheduleSegment[], start: number, end: number,
     work: Record<string, string> | undefined, beds: Record<string, string> | undefined,
     morale: Record<string, number>, keys: string[], values: number[] | undefined,

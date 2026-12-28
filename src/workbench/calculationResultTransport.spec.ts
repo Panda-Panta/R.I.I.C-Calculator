@@ -269,7 +269,42 @@ it('preserves holes and noncanonical segment fields with the ordinary transport'
   expect(completed).toStrictEqual(payload)
 })
 
-it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed'] as const)('rejects a corrupted segment %s before acknowledging it', async kind => {
+it('charges the same exact byte limit for a batch of deferred work and bed changes as for immediate decoding', async () => {
+  const messages = await capture(segmentReport().payload, 16384)
+  const run = messages.flatMap(m => m.type === 'result-chunk' ? m.records : []).find(r => r.kind === 'segment-run')
+  if (!run || run.kind !== 'segment-run' || run.count < 12) throw new Error('Expected a long packed run')
+  run.work = { 1: { ['__proto__']: '砾', 主岗: '甲😀' }, 10: {} }
+  run.beds = { 11: { 床位: '乙', '01': '' } }
+  const length = run.count * 2
+  const accept = (deferSegments: boolean, maxChunkBytes: number) => {
+    const receiver = createCalculationResultReceiver({ deferSegments })
+    receiver.accept({ type: 'result-start', version: 1, maxChunkBytes })
+    receiver.accept({ type: 'result-chunk', sequence: 0, records: [
+      { kind: 'open', key: null, container: 'object', entries: 2 },
+      { kind: 'open', key: 'result', container: 'object', entries: 2 },
+      { kind: 'open', key: 'simulationReport', container: 'object', entries: 1 },
+      { kind: 'open', key: 'segments', container: 'array', entries: length, length },
+    ] })
+    return receiver.accept({ type: 'result-chunk', sequence: 1, records: [run, { ...run, index: run.count }] })
+  }
+  // The regular receiver supplies the boundary independently of the fused check.
+  let low = 2048, high = 32768
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    try { accept(false, mid); high = mid }
+    catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('超过预算')) throw error
+      low = mid + 1
+    }
+  }
+  expect(accept(false, high)).toEqual({ acknowledge: 1 })
+  expect(accept(true, high)).toEqual({ acknowledge: 1 })
+  expect(() => accept(true, high - 1)).toThrow('超过预算')
+})
+
+it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed',
+  'missing-work', 'missing-beds', 'missing-first-slot', 'null-work', 'noncanonical-offset', 'nested-work-value',
+] as const)('rejects a corrupted segment %s before acknowledging it', async kind => {
   const receivers = [createCalculationResultReceiver(), createCalculationResultReceiver({ deferSegments: true })]
   for (const message of await capture(segmentReport().payload, 16384)) {
     const run = message.type === 'result-chunk' && message.records.find(r => r.kind === 'segment-run')
@@ -284,6 +319,12 @@ it.each(['index', 'count', 'buffer', 'oversized', 'header', 'offset', 'bad-bed']
     if (kind === 'header') Object.assign(run, { extra: true })
     if (kind === 'offset') run.work[run.count] = {}
     if (kind === 'bad-bed') Object.assign(run.beds, { 1: { slot: 7 } })
+    if (kind === 'missing-work') Reflect.deleteProperty(run, 'work')
+    if (kind === 'missing-beds') Reflect.deleteProperty(run, 'beds')
+    if (kind === 'missing-first-slot') Reflect.deleteProperty(run.first, 'occupants')
+    if (kind === 'null-work') Object.assign(run, { work: null })
+    if (kind === 'noncanonical-offset') Object.assign(run.work, { '01': { slot: '芬' } })
+    if (kind === 'nested-work-value') Object.assign(run.work, { 1: { ['__proto__']: { invalid: true } } })
     for (const receiver of receivers) {
       expect(() => receiver.accept(message)).toThrow(/时间段分块|超过预算/)
       expect(() => receiver.accept(message)).toThrow('已结束')
@@ -474,6 +515,27 @@ it('supports replacement before first read and frozen reports', async () => {
       expect(report.segments).toBe(report.segments)
     }
   }
+})
+
+it('keeps a deferred report independent of changed slots and edits to a later result', async () => {
+  async function receive(payload: CalculationResultPayload) {
+    const receiver = createCalculationResultReceiver({ deferSegments: true })
+    let complete: CalculationResultPayload | undefined
+    for (const message of await capture(payload, 16384, true)) complete = receiver.accept(message).complete
+    return complete!.result.simulationReport!
+  }
+  const { payload, segments } = segmentReport()
+  const original = structuredClone(segments)
+  const earlier = await receive(payload)
+  segments[12]!.occupants.a = '保留'
+  segments[12]!.bedOccupants.b = '变更'
+  const later = await receive(payload)
+  expect(later.segments).toStrictEqual(segments)
+  later.segments[12]!.occupants.a = '手改'
+  later.segments[12]!.bedOccupants.b = '手改'
+  expect(Object.getOwnPropertyDescriptor(earlier, 'segments')?.get).toBeTypeOf('function')
+  expect(earlier.segments).toStrictEqual(original)
+  expect(later.segments[13]).toStrictEqual(original[13])
 })
 
 it.each([true, false])('rejects index overlap before ACK, packed block first %s', async packedFirst => {

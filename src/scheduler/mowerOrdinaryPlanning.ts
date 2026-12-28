@@ -414,36 +414,42 @@ function atRestThreshold(op:MowerOperatorState,mood:number,policy:MowerSchedulin
  const threshold=(op.upperLimit-op.lowerLimit)*restingThresholdFor(op,policy)+op.lowerLimit
  return mood<=(op.customMoodLimit?threshold:Math.floor(threshold))
 }
-/** The common negative pass needs no sorted list. A positive pass still ranks all
- * workers, including those that can affect capacity without taking a bed. */
-function hasOrdinaryRestCandidate(data:MowerSchedulingData,mastery:boolean):boolean {
+/** Workers ahead of a request can close ordinary or workshop admissions even
+ * when they are not themselves eligible. Keep that whole prefix and every tie.
+ * Public callers and a pending metadata pass can still change the limits. */
+function lastOrdinaryRequestGap(data:MowerSchedulingData,mastery:boolean,metadataPrepared:boolean):number|undefined {
  const indices=data._ordinaryRoster()?.rest,ops=data.operatorList()
  if(indices){
+  let last:number|undefined
   for(let i=0;i<indices.length;i++){
    const op=ops[indices[i]!]!
    if(op.isResting()||op.currentRoom==='factory'||mastery&&(op.room==='train'||op.currentRoom==='train'))continue
    const mood=mowerDormCandidateMoodForOp(data,op)
-   if(mood!==undefined&&atRestThreshold(op,mood,data.policy))return true
+   if(mood===undefined||!atRestThreshold(op,mood,data.policy))continue
+   if(!metadataPrepared)return Infinity
+   const gap=mood-op.lowerLimit
+   if(last===undefined||gap>last)last=gap
   }
-  return false
+  return last
  }
  for(let i=0;i<ops.length;i++){
   const op=ops[i]!
   if(!highRestingOperator(data,op)||!ordinaryRestAllowed(op,mastery))continue
   const mood=mowerDormCandidateMoodForOp(data,op)
-  if(mood!==undefined&&atRestThreshold(op,mood,data.policy))return true
+  if(mood!==undefined&&atRestThreshold(op,mood,data.policy))return Infinity
  }
- return false
+ return undefined
 }
 function resting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean):MowerTaskPlan {
  if(data.policy.experimentalDormLogic)throw new Error('Experimental ordinary resting requires its source port')
- if(data.alpha&&!hasOrdinaryRestCandidate(data,!!options.hasActiveMastery)){
+ const lastGap=data.alpha?lastOrdinaryRequestGap(data,!!options.hasActiveMastery,metadataPrepared):Infinity
+ if(lastGap===undefined){
   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)
   return {}
  }
- return rankResting(data,queue,options,metadataPrepared,data.alpha?data._roleList('workers'):data.operatorList())
+ return rankResting(data,queue,options,metadataPrepared,data.alpha?data._roleList('workers'):data.operatorList(),lastGap)
 }
-function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean,ops:readonly MowerOperatorState[]):MowerTaskPlan {
+function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:MowerRestingOptions,metadataPrepared:boolean,ops:readonly MowerOperatorState[],lastGap:number):MowerTaskPlan {
  const now=data.nowMicros
  if(data.alpha){
   const hasActiveMastery=!!options.hasActiveMastery,policy=data.policy,owned=data._isPrivateRoster()
@@ -453,7 +459,7 @@ function rankResting(data:MowerSchedulingData,queue:MowerTaskQueue,options:Mower
    if(!highRestingOperator(data,op))continue
    const mood=owned?mowerDormCandidateMoodForOp(data,op):mowerDormCandidateMood(data,op.name)
    // Unknown observations always sorted last and never participated in capacity.
-   if(mood!==undefined)highOps.push({op,mood})
+   if(mood!==undefined&&(lastGap===Infinity||!(mood-op.lowerLimit>lastGap)))highOps.push({op,mood})
   }
   // Keep the pre-metadata observation and use the post-metadata lower limit.
   if(!metadataPrepared)planMowerMetadata(data,queue,options.dependencyReturn)

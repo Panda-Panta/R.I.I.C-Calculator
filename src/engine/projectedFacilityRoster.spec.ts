@@ -24,8 +24,8 @@ function setup() {
   const active = new Set([...config.rooms.flatMap(r => r.operatorIds), ...config.controlOperatorIds, id('年')])
   const morale = new Map([[id('年'), 1], [id('夕'), 13]])
   const project = createFrameGlobalContext()
-  const read = () => {
-    const result = project(config, active, morale)
+  const read = (sameWork = false) => {
+    const result = project(config, active, morale, sameWork)
     expect(result).toEqual(buildRiicGlobalContext(config, active, morale))
     return result
   }
@@ -94,5 +94,53 @@ describe('projected facility rosters', () => {
     expect(updated.presentOperators.map(o => o.name)).toContain('塞雷娅')
     config.operatorRecords = undefined
     expect(read().effectivePowerStations.eunectesBonus).toBe(2)
+  })
+
+  it('refreshes only the dorm span on successive bed moves, with exact resource details and assignment order', () => {
+    const { config, read } = setup()
+    config.facilities.recycle = 0
+    config.facilities.dormitories = [3, 5]
+    config.facilityOperatorIds.dormitories = [[id('爱丽丝')], []]
+    config.facilityOperatorIds.reception = [id('塞雷娅')]
+    const initial = read()
+    const changeBeds = (...rooms: string[][]) => {
+      config.facilityOperatorIds.dormitories = rooms.map(room => room.map(id))
+      config.dormitoryOccupantCount = rooms.reduce((sum, room) => sum + room.length, 0)
+      return read(true)
+    }
+    const first = changeBeds(['车尔尼', '年'], ['塑心', '电弧', '森西'])
+    expect(first.effectivePowerStations).toBe(initial.effectivePowerStations)
+    expect(first.suiFacilities).toBe(2)
+    expect(first.eliteFacilities - initial.eliteFacilities).toBe(1)
+    expect(first.dreamLayers).toBe(0)
+    expect(first.monsterCuisine).toBe(5)
+    expect(first.thoughtChain.effective).toBe(43)
+    expect(first.silentResonance.effective).toBe(46)
+    const second = changeBeds([], ['爱丽丝', '年', '令'])
+    expect(second.effectivePowerStations).toBe(initial.effectivePowerStations)
+    expect(second.dreamLayers).toBe(5)
+    expect(second.suiFacilities).toBe(2)
+    expect(second.thoughtChain.effective).toBe(41)
+    expect(second.silentResonance.effective).toBe(41)
+    expect(first.silentResonance.effective).toBe(46)
+    expect(initial.thoughtChain.effective).toBe(35)
+    // A transient duplicate needs full resting precedence and de-duplication.
+    const overlap = changeBeds(['迷迭香'], ['迷迭香'])
+    expect(overlap.presentOperators.filter(o => o.name === '迷迭香')).toHaveLength(1)
+    expect(overlap.effectivePowerStations).not.toBe(initial.effectivePowerStations)
+    expect(changeBeds(['爱丽丝'], [])).toEqual(initial)
+  })
+
+  it.each(['鸿雪', '乌有'])('tracks %s when dorm occupancy or Durin membership changes', operator => {
+    const { config, active, read } = setup()
+    config.facilities.recycle = 0
+    config.rooms[1]!.operatorIds = [id('黑键'), id(operator)]
+    active.add(id(operator))
+    const initial = read()
+    config.facilityOperatorIds.dormitories = [[id('杜林'), id('爱丽丝')]]
+    config.dormitoryOccupantCount = 2
+    const moved = read(true)
+    if (operator === '鸿雪') expect(moved.durinGoldProductionLines - initial.durinGoldProductionLines).toBe(1)
+    else expect(moved.worldlyFireworks - initial.worldlyFireworks).toBe(1)
   })
 })

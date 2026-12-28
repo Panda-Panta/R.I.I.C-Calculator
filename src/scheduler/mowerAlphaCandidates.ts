@@ -313,9 +313,14 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
  const hasFreeBlacklist=data.freeBlacklist.length>0,nowMicros=data.nowMicros,alpha=data.alpha
  const support=data.currentOperator('train',0)?.name
  const indices=data._ordinaryRoster()?.idle,opList=data.operatorList()
- const origRecovering:string[]=[],estRecovering:string[]=[],fullOps:string[]=[],specialUnknown:string[]=[]
+ const recovering:{name:string;tier:number;gap:number;mood:number;estimated:boolean}[]=[]
+ const fullOps:string[]=[],specialUnknown:string[]=[]
  const moods=new Map<string,number>(),tiers=new Map<string,number>()
  const getTier=(name:string):number=>{let v=tiers.get(name);if(v===undefined){v=alphaRestingTier(data,name);tiers.set(name,v)}return v}
+ const addRecovery=(op:MowerOperatorState,mood:number,estimated:boolean)=>{
+  const name=op.name,tier=alphaRestingTier(data,name,undefined,op)
+  if(!priorityOnly||tier<=3)recovering.push({name,tier,gap:mood-op.upperLimit,mood,estimated})
+ }
  let hasUnknown=false
  for(let i=0,len=indices?.length??opList.length;i<len;i++){
   const op=opList[indices?indices[i]!:i]!,name=op.name
@@ -329,23 +334,21 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
   if(noVacancies&&(mood===undefined||mood>=op.upperLimit))continue
   if(!hasRestingMood(op,nowMicros)){
    if(mood!==undefined&&mood<op.upperLimit&&(!noVacancies||mood<24)){
-    specialUnknown.push(name)
-    moods.set(name,mood)
-    if(mood<24){hasUnknown=true;estRecovering.push(name)}
+    if(mood<24){hasUnknown=true;addRecovery(op,mood,true)}
+    else{specialUnknown.push(name);moods.set(name,mood)}
    }else if(!noVacancies&&!isHigh&&!op.restMoodLimit){
     specialUnknown.push(name)
     if(mood!==undefined)moods.set(name,mood)
     if((mood??0)<24)hasUnknown=true
    }
   }else if(!isIdleRestCheckedOp(op)&&mood!==undefined&&mood<op.upperLimit){
-   origRecovering.push(name)
-   moods.set(name,mood)
+   addRecovery(op,mood,false)
   }else if(!noVacancies&&!isHigh&&!op.restMoodLimit){
    fullOps.push(name)
    if(mood!==undefined)moods.set(name,mood)
   }
  }
- if(noVacancies&&!origRecovering.length&&!estRecovering.length)return {plan,residents,vacancies}
+ if(noVacancies&&!recovering.length)return {plan,residents,vacancies}
  // When !noVacancies and !hasUnknown yet, check if ANY unregistered idle op has (mood ?? 0) < 24.
  // If so, `unknown` is true and `full` will never be reached — skip scanning all 360 unregistered ops!
  let defaultFullUnregistered:string[]|undefined
@@ -367,38 +370,10 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
    }
   }
  }
- const recKeys=new Map<string,[number,number]>()
- const getRecKey=(name:string):[number,number]=>{
-  let k=recKeys.get(name)
-  if(!k){k=[getTier(name),(moods.get(name)??24)-ops[name]!.upperLimit];recKeys.set(name,k)}
-  return k
- }
- // Preserve exact tie-breaking: origRecovering (in opList order) before estRecovering (in estimateKey order).
- if(estRecovering.length>1){
-  const estCache=new Map<string,[number,number,number]>()
-  const getEstKey=(name:string):[number,number,number]=>{
-   let k=estCache.get(name)
-   if(!k){const m=moods.get(name);k=[Number(isFullDynamicOp(data,ops[name],name,m)),m??24,getTier(name)];estCache.set(name,k)}
-   return k
-  }
-  estRecovering.sort((a,b)=>{const x=getEstKey(a),y=getEstKey(b);return x[0]-y[0]||x[1]-y[1]||x[2]-y[2]})
- }
- const recoveringOrigSet=noVacancies&&estRecovering.length?new Set(origRecovering):undefined
- const recovering:string[]=[]
- for(let i=0;i<origRecovering.length;i++){
-  const name=origRecovering[i]!,t=getTier(name)
-  if(priorityOnly&&t>3)continue
-  recovering.push(name)
-  recKeys.set(name,[t,(moods.get(name)??24)-ops[name]!.upperLimit])
- }
- for(let i=0;i<estRecovering.length;i++){
-  const name=estRecovering[i]!,t=getTier(name)
-  if(priorityOnly&&t>3)continue
-  recovering.push(name)
-  recKeys.set(name,[t,(moods.get(name)??24)-ops[name]!.upperLimit])
- }
- if(recovering.length>1)recovering.sort((a,b)=>compareAlphaKeys(getRecKey(a),getRecKey(b)))
- if(noVacancies&&!recovering.length)return {plan,residents,vacancies}
+ // At equal recovery keys, measured candidates retain registration order
+ // ahead of estimates. Every estimate here is below its personal cap, so
+ // only mood remains from the earlier full/mood/tier estimate ordering.
+ if(recovering.length>1)recovering.sort((a,b)=>a.tier-b.tier||a.gap-b.gap||Number(a.estimated)-Number(b.estimated)||(a.estimated?a.mood-b.mood:0))
  let full:string[]
  if(noVacancies||hasUnknown){
   full=[]
@@ -434,7 +409,6 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
   }
  }
  if(!recovering.length&&!hasUnknown&&!full.length)return {plan,residents,vacancies}
- const recoveryNames=noVacancies?undefined:(recovering.length?new Set(recovering):EMPTY_STRING_SET)
  const orderedIndices=orderMowerAlphaDormIndices(data)
  let beds:MowerDormState[]
  if(noVacancies){
@@ -471,8 +445,8 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
    occupant=ops[bed.name]!
    const occupantFiller=bIdx<fillerCount,residentTier=getTier(occupant.name)
    for(let r=0;r<recovering.length;r++){
-    const name=recovering[r]!,tier=recKeys.get(name)![0]
-    if(!occupantFiller&&(tier>=residentTier||tier>3&&recoveringOrigSet&&!recoveringOrigSet.has(name)))continue
+    const {name,tier,estimated}=recovering[r]!
+    if(!occupantFiller&&(tier>=residentTier||tier>3&&estimated))continue
     // The occupied-slot check includes the full takeover rule, including
     // mood, reservation and capacity checks against this tentative plan.
     if(alphaSlotTakable(data,bed,name,undefined,plan)){
@@ -482,10 +456,11 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
    if(!incoming)continue
   }else{
    for(let r=0;r<recovering.length;r++){
-    const name=recovering[r]!
+    const name=recovering[r]!.name
     if(mowerDormCapacityAllows(data,name,bed.position,plan)){incoming=name;recovering.splice(r,1);break}
    }
   }
+  const fromRecovery=!!incoming
   if(!incoming&&hasUnknown){incoming='Free';if(occupant)residents.push(occupant.name)}
   if(!incoming){
    if(fullCursor>=full.length)break
@@ -507,7 +482,7 @@ function alphaFill(data:MowerSchedulingData,pending:MowerTask[],emptyOnly:boolea
    }
    selected=best
    if(selected!==bed)beds.push(bed)
-   if(!recoveryNames!.has(incoming)&&ops[incoming])ops[incoming]!.dormMoodFallback=selected.position[0]
+   if(!fromRecovery&&ops[incoming])ops[incoming]!.dormMoodFallback=selected.position[0]
   }
   ;(plan[selected.position[0]]??=new Array<string>(data.plan[selected.position[0]]!.length).fill('Current'))[selected.position[1]]=incoming
  }

@@ -178,6 +178,23 @@ it('moves a lower-tier resident behind incoming high-priority residents without 
   expect(positions(final)).toEqual(together)
   expect(final.currentOperator('dormitory_1', 4)!.name).toBe('低优住客')
 })
+it('keeps the tie preference of a displaced first-bed resident for the next room', () => {
+  const data = fixture(false)
+  data.dormOrder = ['dormitory_1', 'dormitory_2', 'dormitory_1_low', 'dormitory_2_low']
+  resident(data, '原住客', 'dormitory_1', 2, 10, 'low')
+  data.operators.黑键!.restingPriority = 'low'
+  data.operators.黑键!.mood = 10
+  const plan = {
+    room_1_1: ['R0', 'R1'],
+    dormitory_1: ['Current', 'Current', '黑键', '绮良', '原住客']
+  }
+  const result = () => projectMowerArrangements(data, [alphaPrioritizeRecovery(data, plan)])
+  const tied = result()
+  expect(tied.currentOperator('dormitory_1', 2)!.name).toBe('绮良')
+  expect(tied.currentOperator('dormitory_2', 2)!.name).toBe('原住客')
+  data.operators.黑键!.mood = 9
+  expect(result().currentOperator('dormitory_2', 2)!.name).toBe('黑键')
+})
 it('promotes an unfinished resident after the first-bed resident leaves', () => {
   const data = fixture(false)
   resident(data, '离开者', 'dormitory_1', 2, 24)

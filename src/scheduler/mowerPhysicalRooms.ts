@@ -1,5 +1,6 @@
 import type {RuntimeState} from './rosterRuntime'
-import type {MowerSchedulingData} from './mowerSchedulingData'
+import type {MowerDormState,MowerSchedulingData} from './mowerSchedulingData'
+import {mowerRoomReadIndexes} from './mowerObservations'
 
 interface PhysicalSlot {
  key:string
@@ -12,6 +13,9 @@ interface PhysicalSlot {
 interface PhysicalRoom {
  names:string[]
  slots:PhysicalSlot[]
+ automaticReads?:number
+ // null has no bed. undefined requires live group or autoFree eligibility.
+ fixedBeds?:(MowerDormState|null|undefined)[]
 }
 
 /** Only the simulator owns these physical rosters. Observed operator
@@ -25,10 +29,18 @@ export class MowerPhysicalRooms {
  private size=0
  private readonly removed:PhysicalSlot[]=[]
  private changed=0
+ private readonly dorms:MowerDormState[]
+ private readonly groups:MowerDormState[]
+ private readonly dormCount:number
+ private readonly groupCount:number
  valid=false
  constructor(readonly data:MowerSchedulingData,state:RuntimeState,public epoch:number,work:ReadonlySet<string>) {
   this.occupants=state.occupants
   this.beds=state.bedOccupants
+  this.dorms=data.dorms
+  this.groups=data.groupDorms
+  this.dormCount=data.dorms.length
+  this.groupCount=data.groupDorms.length
   const plan=data.plan
   for(const room in plan){
    // The generic prefix scan can address more than one room on custom layouts.
@@ -39,8 +51,31 @@ export class MowerPhysicalRooms {
     slots.push({key,index,names,work:work.has(key),bed:false,order:0})
    }
    this.byRoom[room]={names,slots}
+   if(room.startsWith('dorm')){
+    const row=this.byRoom[room]!
+    row.fixedBeds=new Array(names.length).fill(null)
+    if(names.length<=30&&plan[room]!.every(name=>name==='Free'||data.operators[name])){
+     const mask=mowerRoomReadIndexes(data,room,undefined,[],true)
+     if(typeof mask==='number')row.automaticReads=mask
+    }
+   }
+  }
+  // A bed at a Free slot accepts every resident. Overlapping or
+  // conditional beds keep the exact ordered lookup for each observation.
+  for(const bed of this.dorms){
+   const [room,index]=bed.position,beds=this.byRoom[room]?.fixedBeds
+   if(beds)beds[index]=beds[index]===null&&plan[room]?.[index]==='Free'?bed:undefined
+  }
+  for(const bed of this.groups){
+   const [room,index]=bed.position,beds=this.byRoom[room]?.fixedBeds
+   if(beds)beds[index]=undefined
   }
   this.valid=this.load(this.occupants,false)&&this.load(this.beds,true)
+ }
+ /** Backup activation can replace the bed tables after constructing the roster. */
+ sameDormTables():boolean {
+  return this.dorms===this.data.dorms&&this.dormCount===this.dorms.length&&
+   this.groups===this.data.groupDorms&&this.groupCount===this.groups.length
  }
  private load(map:Record<string,string>,bed:boolean):boolean {
   for(const key in map){

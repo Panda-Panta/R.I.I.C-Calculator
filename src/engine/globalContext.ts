@@ -463,11 +463,242 @@ export function deriveCentralManufactureBonus(
   return { value, details: centralManufactureDetailsFor(value), unquantifiedSkills: EMPTY_STRINGS }
 }
 
-/** Only internal simulation projections own immutable per-facility lists. */
+interface WorkSnapshot {
+  context: RiicGlobalContext
+  stamp: number
+  prefix: number
+  suffix: number
+  sui: number
+  elite: number
+  rosmontis: boolean
+  ebenholz: boolean
+  whisperain: boolean
+  bassline: boolean
+  dusk: boolean
+  ling: boolean
+}
+
+interface FrameProjection {
+  roster: ProjectedFacilityRoster
+  work?: WorkSnapshot
+}
+
+/**
+ * This entry point is reserved for private simulator snapshots. The caller
+ * may prove the same work slots, products, active set, control morale bands,
+ * facility levels and overrides as the preceding call. Dorm occupants still
+ * affect perception, resonance, dream layers, cuisine and faction counts.
+ */
 export function createFrameGlobalContext() {
-  const projection = new ProjectedFacilityRoster(getSuiEliteFlags)
-  return (config: AppConfig, active: ReadonlySet<string>, morale: ReadonlyMap<string, number>) =>
-    resolveGlobalContext(config, active, morale, projection)
+  const frame: FrameProjection = { roster: new ProjectedFacilityRoster(getSuiEliteFlags) }
+  return (config: AppConfig, active: ReadonlySet<string>, morale: ReadonlyMap<string, number>, sameWork = false) => {
+    if (sameWork && frame.work !== undefined) {
+      const result = updateDormContext(config, morale, frame.roster, frame.work)
+      if (result !== undefined) return result
+    }
+    return resolveGlobalContext(config, active, morale, frame)
+  }
+}
+
+function updateDormContext(
+  config: AppConfig,
+  morale: ReadonlyMap<string, number>,
+  projection: ProjectedFacilityRoster,
+  work: WorkSnapshot,
+): RiicGlobalContext | undefined {
+  const previous = work.context
+  const workers = previous.presentOperators
+  const present = workers.slice(0, work.prefix)
+  let sui = work.sui, elite = work.elite, hasDormSpecial = false
+  const stamp = projection.begin(config, config.rooms.length + 1)
+  const dorms = config.facilityOperatorIds.dormitories
+  for (let i = 0; i < dorms.length; i++) {
+    const ids = dorms[i]!
+    const group = projection.bind(config, ids, true)
+    if (group.flags & 1) sui++
+    if (group.flags & 2) elite++
+    for (let j = 0; j < ids.length; j++) {
+      const slot = group.operators[j]!
+      // A duplicate could give resting precedence to an exhausted worker.
+      // Fall back before publishing any reused resources.
+      if (slot.work === work.stamp || slot.seen === stamp) return undefined
+      slot.seen = stamp
+      if (slot.record !== undefined) present.push(slot.record)
+      if (isDormResourceProvider(ids[j]!)) hasDormSpecial = true
+    }
+  }
+  for (let i = work.suffix; i < workers.length; i++) present.push(workers[i]!)
+  const resources = dormResources(config, morale, hasDormSpecial,
+    work.rosmontis, work.ebenholz, work.whisperain, work.bassline, work.dusk, work.ling)
+  return {
+    ...previous,
+    presentOperators: present,
+    assignedOperators: present,
+    suiFacilities: config.efficiencyResources.suiFacilities <= 0 ? sui : previous.suiFacilities,
+    eliteFacilities: elite,
+    ...resources,
+  }
+}
+
+function isDormResourceProvider(id: string): boolean {
+  return id === 'char_338_iris' || id === 'char_4047_pianst' || id === 'char_245_cello' || id === 'char_4143_sensi'
+}
+
+function dormResources(
+  config: AppConfig,
+  moraleValues: ReadonlyMap<string, number> | undefined,
+  hasDormSpecial: boolean,
+  rosmontisActive: boolean,
+  ebenholzActive: boolean,
+  whisperainActive: boolean,
+  basslineActive: boolean,
+  duskInControl: boolean,
+  lingHasSkill: boolean,
+) {
+  const dorms = config.facilityOperatorIds.dormitories
+  const records = config.operatorRecords
+  const operatorMorale = config.operatorMorale
+  const effRes = config.efficiencyResources
+  // Perception information, dream layers, direct silent resonance, and monster cuisine.
+  let perceptionValue = 0
+  let dreamLayers = 0
+  let perceptionDetails: string[] | null = null
+  if (rosmontisActive) {
+    perceptionValue += config.dormitoryOccupantCount
+    perceptionDetails = [`迷迭香 +${config.dormitoryOccupantCount}`]
+  }
+  if (ebenholzActive) {
+    perceptionValue += config.dormitoryOccupantCount
+    const text = `黑键 +${config.dormitoryOccupantCount}`
+    if (perceptionDetails === null) perceptionDetails = [text]
+    else perceptionDetails.push(text)
+  }
+  if (whisperainActive) {
+    const whisperain = Math.max(0, config.facilities.office - 1) * 10
+    perceptionValue += whisperain
+    const text = `絮雨 +${whisperain}`
+    if (perceptionDetails === null) perceptionDetails = [text]
+    else perceptionDetails.push(text)
+  }
+
+  let directResonanceValue = 0
+  let directResonanceDetails: string[] | null = null
+  let derivedMonsterCuisine = 0
+  const dormLevels = config.facilities.dormitories
+  if (hasDormSpecial) {
+    for (let index = 0; index < dorms.length; index++) {
+      const operatorIds = dorms[index]!
+      const level = dormLevels[index] ?? 0
+      let hasIris = false
+      let hasCzerny = false
+      let hasVirtuosa = false
+      let hasSenshi = false
+      for (let j = 0; j < operatorIds.length; j++) {
+        const id = operatorIds[j]!
+        if (id === 'char_338_iris') hasIris = true
+        else if (id === 'char_4047_pianst') hasCzerny = true
+        else if (id === 'char_245_cello') hasVirtuosa = true
+        else if (id === 'char_4143_sensi') hasSenshi = true
+      }
+      if (hasIris) {
+        const irisOp = records !== undefined ? (records['char_338_iris'] ?? OPERATOR_MAP.get('char_338_iris')) : OPERATOR_MAP.get('char_338_iris')
+        if (hasBuff(irisOp, 'dorm_rec_bd_n1_n2[000]')) {
+          dreamLayers += level
+          if (hasBuff(irisOp, 'dorm_rec_bd_n1[000]')) {
+            perceptionValue += level
+            const text = `爱丽丝 +${level}`
+            if (perceptionDetails === null) perceptionDetails = [text]
+            else perceptionDetails.push(text)
+          }
+        }
+      }
+      if (hasCzerny) {
+        const czernyOp = records !== undefined ? (records['char_4047_pianst'] ?? OPERATOR_MAP.get('char_4047_pianst')) : OPERATOR_MAP.get('char_4047_pianst')
+        if (hasBuff(czernyOp, 'dorm_rec_bd_n1[100]')) {
+          perceptionValue += level
+          const text = `车尔尼 +${level}`
+          if (perceptionDetails === null) perceptionDetails = [text]
+          else perceptionDetails.push(text)
+        }
+      }
+      if (hasVirtuosa) {
+        let amount = 0
+        if (operatorIds.length <= 1) {
+          if (operatorIds.length === 1) {
+            const id0 = operatorIds[0]!
+            if ((records !== undefined ? (records[id0] ?? OPERATOR_MAP.get(id0)) : OPERATOR_MAP.get(id0)) !== undefined) amount = 1
+          }
+        } else {
+          const seen = new Set<string>()
+          for (let j = 0; j < operatorIds.length; j++) {
+            const id = operatorIds[j]!
+            if (!seen.has(id) && (records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)) !== undefined) {
+              seen.add(id)
+              amount++
+            }
+          }
+        }
+        directResonanceValue += amount
+        const text = `塑心 +${amount}`
+        if (directResonanceDetails === null) directResonanceDetails = [text]
+        else directResonanceDetails.push(text)
+      }
+      if (hasSenshi) {
+        const senshiOp = records !== undefined ? (records['char_4143_sensi'] ?? OPERATOR_MAP.get('char_4143_sensi')) : OPERATOR_MAP.get('char_4143_sensi')
+        if (hasBuff(senshiOp, 'dorm_rec_bd_dungeon[000]')) {
+          derivedMonsterCuisine += level
+        }
+      }
+    }
+  }
+  if (basslineActive) {
+    const amount = Math.max(0, config.facilities.office - 1) * 15
+    directResonanceValue += amount
+    const text = `深律 +${amount}`
+    if (directResonanceDetails === null) directResonanceDetails = [text]
+    else directResonanceDetails.push(text)
+  }
+
+  if (duskInControl && (moraleValues?.get('char_2015_dusk') ?? operatorMorale['char_2015_dusk'] ?? 24) > 12) {
+    perceptionValue += 10
+    if (perceptionDetails === null) perceptionDetails = ['夕 +10']
+    else perceptionDetails.push('夕 +10')
+  }
+  if (lingHasSkill && (moraleValues?.get('char_2023_ling') ?? operatorMorale['char_2023_ling'] ?? 24) <= 12) {
+    perceptionValue += 10
+    if (perceptionDetails === null) perceptionDetails = ['令 +10']
+    else perceptionDetails.push('令 +10')
+  }
+
+  const perceptionDetailsFinal: readonly string[] = perceptionDetails ?? EMPTY_STRINGS
+  const directResonanceDetailsFinal: readonly string[] = directResonanceDetails ?? EMPTY_STRINGS
+  const silentResonanceDetails: readonly string[] = ebenholzActive
+    ? (directResonanceDetails === null
+        ? perceptionDetailsFinal
+        : perceptionDetails === null
+          ? directResonanceDetailsFinal
+          : [...perceptionDetails, ...directResonanceDetails])
+    : directResonanceDetailsFinal
+
+  const perceptionInformation: GlobalResourceValue =
+    perceptionValue === 0 && perceptionDetailsFinal === EMPTY_STRINGS
+      ? ZERO_RESOURCE
+      : resource(perceptionValue, 0, perceptionDetailsFinal)
+  const thoughtChainDerived = rosmontisActive ? perceptionValue : 0
+  const thoughtChain: GlobalResourceValue =
+    thoughtChainDerived === 0 && effRes.manufacturePerceptionInformation <= 0 && perceptionDetailsFinal === EMPTY_STRINGS
+      ? ZERO_RESOURCE
+      : resource(thoughtChainDerived, effRes.manufacturePerceptionInformation, perceptionDetailsFinal)
+  const silentResonanceDerived = (ebenholzActive ? perceptionValue : 0) + directResonanceValue
+  const silentResonance: GlobalResourceValue =
+    silentResonanceDerived === 0 && effRes.tradingPerceptionInformation <= 0 && silentResonanceDetails === EMPTY_STRINGS
+      ? ZERO_RESOURCE
+      : resource(silentResonanceDerived, effRes.tradingPerceptionInformation, silentResonanceDetails)
+
+  return {
+    dreamLayers, perceptionInformation, thoughtChain, silentResonance,
+    monsterCuisine: effRes.monsterCuisine > 0 ? effRes.monsterCuisine : derivedMonsterCuisine,
+  }
 }
 
 export function buildRiicGlobalContext(
@@ -482,8 +713,9 @@ function resolveGlobalContext(
   config: AppConfig,
   activeOperatorIds?: ReadonlySet<string>,
   moraleValues?: ReadonlyMap<string, number>,
-  projection?: ProjectedFacilityRoster,
+  frame?: FrameProjection,
 ): RiicGlobalContext {
+  const projection = frame?.roster
   const rooms = config.rooms
   const controlIds = config.controlOperatorIds
   const facOps = config.facilityOperatorIds
@@ -516,7 +748,7 @@ function resolveGlobalContext(
   // presence and assignment count an operator only once across all rooms.
   // The projection reuses only physical bindings. Activity is always current.
   let group: ReturnType<ProjectedFacilityRoster['bind']> | undefined
-  let flags = 0
+  let flags = 0, visitingDorm = false
   const beginFacility = (ids: readonly string[], reusable = true) => {
     group = projection?.bind(config, ids, reusable)
     flags = group?.flags ?? 0
@@ -531,6 +763,7 @@ function resolveGlobalContext(
       const slot = group.operators[index]!
       if (slot.seen === stamp) { hasOverlap = true; return slot.record }
       slot.seen = stamp!
+      if (!visitingDorm) slot.work = stamp!
       op = slot.record
     } else {
       op = records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)
@@ -665,16 +898,22 @@ function resolveGlobalContext(
   // Dormitory skills stay active at zero. Support facilities use zeroIds,
   // except recycling which also consumes current morale and the active set.
   let hasDormSpecial = false
+  const prefix = presentOperators.length
+  const prefixSui = derivedSuiFacilityCount, prefixElite = eliteFacilities
+  visitingDorm = true
   for (let i = 0; i < dorms.length; i++) {
     const dorm = dorms[i]!
     beginFacility(dorm)
     for (let j = 0; j < dorm.length; j++) {
       const id = dorm[j]!
       visit(id, j, true)
-      if (id === 'char_338_iris' || id === 'char_4047_pianst' || id === 'char_245_cello' || id === 'char_4143_sensi') hasDormSpecial = true
+      if (isDormResourceProvider(id)) hasDormSpecial = true
     }
     endFacility()
   }
+  visitingDorm = false
+  const suffix = presentOperators.length
+  const dormSui = derivedSuiFacilityCount - prefixSui, dormElite = eliteFacilities - prefixElite
   support(receptionIds)
   support(workshopIds)
   beginFacility(officeIds)
@@ -775,142 +1014,10 @@ function resolveGlobalContext(
     }
   }
 
-  // Perception information, dream layers, direct silent resonance, and monster cuisine.
-  let perceptionValue = 0
-  let dreamLayers = 0
-  let perceptionDetails: string[] | null = null
-  if (rosmontisActive) {
-    perceptionValue += config.dormitoryOccupantCount
-    perceptionDetails = [`迷迭香 +${config.dormitoryOccupantCount}`]
-  }
-  if (ebenholzActive) {
-    perceptionValue += config.dormitoryOccupantCount
-    const text = `黑键 +${config.dormitoryOccupantCount}`
-    if (perceptionDetails === null) perceptionDetails = [text]
-    else perceptionDetails.push(text)
-  }
-  if (whisperainActive) {
-    const whisperain = Math.max(0, config.facilities.office - 1) * 10
-    perceptionValue += whisperain
-    const text = `絮雨 +${whisperain}`
-    if (perceptionDetails === null) perceptionDetails = [text]
-    else perceptionDetails.push(text)
-  }
-
-  let directResonanceValue = 0
-  let directResonanceDetails: string[] | null = null
-  let derivedMonsterCuisine = 0
-  const dormLevels = config.facilities.dormitories
-  if (hasDormSpecial) {
-    for (let index = 0; index < dorms.length; index++) {
-      const operatorIds = dorms[index]!
-      const level = dormLevels[index] ?? 0
-      let hasIris = false
-      let hasCzerny = false
-      let hasVirtuosa = false
-      let hasSenshi = false
-      for (let j = 0; j < operatorIds.length; j++) {
-        const id = operatorIds[j]!
-        if (id === 'char_338_iris') hasIris = true
-        else if (id === 'char_4047_pianst') hasCzerny = true
-        else if (id === 'char_245_cello') hasVirtuosa = true
-        else if (id === 'char_4143_sensi') hasSenshi = true
-      }
-      if (hasIris) {
-        const irisOp = records !== undefined ? (records['char_338_iris'] ?? OPERATOR_MAP.get('char_338_iris')) : OPERATOR_MAP.get('char_338_iris')
-        if (hasBuff(irisOp, 'dorm_rec_bd_n1_n2[000]')) {
-          dreamLayers += level
-          if (hasBuff(irisOp, 'dorm_rec_bd_n1[000]')) {
-            perceptionValue += level
-            const text = `爱丽丝 +${level}`
-            if (perceptionDetails === null) perceptionDetails = [text]
-            else perceptionDetails.push(text)
-          }
-        }
-      }
-      if (hasCzerny) {
-        const czernyOp = records !== undefined ? (records['char_4047_pianst'] ?? OPERATOR_MAP.get('char_4047_pianst')) : OPERATOR_MAP.get('char_4047_pianst')
-        if (hasBuff(czernyOp, 'dorm_rec_bd_n1[100]')) {
-          perceptionValue += level
-          const text = `车尔尼 +${level}`
-          if (perceptionDetails === null) perceptionDetails = [text]
-          else perceptionDetails.push(text)
-        }
-      }
-      if (hasVirtuosa) {
-        let amount = 0
-        if (operatorIds.length <= 1) {
-          if (operatorIds.length === 1) {
-            const id0 = operatorIds[0]!
-            if ((records !== undefined ? (records[id0] ?? OPERATOR_MAP.get(id0)) : OPERATOR_MAP.get(id0)) !== undefined) amount = 1
-          }
-        } else {
-          const seen = new Set<string>()
-          for (let j = 0; j < operatorIds.length; j++) {
-            const id = operatorIds[j]!
-            if (!seen.has(id) && (records !== undefined ? (records[id] ?? OPERATOR_MAP.get(id)) : OPERATOR_MAP.get(id)) !== undefined) {
-              seen.add(id)
-              amount++
-            }
-          }
-        }
-        directResonanceValue += amount
-        const text = `塑心 +${amount}`
-        if (directResonanceDetails === null) directResonanceDetails = [text]
-        else directResonanceDetails.push(text)
-      }
-      if (hasSenshi) {
-        const senshiOp = records !== undefined ? (records['char_4143_sensi'] ?? OPERATOR_MAP.get('char_4143_sensi')) : OPERATOR_MAP.get('char_4143_sensi')
-        if (hasBuff(senshiOp, 'dorm_rec_bd_dungeon[000]')) {
-          derivedMonsterCuisine += level
-        }
-      }
-    }
-  }
-  if (basslineActive) {
-    const amount = Math.max(0, config.facilities.office - 1) * 15
-    directResonanceValue += amount
-    const text = `深律 +${amount}`
-    if (directResonanceDetails === null) directResonanceDetails = [text]
-    else directResonanceDetails.push(text)
-  }
-
-  if (duskInControl && (moraleValues?.get('char_2015_dusk') ?? operatorMorale['char_2015_dusk'] ?? 24) > 12) {
-    perceptionValue += 10
-    if (perceptionDetails === null) perceptionDetails = ['夕 +10']
-    else perceptionDetails.push('夕 +10')
-  }
   const lingHasSkill = lingInControl && hasBuff(lingOp, 'control_costToBD[000]')
-  if (lingHasSkill && (moraleValues?.get('char_2023_ling') ?? operatorMorale['char_2023_ling'] ?? 24) <= 12) {
-    perceptionValue += 10
-    if (perceptionDetails === null) perceptionDetails = ['令 +10']
-    else perceptionDetails.push('令 +10')
-  }
-
-  const perceptionDetailsFinal: readonly string[] = perceptionDetails ?? EMPTY_STRINGS
-  const directResonanceDetailsFinal: readonly string[] = directResonanceDetails ?? EMPTY_STRINGS
-  const silentResonanceDetails: readonly string[] = ebenholzActive
-    ? (directResonanceDetails === null
-        ? perceptionDetailsFinal
-        : perceptionDetails === null
-          ? directResonanceDetailsFinal
-          : [...perceptionDetails, ...directResonanceDetails])
-    : directResonanceDetailsFinal
-
-  const perceptionInformation: GlobalResourceValue =
-    perceptionValue === 0 && perceptionDetailsFinal === EMPTY_STRINGS
-      ? ZERO_RESOURCE
-      : resource(perceptionValue, 0, perceptionDetailsFinal)
-  const thoughtChainDerived = rosmontisActive ? perceptionValue : 0
-  const thoughtChain: GlobalResourceValue =
-    thoughtChainDerived === 0 && effRes.manufacturePerceptionInformation <= 0 && perceptionDetailsFinal === EMPTY_STRINGS
-      ? ZERO_RESOURCE
-      : resource(thoughtChainDerived, effRes.manufacturePerceptionInformation, perceptionDetailsFinal)
-  const silentResonanceDerived = (ebenholzActive ? perceptionValue : 0) + directResonanceValue
-  const silentResonance: GlobalResourceValue =
-    silentResonanceDerived === 0 && effRes.tradingPerceptionInformation <= 0 && silentResonanceDetails === EMPTY_STRINGS
-      ? ZERO_RESOURCE
-      : resource(silentResonanceDerived, effRes.tradingPerceptionInformation, silentResonanceDetails)
+  const { dreamLayers, perceptionInformation, thoughtChain, silentResonance, monsterCuisine } =
+    dormResources(config, moraleValues, hasDormSpecial, rosmontisActive, ebenholzActive,
+      whisperainActive, basslineActive, duskInControl, lingHasSkill)
 
   // Gold production lines.
   let derivedAdditionalGoldLines = 0
@@ -1068,6 +1175,7 @@ function resolveGlobalContext(
         }
 
   // Facility level total.
+  const dormLevels = config.facilities.dormitories
   let dormLevelSum = 0
   for (let i = 0; i < dormLevels.length; i++) dormLevelSum += dormLevels[i]!
   const facilities = config.facilities
@@ -1086,7 +1194,7 @@ function resolveGlobalContext(
     ? [...trainingIds, ...trainingExtra]
     : trainingIds
 
-  return {
+  const result: RiicGlobalContext = {
     presentOperators,
     assignedOperators: resolvedAssignedOperators,
     woodCatnip,
@@ -1102,9 +1210,7 @@ function resolveGlobalContext(
     engineeringRobots: Math.min(64, facilityLevels),
     effectivePowerStations,
     tradeStationCount,
-    monsterCuisine: effRes.monsterCuisine > 0
-      ? effRes.monsterCuisine
-      : derivedMonsterCuisine,
+    monsterCuisine,
     worldlyFireworks,
     suiFacilities: needSui ? derivedSuiFacilityCount : effRes.suiFacilities,
     droneCapacity: effRes.droneCapacity,
@@ -1113,4 +1219,19 @@ function resolveGlobalContext(
     centralManufactureDetails: centralManufactureDetailsFor(centralManufactureBonus),
     unquantifiedControlSkills: EMPTY_STRINGS,
   }
+
+  if (frame !== undefined) {
+    // Pozëmka reads physical Durins and Mr. Nothing uses dorm occupancy
+    // for worldly fireworks. Keep those and any overlap on the full path.
+    frame.work = !hasOverlap && assignedOperators === null && !pozemkaActive && !wuYouActive &&
+      !recycleIds.length && !extraWorkplaceIds.length && !zeroLen
+      ? {
+          context: result, stamp: stamp!, prefix, suffix,
+          sui: derivedSuiFacilityCount - dormSui, elite: eliteFacilities - dormElite,
+          rosmontis: rosmontisActive, ebenholz: ebenholzActive, whisperain: whisperainActive,
+          bassline: basslineActive, dusk: duskInControl, ling: lingHasSkill,
+        }
+      : undefined
+  }
+  return result
 }

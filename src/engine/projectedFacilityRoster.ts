@@ -6,6 +6,7 @@ interface OperatorSlot {
   record: OperatorRecord | undefined
   flags: number
   seen: number
+  work: number
 }
 
 interface Facility {
@@ -29,13 +30,13 @@ export class ProjectedFacilityRoster {
 
   constructor(private readonly flagsFor: (record: OperatorRecord) => number) {}
 
-  begin(config: AppConfig): number {
+  begin(config: AppConfig, index = 0): number {
     if (this.records !== config.operatorRecords) {
       this.facilities.length = 0
       this.slots.clear()
       this.records = config.operatorRecords
     }
-    this.index = 0
+    this.index = index
     return ++this.revision
   }
 
@@ -49,7 +50,7 @@ export class ProjectedFacilityRoster {
       let slot = this.slots.get(id)
       if (!slot) {
         const record = operatorFor(config, id)
-        slot = {record, flags: record === undefined ? 0 : this.flagsFor(record), seen: 0}
+        slot = {record, flags: record === undefined ? 0 : this.flagsFor(record), seen: 0, work: 0}
         this.slots.set(id, slot)
       }
       operators.push(slot)

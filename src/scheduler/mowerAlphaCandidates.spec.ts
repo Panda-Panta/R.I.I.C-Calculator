@@ -21,6 +21,29 @@ function inventoryData() {
 }
 
 describe('large-library dorm candidate ordering', () => {
+  it('breaks equal recovery gaps by observation source, estimated mood and registration order', () => {
+    const names = ['estimate-A', 'estimate-B', 'observed-A', 'observed-B', 'estimate-C']
+    const operators: Record<string, MowerOperatorState> = {}
+    const estimates = new Map<string, [number, number]>()
+    for (const [index, name] of names.entries()) {
+      const upperLimit = [24, 19, 24, 20, 19][index]!
+      const estimated = name.startsWith('estimate')
+      operators[name] = new MowerOperatorState({
+        name, upperLimit, mood: upperLimit - 7, timeStampMicros: estimated ? undefined : 0
+      })
+      if (estimated) estimates.set(name, [upperLimit - 7, 0])
+    }
+    const data = new MowerSchedulingData({
+      alpha: true, nowMicros: 0, operators, dormMoodEstimates: estimates,
+      plan: { dormitory_1: names.map(() => 'Free') },
+      dorms: names.map((_, index) => new MowerDormState(['dormitory_1', index]))
+    })
+    const fill = () => planMowerAlphaDormFill(data, new MowerTaskQueue())?.dormFillPlan.dormitory_1
+    expect(fill()).toEqual(['observed-A', 'observed-B', 'estimate-B', 'estimate-C', 'estimate-A'])
+    data.dormMoodEstimates.set('estimate-A', [16, 0])
+    expect(fill()).toEqual(['estimate-A', 'observed-A', 'observed-B', 'estimate-B', 'estimate-C'])
+  })
+
   it('orders equal peer estimates by recovery status, personal limit and registration order', () => {
     const data = inventoryData()
     for (let i = 0; i < 200; i++) {

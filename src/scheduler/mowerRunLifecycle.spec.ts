@@ -48,3 +48,47 @@ describe('October 24 native stale-task preservation',()=>{
   expect(queue.tasks).toEqual([release])
  })
 })
+
+describe('entry scan and stale wake boundaries',()=>{
+ it.each([false,true])('preserves stale skill work and respects which versions rebuild it (alpha=%s)',alpha=>{
+  const q=new MowerTaskQueue(),skill=new MowerTask({type:T.SKILL_UPGRADE})
+  q.tasks=[skill]
+  prepareMowerRunEntry(q,900_000_001,alpha)
+  expect(q.tasks[0]).toBe(skill)
+  expect(q.tasks.map(t=>t.timeMicros)).toEqual(alpha?[0]:[0,900_000_001])
+ })
+ it('ignores failed skills and ideal orders when deciding whether an entry task is needed',()=>{
+  const q=new MowerTaskQueue(),skill=new MowerTask({type:T.SKILL_UPGRADE})
+  skill.executionFailure={reason:'unavailable',rooms:[],snapshot:{intent:'',observations:{}}}
+  const order=new MowerTask({type:T.RUN_ORDER}),refresh=new MowerTask({type:T.REFRESH_TIME})
+  const now=900_000_001
+  q.tasks=[order,refresh,skill]
+  expect(nextMowerRunRecoveryMicros(q,now,true,{adjustForRunOrders:false})).toBe(now+1)
+  prepareMowerRunEntry(q,now,true,{adjustForRunOrders:false})
+  expect(q.tasks.slice(0,3)).toEqual([order,refresh,skill])
+  expect(q.tasks[3]?.timeMicros).toBe(now)
+ })
+ it('rebuilds one microsecond after the stale threshold and keeps later alpha work in order',()=>{
+  const q=new MowerTaskQueue(),stale=new MowerTask({type:T.SHIFT_OFF})
+  const clue=new MowerTask({time:1,type:T.CLUE}),held=new MowerTask({time:0,type:T.NOT_SPECIFIC})
+  held.executionRetained=true
+  const future=new MowerTask({time:2,type:T.RUN_ORDER})
+  q.tasks=[clue,stale,held,future]
+  const initial=q.tasks
+  prepareMowerRunEntry(q,900_000_000,true)
+  expect(q.tasks).toBe(initial)
+  expect(nextMowerRunRecoveryMicros(q,1,true)).toBe(900_000_001)
+  prepareMowerRunEntry(q,900_000_001,true)
+  expect(q.tasks.slice(0,-1)).toEqual([clue,held,future])
+  expect(q.tasks[q.tasks.length-1]?.timeMicros).toBe(900_000_001)
+ })
+ it('uses a peer wake when the first ordinary task is a protected alpha return',()=>{
+  const q=new MowerTaskQueue(),held=new MowerTask({type:T.SHIFT_ON})
+  held.groupShiftExpected={slot:'A'}
+  const due=new MowerTask({type:T.SHIFT_OFF})
+  due.timeMicros=1234
+  q.tasks=[held,due]
+  expect(nextMowerRunRecoveryMicros(q,1200,true)).toBe(1234)
+  expect(nextMowerRunRecoveryMicros(q,1234,true)).toBe(900_001_235)
+ })
+})

@@ -10,7 +10,7 @@ import {type MowerSchedulingData,MowerDormState} from './mowerSchedulingData'
 import {projectMowerArrangements} from './mowerObservations'
 import type {MowerTaskPlan} from './mowerTaskQueue'
 import {mowerDormCandidateMood,mowerDormCandidateMoodForOp} from './mowerDormMood'
-import {alphaPosition,alphaFullDormFiller,alphaRestingTier,alphaRestingKey,compareAlphaKeys,alphaBedTakeoverAllowed} from './mowerDormPolicy'
+import {alphaPosition,alphaFullDormFiller,alphaRestingTier,alphaRestingKey,compareAlphaKeys,alphaBedTakeoverAllowed,alphaDormExcluded} from './mowerDormPolicy'
 
 export {alphaPosition,alphaFullDynamicCandidate,alphaFullDormFiller,alphaRestingTier,alphaRestingKey,compareAlphaKeys,alphaBedTakeoverAllowed} from './mowerDormPolicy'
 export {mowerMatchReplacements} from './mowerSharedGroups'
@@ -186,6 +186,32 @@ function projectFixedRecoveryBeds(data:MowerSchedulingData,plans:readonly MowerT
  }
  return {dorms,operators}
 }
+interface RecoveryRank {name:string;raw:number;level:number;gap:number}
+const compareRecovery=(a:RecoveryRank,b:RecoveryRank)=>a.raw-b.raw||a.gap-b.gap
+
+/** Only the resident tie-break changes between rooms. Stable promotion must
+ * include later ties too: a resident displaced now may win the next slot. */
+function promoteResidents(ranked:RecoveryRank[],start:number,residents:string|ReadonlySet<string>,ordered:boolean):number {
+ const matches=(name:string)=>typeof residents==='string'?residents===name:residents.has(name)
+ if(!ordered){
+  // Non-finite public limits may produce a non-transitive comparator.
+  if(start)ranked.splice(0,start)
+  ranked.sort((a,b)=>compareRecovery(a,b)||Number(matches(b.name))-Number(matches(a.name)))
+  return 0
+ }
+ for(let i=start+1;i<ranked.length;i++){
+  const item=ranked[i]!
+  if(!matches(item.name))continue
+  let dest=i
+  while(dest>start){
+   const prev=ranked[dest-1]!
+   if(compareRecovery(prev,item)!==0||matches(prev.name))break
+   ranked[dest--]=prev
+  }
+  ranked[dest]=item
+ }
+ return start
+}
 /** Allocate recovery tiers in configured bed order; equal tiers retain actual beds. */
 export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskPlan,preceding:MowerTaskPlan=EMPTY_PLAN,reservedSlots:ReadonlySet<string>=EMPTY_STRING_SET,reservedNames:ReadonlySet<string>=EMPTY_STRING_SET,configurationChanged=false):MowerTaskPlan{
  const hasPlan=hasOwnKeys(plan),hasPreceding=hasOwnKeys(preceding)
@@ -232,19 +258,14 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
  }
  const orderedIndices=orderMowerAlphaDormIndices(projected)
  const projDorms=fixed?.dorms??projected.dorms,projOps=fixed?.operators??projected.operators
- const rawTierCache=new Map<string,number>()
- const getRawTier=(name:string)=>{
-  let v=rawTierCache.get(name)
-  if(v===undefined){v=alphaRestingTier(projected,name,undefined,projOps[name]);rawTierCache.set(name,v)}
-  return v
- }
+ const readExclusionOnly=projected.canReadDormPrioritiesWithoutCaching()
  const effectiveBeds:MowerDormState[]=[],hasReservedNames=reservedNames.size>0
  for(let i=0;i<orderedIndices.length;i++){
   const bed=projDorms[orderedIndices[i]!]!
   if(!projected.effectiveFreeSlot(bed))continue
   effectiveBeds.push(bed)
   const op=projOps[bed.name]
-  if(bed.name&&(!op||(hasReservedNames&&reservedNames.has(bed.name))||projected.freeRoomExcluded(bed.name,op)||projected.restMoodComplete(bed.name,op)||getRawTier(bed.name)===7))(lockedRooms??=new Set<string>()).add(bed.position[0])
+  if(bed.name&&(!op||(hasReservedNames&&reservedNames.has(bed.name))||projected.freeRoomExcluded(bed.name,op)||projected.restMoodComplete(bed.name,op)||(readExclusionOnly?alphaDormExcluded(projected,bed.name,op):alphaRestingTier(projected,bed.name,undefined,op)===7)))(lockedRooms??=new Set<string>()).add(bed.position[0])
  }
  const beds=lockedRooms?effectiveBeds.filter(b=>!lockedRooms.has(b.position[0])):effectiveBeds
  const bedCount=beds.length
@@ -270,32 +291,35 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
   else groups.push([i])
  }
  const fillerTier=8
- const tierCache=new Map<string,number>(),keyCache=new Map<string,[number,number]>()
+ const ranks=new Map<string,RecoveryRank>(),unplaced:RecoveryRank[]=[]
  const projNow=projected.nowMicros
- const tier=(name:string)=>{
-  if(!name)return fillerTier
-  let v=tierCache.get(name)
-  if(v===undefined){
-   const op=projOps[name]!
-   v=hasRestingMood(op,projNow)&&restingMood(op,projNow)>=op.upperLimit?fillerTier:getRawTier(name)
-   tierCache.set(name,v)
-  }
-  return v
- }
- const restingKey=(name:string):[number,number]=>{
-  let k=keyCache.get(name)
-  if(!k){const op=projOps[name];k=[getRawTier(name),((op?mowerDormCandidateMoodForOp(projected,op,name):mowerDormCandidateMood(projected,name))??24)-(op?.upperLimit??24)];keyCache.set(name,k)}
-  return k
- }
- const names:string[]=[]
- const desired=new Array<number>(bedCount)
+ let ordered=true
  for(let i=0;i<bedCount;i++){
-  const n=beds[i]!.name
-  if(n)names.push(n)
-  desired[i]=tier(n)
+  const name=beds[i]!.name
+  if(!name)continue
+  let rank=ranks.get(name)
+  if(!rank){
+   const op=projOps[name]!,raw=alphaRestingTier(projected,name,undefined,op)
+   const level=hasRestingMood(op,projNow)&&restingMood(op,projNow)>=op.upperLimit?fillerTier:raw
+   const gap=(mowerDormCandidateMoodForOp(projected,op,name)??24)-(op.upperLimit??24)
+   if(!Number.isFinite(gap))ordered=false
+   ranks.set(name,rank={name,raw,level,gap})
+  }
+  unplaced.push(rank)
  }
- if(names.length>1)names.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b)))
- if(bedCount>1)desired.sort((a,b)=>a-b)
+ if(unplaced.length>1)unplaced.sort(compareRecovery)
+ // Active levels equal their raw tiers. Removing completed residents from
+ // this order gives both the sorted quotas and the initial recovery order.
+ const desired=new Array<number>(bedCount).fill(fillerTier),remaining:RecoveryRank[]=[]
+ let hasTies=false
+ for(let i=0;i<unplaced.length;i++){
+  const rank=unplaced[i]!
+  if(rank.level===fillerTier)continue
+  const prev=remaining[remaining.length-1]
+  if(prev&&compareRecovery(prev,rank)===0)hasTies=true
+  desired[remaining.length]=rank.level
+  remaining.push(rank)
+ }
  const allocated=new Array<string|undefined>(bedCount)
  const groupCount=groups.length
  // Each group is a contiguous slice of the sorted tiers. Consume one entry
@@ -305,14 +329,14 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
   for(let j=0;j<group.length;j++){
    const bedIdx=group[j]!,name=beds[bedIdx]!.name
    if(!name||allocated[bedIdx]!==undefined||actualNames[bedIdx]!==name)continue
-   const level=tier(name)
+   const rank=ranks.get(name)!,level=rank.level
    if(completedOnly&&level!==fillerTier)continue
-   const n=names.indexOf(name)
+   const n=unplaced.indexOf(rank)
    if(n<0)continue
    for(let k=0;k<group.length;k++){
     const slot=group[k]!
     if(desired[slot]!==level)continue
-    desired[slot]=-1;allocated[bedIdx]=name;names.splice(n,1)
+    desired[slot]=-1;allocated[bedIdx]=name;unplaced.splice(n,1)
     break
    }
   }
@@ -325,9 +349,9 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
    if(level<0||!includeFillers&&level===fillerTier)continue
    while(allocated[group[cursor]!]!==undefined)cursor++
    let n=0
-   while(n<names.length&&tier(names[n]!)!==level)n++
-   allocated[group[cursor++]!]=names[n]??''
-   if(n<names.length)names.splice(n,1)
+   while(n<unplaced.length&&unplaced[n]!.level!==level)n++
+   allocated[group[cursor++]!]=unplaced[n]?.name??''
+   if(n<unplaced.length)unplaced.splice(n,1)
    desired[slot]=-1
   }
  }
@@ -348,28 +372,31 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
  if(targetChanged){
   // A changed single-target owner releases equal-tier bed preservation across dorms.
   // Keep full-morale padding in its compatible quota; rank recovering residents first.
-  const remaining:string[]=[]
-  for(let i=0;i<bedCount;i++){const n=beds[i]!.name;if(n&&tier(n)!==fillerTier)remaining.push(n)}
-  for(let i=0;i<bedCount;i++){const n=allocated[i];if(n!==undefined&&tier(n)!==fillerTier)allocated[i]=undefined}
+  if(!ordered){
+   remaining.length=0
+   for(let i=0;i<bedCount;i++){const rank=ranks.get(beds[i]!.name);if(rank&&rank.level!==fillerTier)remaining.push(rank)}
+  }
+  let cursor=0
+  for(let i=0;i<bedCount;i++){const n=allocated[i];if(n&&ranks.get(n)!.level!==fillerTier)allocated[i]=undefined}
   for(let g=0;g<groupCount;g++){
    const group=groups[g]!
    if(group.length===1){
     const slot=group[0]!
     if(allocated[slot]!==undefined)continue
     const resident=actualNames[slot]!
-    // Keep the stable tie order for later rooms, even if this resident loses.
-    if(remaining.length>1)remaining.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b))||Number(b===resident)-Number(a===resident))
-    allocated[slot]=remaining.shift()
+    if(hasTies||!ordered)cursor=promoteResidents(remaining,cursor,resident,ordered)
+    allocated[slot]=remaining[cursor++]?.name
     continue
    }
-   const slots:number[]=[],residents=new Set<string>()
+   const slots:number[]=[],residents=hasTies||!ordered?new Set<string>():undefined
    for(let j=0;j<group.length;j++){
     const bedIdx=group[j]!
-    if(allocated[bedIdx]===undefined){slots.push(bedIdx);residents.add(actualNames[bedIdx]!)}
+    if(allocated[bedIdx]===undefined){slots.push(bedIdx);residents?.add(actualNames[bedIdx]!)}
    }
    if(!slots.length)continue
-   if(remaining.length>1)remaining.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b))||Number(residents.has(b))-Number(residents.has(a)))
-   const selected=remaining.splice(0,slots.length)
+   if(residents)cursor=promoteResidents(remaining,cursor,residents,ordered)
+   const selected:string[]=[]
+   for(let j=0;j<slots.length&&cursor<remaining.length;j++)selected.push(remaining[cursor++]!.name)
    for(let j=0;j<slots.length;j++){
     const bedIdx=slots[j]!,name=actualNames[bedIdx]!,index=selected.indexOf(name)
     if(index>=0){allocated[bedIdx]=name;selected.splice(index,1)}
@@ -380,19 +407,20 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
  }
  // Preserve protected rooms and occupied-bed tiers while keeping skill-bearing workers off multi-Free first beds.
  const providers:string[]=[]
- for(let i=0;i<bedCount;i++){const name=allocated[i];if(name&&projOps[name]?.singleRecoveryManager&&tier(name)!==fillerTier)providers.push(name)}
+ for(let i=0;i<bedCount;i++){const name=allocated[i];if(name&&projOps[name]?.singleRecoveryManager&&ranks.get(name)!.level!==fillerTier)providers.push(name)}
  if(providers.length){
   const allBeds=effectiveBeds,placed=new Set<string>()
-  if(providers.length>1)providers.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b)))
+  if(providers.length>1)providers.sort((a,b)=>compareRecovery(ranks.get(a)!,ranks.get(b)!))
   for(let p=0;p<providers.length;p++){
    const name=providers[p]!
    let sourceIdx=-1
    for(let i=0;i<bedCount;i++){if(allocated[i]===name){sourceIdx=i;break}}
-   const sourceCost=singleRecoveryBedCost(beds[sourceIdx]!,allBeds),nameTier=tier(name)
+   const sourceCost=singleRecoveryBedCost(beds[sourceIdx]!,allBeds),nameTier=ranks.get(name)!.level
+   if(!sourceCost){placed.add(name);continue}
    let destIdx=-1
    for(let i=0;i<bedCount;i++){
     const occupant=allocated[i]??''
-    if(!placed.has(occupant)&&singleRecoveryBedCost(beds[i]!,allBeds)<sourceCost&&(!occupant||tier(occupant)===nameTier)){destIdx=i;break}
+    if(!placed.has(occupant)&&(!occupant||ranks.get(occupant)!.level===nameTier)&&singleRecoveryBedCost(beds[i]!,allBeds)<sourceCost){destIdx=i;break}
    }
    if(destIdx>=0){allocated[sourceIdx]=allocated[destIdx]??'';allocated[destIdx]=name}
    placed.add(name)

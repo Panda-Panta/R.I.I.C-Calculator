@@ -139,12 +139,28 @@ export function packSegmentRun(
   return { kind: 'segment-run', first, index, count: end - index, work, beds, values: values.buffer }
 }
 
-function validChanges(changes: SlotChanges, count: number): boolean {
+type ChargeSlots = (offset: string, entries: number, units: number) => void
+
+function validChanges(changes: SlotChanges, count: number, charge?: ChargeSlots): boolean {
   if (!plain(changes)) return false
   for (const key of Object.keys(changes)) {
     const offset = Number(key), slots = changes[offset]
     if (!Number.isInteger(offset) || offset <= 0 || offset >= count || String(offset) !== key
-      || !plain(slots) || !Object.values(slots).every(v => typeof v === 'string')) return false
+      || !plain(slots)) return false
+    if (!charge) {
+      if (!Object.values(slots).every(v => typeof v === 'string')) return false
+      continue
+    }
+    // Structured-cloned maps have ordinary properties. Count UTF-16 units
+    // while checking the values, without making a second array of strings.
+    const keys = Object.keys(slots)
+    let units = 0
+    for (const slot of keys) {
+      const id = slots[slot]
+      if (typeof id !== 'string') return false
+      units += slot.length + id.length
+    }
+    charge(key, keys.length, units)
   }
   return true
 }
@@ -164,13 +180,13 @@ function restoreColumns(next: Record<string, number>, keys: string[], values: Fl
 }
 
 /** Check the complete block before acknowledging it, even for on-demand reports. */
-export function validateSegmentRun(length: number, next: number, run: SegmentRun) {
+export function validateSegmentRun(length: number, next: number, run: SegmentRun, charge?: ChargeSlots) {
   const { index, count, values, first } = run
   const keys = layout(first)
   if (!keys || index !== next || !Number.isSafeInteger(count) || count < 2 || count > maxRows
     || index + count > length || !(values instanceof ArrayBuffer)
     || values.byteLength !== (count - 1) * keys.width * Float64Array.BYTES_PER_ELEMENT) throw badRun()
-  if (!validChanges(run.work, count) || !validChanges(run.beds, count)) throw badRun()
+  if (!validChanges(run.work, count, charge) || !validChanges(run.beds, count, charge)) throw badRun()
   return keys
 }
 

@@ -6,6 +6,7 @@ import {checkpointMowerShift,originalMowerShift,rollbackMowerShift} from './mowe
 import {prepareMowerShiftCycle,type MowerShiftModel} from './mowerShiftCycle'
 import * as ordinary from './mowerOrdinaryPlanning'
 import * as correction from './mowerCorrection'
+import * as candidates from './mowerAlphaCandidates'
 import {commitMowerGroupShifts,mowerArrangementGroupTransitions} from './mowerSharedGroups'
 
 function fixture(){
@@ -94,6 +95,75 @@ describe('private shift preview',()=>{
   expect(task.backupShiftIntent).toEqual({room_1_1:['C','Current']})
   expect(data.operators.C!.currentRoom).toBe('room_1_2')
   expect(data.currentOperator('room_1_1',0)?.name).toBe('A')
+ })
+ it('keeps untouched Current rows and detaches the final arrangement from the original intent',()=>{
+  const {data,task,queue,model}=fixture()
+  data._usePrivateRoster()
+  const source=task.plan={room_1_1:['C','Current'],room_1_2:['Current'],dormitory_1:Array<string>(5).fill('Current')}
+  const original=structuredClone(source)
+  const checkpoint=checkpointMowerShift(data,task,queue,model)
+  expect(checkpoint.journal).toBeDefined()
+  const skipCorrection=vi.spyOn(correction,'mowerCorrectionPlan').mockReturnValue({})
+  try{prepareMowerShiftCycle(data,task,queue,model,{},undefined,checkpoint.journal)}
+  finally{skipCorrection.mockRestore()}
+  expect(task.plan).toEqual({room_1_1:['C','Current'],room_1_2:['Free']})
+  expect(task.backupShiftIntent).toEqual(original)
+  expect(task.backupShiftIntent!.room_1_1).not.toBe(source.room_1_1)
+  expect(task.backupShiftIntent!.dormitory_1).not.toBe(source.dormitory_1)
+  task.plan.room_1_1![0]='edited'
+  expect(task.backupShiftIntent).toEqual(original)
+  task.backupShiftIntent!.room_1_2![0]='edited'
+  expect(source).toEqual(original)
+  rollbackMowerShift(checkpoint,task,queue)
+  expect(task.plan).toEqual(original)
+ })
+ it('collects only appended ordinary requests across separate preview steps',()=>{
+  const {data,task,queue,other,model}=fixture()
+  data._usePrivateRoster()
+  task.plan={room_1_1:['Current','Current']}
+  other.ordinaryCoordination=true;other.coordinationRequestNames=['B']
+  const checkpoint=checkpointMowerShift(data,task,queue,model)
+  const extra=new MowerTask({type:T.SHIFT_OFF,plan:{room_1_1:['R','Current'],dormitory_1:['Current','Current','A','Current','Current']}})
+  extra.ordinaryCoordination=true;extra.coordinationRequestNames=['A','A','C']
+  const rest=vi.spyOn(ordinary,'mowerResting')
+   .mockImplementationOnce((_,local)=>{local.tasks.push(extra);return extra.plan})
+   .mockReturnValue({})
+  const reorder=vi.spyOn(ordinary,'mowerTryReorder').mockReturnValue({})
+  const skipCorrection=vi.spyOn(correction,'mowerCorrectionPlan').mockReturnValue({})
+  try{
+   prepareMowerShiftCycle(data,task,queue,model,{},undefined,checkpoint.journal)
+   expect(rest).toHaveBeenCalledTimes(2)
+  }finally{rest.mockRestore();reorder.mockRestore();skipCorrection.mockRestore()}
+  expect(task.backupShiftIntent).toEqual({room_1_1:['Current','Current']})
+  expect(task.plan.dormitory_1).toContain('A')
+  expect(task.coordinationRequestNames).toEqual(['A'])
+  expect(task.ordinaryCoordination).toBe(true)
+  expect(extra.coordinationRequestNames).toEqual(['A','A','C'])
+  expect(data.operators.A!.currentRoom).toBe('room_1_1')
+  expect(queue.tasks).toEqual([task,other])
+ })
+ it.each([false,true])('detects a repeated state and refreshes pending standby claims=%s',standby=>{
+  const {data,task,queue,other,model}=fixture()
+  data._usePrivateRoster()
+  task.plan={room_1_1:['A','Current']}
+  if(standby){
+   other.type=T.SHIFT_ON;other.plan={room_1_1:['Current','B']}
+   other.dormRecoveryRestore=['B']
+  }
+  const before=structuredClone(task),original=JSON.stringify(data)
+  const checkpoint=checkpointMowerShift(data,task,queue,model)
+  const rest=vi.spyOn(ordinary,'mowerResting').mockReturnValue({room_1_1:['A','Current']})
+  const reorder=vi.spyOn(ordinary,'mowerTryReorder').mockReturnValue({})
+  const reservations=vi.spyOn(candidates,'mowerDormTaskReservations')
+  try{
+   expect(()=>prepareMowerShiftCycle(data,task,queue,model,{},undefined,checkpoint.journal)).toThrow('完整换班预演出现循环')
+   expect(rest).toHaveBeenCalledTimes(1)
+   expect(reservations).toHaveBeenCalledTimes(standby?2:1)
+  }finally{rest.mockRestore();reorder.mockRestore();reservations.mockRestore()}
+  rollbackMowerShift(checkpoint,task,queue)
+  expect(structuredClone(task)).toEqual(before)
+  expect(queue.tasks).toEqual([task,other])
+  expect(JSON.stringify(data)).toBe(original)
  })
  it.each(['public','custom','backup','shared','missingField'] as const)('keeps eager copies for %s inputs and rolls back in-place edits',mode=>{
   const {data,task,queue,other,model}=fixture()
