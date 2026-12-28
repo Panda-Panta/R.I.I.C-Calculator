@@ -75,11 +75,14 @@ export function slotChangeCost(offset: number, slots: Record<string, string>, bu
   return 16 + String(offset).length * 6 + dataCost(slots, budget)
 }
 const runFields = ['kind', 'index', 'count', 'first', 'values', 'work', 'beds']
-function recordCost(record: CalculationDataRecord, budget: number) {
+function recordCost(record: CalculationDataRecord, budget: number, chargeChangesSeparately = false) {
   if (record.kind !== 'segment-run') return dataCost(record, budget)
   if (!(record.values instanceof ArrayBuffer) || Object.keys(record).length !== runFields.length || !runFields.every(key => own(record, key))) throw failure('时间段分块结构无效')
   const bytes = record.values.byteLength
-  return bytes > budget ? bytes : bytes + dataCost({ ...record, values: null }, budget - bytes)
+  if (bytes > budget) return bytes
+  const header = { ...record, values: null }
+  if (chargeChangesSeparately) header.work = header.beds = {}
+  return bytes + dataCost(header, budget - bytes)
 }
 
 interface EncodingContext {
@@ -326,21 +329,31 @@ export function createCalculationResultReceiver({ deferSegments = false } = {}) 
     Object.defineProperty(parent.value, key, { value, enumerable: true, writable: true, configurable: true })
     parent.received++
   }
-  function consume(record: CalculationDataRecord): void {
+  function consumeRun(record: SegmentRun, budget: number): number {
+    const frame = stack[stack.length - 1]
+    const defer = frame?.kind === 'container' && (!!frame.runs || (deferSegments && frame.received === 0 && stack.length === 4
+      && stack[1]?.key === 'result' && stack[2]?.key === 'simulationReport'))
+    let bytes = recordCost(record, budget, defer)
+    if (bytes > budget) throw failure('报告分块超过预算')
+    if (frame?.kind !== 'container' || frame.key !== 'segments' || !Array.isArray(frame.value) || frame.expected !== frame.value.length) throw failure('时间段分块层级无效')
+    if (defer) {
+      // The header already includes the two empty change maps. As in dataCost,
+      // each offset adds its key, one object, then a string pair per slot.
+      validateSegmentRun(frame.value.length, frame.received, record, (offset, entries, units) => {
+        bytes += 16 + offset.length * 6 + 32 + entries * 32 + units * 6
+        if (bytes > budget) throw failure('报告分块超过预算')
+      })
+      frame.runs ??= []
+      frame.runs.push(record)
+    } else {
+      appendSegmentRun(frame.value, frame.received, record)
+    }
+    frame.received += record.count
+    return bytes
+  }
+  function consume(record: Exclude<CalculationDataRecord, SegmentRun>): void {
     if (record.kind === 'value') assign(record.key, record.value)
-    else if (record.kind === 'segment-run') {
-      const frame = stack[stack.length - 1]
-      if (frame?.kind !== 'container' || frame.key !== 'segments' || !Array.isArray(frame.value) || frame.expected !== frame.value.length) throw failure('时间段分块层级无效')
-      if (frame.runs || (deferSegments && frame.received === 0 && stack.length === 4
-        && stack[1]?.key === 'result' && stack[2]?.key === 'simulationReport')) {
-        validateSegmentRun(frame.value.length, frame.received, record)
-        frame.runs ??= []
-        frame.runs.push(record)
-      } else {
-        appendSegmentRun(frame.value, frame.received, record)
-      }
-      frame.received += record.count
-    } else if (record.kind === 'open') {
+    else if (record.kind === 'open') {
       if (stack.length >= MAX_DEPTH || !Number.isSafeInteger(record.entries) || record.entries < 0) throw failure('报告容器计数无效')
       if (record.container !== 'array' && record.container !== 'object') throw failure('报告容器类型无效')
       if (record.container === 'array' && (!Number.isSafeInteger(record.length) || record.length! < 0 || record.length! > 0xffffffff)) throw failure('报告数组长度无效')
@@ -393,6 +406,10 @@ export function createCalculationResultReceiver({ deferSegments = false } = {}) 
         if (message.sequence !== chunks || !Array.isArray(message.records) || !message.records.length) throw failure('报告分块序号不连续或分块为空')
         let cost = ENVELOPE_BYTES
         for (const record of message.records) {
+          if (record.kind === 'segment-run') {
+            cost += consumeRun(record, maxChunkBytes - cost)
+            continue
+          }
           cost += recordCost(record, maxChunkBytes - cost)
           if (cost > maxChunkBytes) throw failure('报告分块超过预算')
           consume(record)

@@ -2,7 +2,7 @@ import {describe,expect,it} from 'vitest'
 import {mowerRegisteredDormPeers} from './mowerAlphaCandidates'
 import {mowerCorrectionPlan,type MowerCorrectionMeta} from './mowerCorrection'
 import {MowerOperatorState} from './mowerOperatorState'
-import {mowerResting} from './mowerOrdinaryPlanning'
+import {mowerResting,planMowerOrdinary} from './mowerOrdinaryPlanning'
 import {MowerDormState,MowerSchedulingData} from './mowerSchedulingData'
 import {MowerTaskQueue,toMowerMicros} from './mowerTaskQueue'
 
@@ -75,6 +75,28 @@ describe('ordinary correction with interleaved shift groups',()=>{
 })
 
 describe('ordinary roster invalidation',()=>{
+ it('keeps workshop checks and tied requests before the last eligible worker',()=>{
+  const run=(owned:boolean,available:number,workshopMood:number)=>{
+   const data=fixture(owned),queue=new MowerTaskQueue()
+   data.dorms.length=available
+   data.operators.A!.mood=workshopMood
+   data.operators.A!.workshop=true
+   data.operators.B!.mood=16
+   data.operators.C!.mood=16
+   data.policy.groupRestingThresholds={main:8/24,side:16/24}
+   const blocked:string[][]=[]
+   const plan=planMowerOrdinary(data,queue,{onBlocked:names=>blocked.push(names)})
+   return {plan,blocked,beds:data.dorms.map(b=>b.name),tasks:queue.tasks.map(t=>[t.type,t.metadata,t.plan,t.coordinationRequestNames])}
+  }
+  for(const available of [1,2,4])for(const mood of [8,8.000001,16,16.000001,20]){
+   const result=run(true,available,mood)
+   expect(result).toEqual(run(false,available,mood))
+   // A is above its own threshold but can still stop the later side group.
+   if(available===1&&mood>8&&mood<=16)expect(result.blocked).toEqual([])
+   if(available===1&&mood>16)expect(result.blocked).toEqual([['B','D']])
+   if(available===4)expect(result.plan?.work).toContain('RB')
+  }
+ })
  it('keeps projected group and replacement changes local even before first ordinary use',()=>{
   const data=fixture(true)
   data._roleList('workers')

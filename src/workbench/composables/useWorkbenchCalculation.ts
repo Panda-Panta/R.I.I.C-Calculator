@@ -1,5 +1,5 @@
 import { mowerAdvancedAssumptions } from '../../scheduler/mowerAdvancedSettings'
-import { computed, onBeforeUnmount, ref, toRaw, watch, type ComputedRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch, type ComputedRef } from 'vue'
 import { parseOperatorInventory, type OwnedOperatorInput } from '../../domain/operatorInventory'
 import { normalizeProductionWeights } from '../../domain/productionWeights'
 import type { CalculationWorkerMessage, CalculationProgress } from '../calculationWorker'
@@ -10,8 +10,7 @@ import type { ValidationResult } from '../validate'
 import { createCalculationBottleneckTracker, type CalculationBottleneckSummary, type CalculationOutcome } from '../calculationBottlenecks'
 import type { SimulationActivity } from '../../simulator/simulationActivity'
 import { createCalculationResultReceiver } from '../calculationResultTransport'
-
-const WORKER_IDLE_MS = 45_000
+import { createCalculationWorkerSlot } from '../calculationWorkerSlot'
 
 export interface CalculationSilence {
   seconds: number
@@ -36,9 +35,9 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
   const calculationBottleneckSummary = ref<CalculationBottleneckSummary | null>(null)
   let bottleneckTracker: ReturnType<typeof createCalculationBottleneckTracker> | undefined
   let calculationStarted = 0
-  let calculationWorker: Worker | null = null
+  const slot = createCalculationWorkerSlot(() => !isCalculating.value && !isGeneratingRoster.value)
+  onMounted(slot.preload)
   let lastRequestId = 0
-  let idleTimer: ReturnType<typeof setTimeout> | undefined
   let calculationTimer: ReturnType<typeof setInterval> | undefined
   const calculationTiming = computed(() => {
     const seconds = Math.floor(calculationElapsed.value)
@@ -51,29 +50,6 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
     return `已用 ${elapsed} · 约剩余 ${remaining < 60 ? `${remaining} 秒` : `${Math.ceil(remaining / 60)} 分钟`}`
   })
 
-  function releaseWorker(): void {
-    clearTimeout(idleTimer)
-    idleTimer = undefined
-    const worker = calculationWorker
-    calculationWorker = null
-    if (!worker) return
-    worker.onmessage = null
-    worker.onerror = null
-    worker.onmessageerror = null
-    worker.terminate()
-  }
-
-  function parkWorker(worker: Worker): void {
-    // Replace all per-run closures so neither the timer nor the idle worker
-    // retains the old receiver, inputs or report. Unexpected traffic retires it.
-    const retire = (): void => { if (idleTimer === timer) releaseWorker() }
-    const timer = setTimeout(retire, WORKER_IDLE_MS)
-    idleTimer = timer
-    worker.onmessage = retire
-    worker.onerror = retire
-    worker.onmessageerror = retire
-  }
-
   function stopCalculation(outcome?: CalculationOutcome, reusable = false): void {
     if (outcome && bottleneckTracker) {
       calculationBottleneckSummary.value = bottleneckTracker.finish({
@@ -82,8 +58,7 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
       })
     }
     bottleneckTracker = undefined
-    if (outcome === 'completed' && reusable && calculationWorker) parkWorker(calculationWorker)
-    else releaseWorker()
+    slot.finish(outcome === 'completed' && reusable)
     clearInterval(calculationTimer)
     calculationTimer = undefined
     isCalculating.value = false
@@ -115,6 +90,7 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
       return
     }
     calculationConfigOpen.value = true
+    slot.preload()
   }
 
   function handleConfirmCalculation(config: CalculationConfig): void {
@@ -219,13 +195,9 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
         },
       }
 
-      const reused = calculationWorker !== null
-      const worker = calculationWorker ?? new Worker(new URL('../calculationWorker.ts', import.meta.url), { type: 'module' })
-      clearTimeout(idleTimer)
-      idleTimer = undefined
-      calculationWorker = worker
+      const { worker, reused } = slot.acquire()
       const requestId = ++lastRequestId
-      const current = () => calculationWorker === worker && lastRequestId === requestId && idleTimer === undefined
+      const current = () => slot.current(worker) && lastRequestId === requestId
       const receiver = createCalculationResultReceiver({ deferSegments: true })
       const fail = (message: string) => {
         if (!current()) return

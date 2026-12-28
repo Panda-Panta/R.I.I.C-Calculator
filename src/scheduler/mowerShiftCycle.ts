@@ -19,7 +19,7 @@ import {projectMowerArrangements} from './mowerObservations'
 import {mowerResting,mowerTryReorder,type MowerRestingOptions} from './mowerOrdinaryPlanning'
 import {mowerCorrectionPlan} from './mowerCorrection'
 import {alphaPosition,alphaPrioritizeRecovery,alphaRestingTier} from './mowerAlphaDorm'
-import {MowerTask,MowerTaskQueue,MOWER_TASK_TYPES as T,toMowerMicros,type MowerTaskPlan} from './mowerTaskQueue'
+import {MowerTask,MowerTaskQueue,MOWER_TASK_TYPES as T,setMowerTaskType,toMowerMicros,type MowerTaskPlan} from './mowerTaskQueue'
 
 const ONE_MIN_MICROS=toMowerMicros(1/60)
 const EMPTY_TASKS:MowerTask[]=[]
@@ -37,10 +37,16 @@ function stripAllCurrentInPlace(plan:MowerTaskPlan):void {
   if(!hasActive)delete plan[room]
  }
 }
-function buildCycleSeenKey(conditions:readonly boolean[],explicitSlots:ReadonlySet<string>,unresolved:ReadonlySet<string>,simulation:MowerSchedulingData):string {
+function buildCycleSeenKey(conditions:readonly boolean[],explicitSlots:ReadonlySet<string>,unresolved:ReadonlySet<string>,simulation:MowerSchedulingData,initial?:MowerSchedulingData):string {
  let key=conditions.join(',')+'\x02'+(explicitSlots.size?[...explicitSlots].sort().join('\x01'):'')+'\x02'+(unresolved.size?[...unresolved].sort().join('\x01'):'')
- const simOps=simulation.operatorList()
- for(let i=0;i<simOps.length;i++){const op=simOps[i]!;key+='\x02'+op.name+'\x01'+op.currentRoom+'\x01'+op.currentIndex}
+ // A private no-swap replay keeps its entire roster. Unchanged positions are
+ // implicit in the same starting state throughout this cycle.
+ const simOps=simulation.operatorList(),before=initial?.operators
+ for(let i=0;i<simOps.length;i++){
+  const op=simOps[i]!,original=before?.[op.name]
+  if(original&&op.currentRoom===original.currentRoom&&op.currentIndex===original.currentIndex)continue
+  key+='\x02'+op.name+'\x01'+op.currentRoom+'\x01'+op.currentIndex
+ }
  return key
 }
 function hasAutoFreeBed(data:MowerSchedulingData):boolean {
@@ -360,8 +366,20 @@ function cancelledShiftLeavesOnlyDormFill(data:MowerSchedulingData,simulation:Mo
  return hasTarget
 }
 
+// Replay steps never enter a queue. Give them their own writable intent and
+// backup fields, without allocating failure, release, lock or retry state.
+type ShiftPreviewStep=Pick<MowerTask,
+ 'type'|'plan'|'groupShiftTransitions'|'dormFillPlan'|'simpleDormFill'|'backupExplicitSlots'|
+ 'backupGroup'|'backupShiftConditions'|'backupShiftIntent'|'previewReturnVeto'|
+ 'ordinaryCoordination'|'coordinationRequestNames'|'backupShiftActive'|'productShiftLocked'|'arrangementStarted'>
+function newShiftPreviewStep(type:MowerTask['type'],plan:MowerTaskPlan,explicitSlots:ReadonlySet<string>,dormFillPlan:MowerTaskPlan):ShiftPreviewStep{
+ return {type:setMowerTaskType(type),plan,groupShiftTransitions:{},dormFillPlan,simpleDormFill:false,
+  backupExplicitSlots:new Set(explicitSlots),ordinaryCoordination:false,coordinationRequestNames:[],
+  backupShiftActive:false,productShiftLocked:false,arrangementStarted:false}
+}
+
 /** Backup rules can invalidate only part of a previously batched ordinary departure. */
-function filterExhaustedOrdinaryIntent(data:MowerSchedulingData,rules:MowerSchedulingData,task:MowerTask,intent:MowerTaskPlan,transitions:Record<string,boolean>,explicitSlots:ReadonlySet<string>=task.backupExplicitSlots):boolean{
+function filterExhaustedOrdinaryIntent(data:MowerSchedulingData,rules:MowerSchedulingData,task:ShiftPreviewStep,intent:MowerTaskPlan,transitions:Record<string,boolean>,explicitSlots:ReadonlySet<string>=task.backupExplicitSlots):boolean{
  if(!task.ordinaryCoordination||task.backupShiftActive||task.productShiftLocked)return false
  const exhausted=mowerExhaustGroups(rules),reqNames=task.coordinationRequestNames
  if(!reqNames.length)return false
@@ -462,6 +480,9 @@ function retainedMowerBackupTransitions(data:MowerSchedulingData,effective:Mower
 
 /** Reproject ordinary migrations from physical state; retain only explicit tasks triggered in this preview. */
 export function prepareMowerShiftBackup(data:MowerSchedulingData,task:MowerTask,model:MowerShiftModel,pendingTasks?:MowerTask[]):void{
+ prepareStepBackup(data,task,model,pendingTasks)
+}
+function prepareStepBackup(data:MowerSchedulingData,task:ShiftPreviewStep,model:MowerShiftModel,pendingTasks?:MowerTask[]):void{
  delete task.previewReturnVeto
  data.backupExplicitTasks=model.explicitTasks??data.backupExplicitTasks
  if(!model.count||task.backupShiftActive||task.arrangementStarted||(task.type!==T.SHIFT_ON&&task.type!==T.SHIFT_OFF&&task.type!==T.EXHAUST_OFF&&task.type!==T.SELF_CORRECTION&&task.type!==T.RE_ORDER))return
@@ -551,6 +572,9 @@ function dormFillPlanHasName(dormFillPlan:MowerTaskPlan,name:string):boolean {
  return false
 }
 export function recordMowerDormAdmissions(data:MowerSchedulingData,step:MowerTask,previous:Map<string,[string,number]>):void{
+ recordStepDormAdmissions(data,step,previous)
+}
+function recordStepDormAdmissions(data:MowerSchedulingData,step:ShiftPreviewStep,previous:Map<string,[string,number]>):void{
  const plan=step.plan,ops=data.operators,fillPlan=step.dormFillPlan
  const isFillType=step.type===T.FILL_DORM||step.type===T.RELEASE_DORM
  const isShiftOffType=step.type===T.SHIFT_OFF||step.type===T.EXHAUST_OFF
@@ -697,7 +721,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   if(t.type===T.EXHAUST_OFF&&!t.backupGroupRequest&&!t.retainsExecution&&!hasOwnKeys(t.plan)){hasExhaustCandidate=true;break}
  }
  const pendingExhaust=hasExhaustCandidate?mowerExhaustTaskSignatures(data,pending,model.exhaustRoomContext?.(data)):EMPTY_EXHAUST_SIGS
- let simulation=projectMowerArrangements(data,[]),step=new MowerTask({type:task.type,plan:intent})
+ let simulation=projectMowerArrangements(data,[]),step=newShiftPreviewStep(task.type,intent,explicitSlots,clonePlan(task.dormFillPlan))
  // The private preview has just computed these transitions on this intent.
  step.groupShiftTransitions=journal&&!coalesced.length?task.groupShiftTransitions:mowerArrangementGroupTransitions(data,intent)
  const returningGroups=new Set<string>()
@@ -737,16 +761,16 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   step.ordinaryCoordination=reqList.length>0
  }
  const ordinaryRequests=new Set<string>(step.coordinationRequestNames)
- if(explicitSlots.size)for(const slot of explicitSlots)step.backupExplicitSlots.add(slot)
- clonePlanInto(step.dormFillPlan,task.dormFillPlan)
  const reservedPending:MowerTask[]=[]
+ let reservedNames:ReadonlySet<string>=EMPTY_STRING_SET,reservedSlots:ReadonlySet<string>=EMPTY_STRING_SET
+ let stableReservations=false
  const isDormReplacement=(name:string)=>{const op=simulation.operators[name];return !!op&&isDormRoom(op.currentRoom)&&simulation.dormReplacementForSlot(name,op.currentRoom,op.currentIndex)}
  const isMasteryBusy=(name:string)=>simulation.busyRestingNames.has(name)
  const restingOpts:MowerRestingOptions={...options,returning,returningGroups,isDormReplacement,isMasteryBusy}
  const hasOptReservedNames=!!options.reservedNames?.size,hasOptReservedSlots=!!options.reservedSlots?.size
  for(let pass=0;pass<64;pass++){
-  prepareMowerShiftBackup(simulation,step,model,pending)
-  // The step already owns its intent. Both completion paths below make a private working plan.
+  prepareStepBackup(simulation,step,model,pending)
+  // Save the first private intent even when later passes add corrections.
   if(pass===0){
    intent=step.backupShiftIntent??step.plan
    if(step.previewReturnVeto)task.previewReturnVeto=step.previewReturnVeto
@@ -760,19 +784,28 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   if(simulation===prevSim&&hasOwnKeys(step.groupShiftTransitions)&&(hasAutoFreeBed(simulation)||simulation.hasMultiGroup()))previousDormLayout=dormRebalanceSignature(simulation)
   commitMowerGroupShifts(simulation,step.groupShiftTransitions)
   if(step.backupExplicitSlots.size)for(const slot of step.backupExplicitSlots)explicitSlots.add(slot)
-  reservedPending.length=0
-  for(let i=0;i<pending.length;i++){
-   const t=pending[i]!
-   if(t.type!==T.SHIFT_ON||t.retainsExecution||t.backupShiftActive||t.productShiftLocked||t.dormRecoveryRestore.length||hasOwnKeys(t.groupShiftExpected))reservedPending.push(t)
-  }
-  let reservedNames:ReadonlySet<string>,reservedSlots:ReadonlySet<string>
-  if(reservedPending.length>0||hasOptReservedNames||hasOptReservedSlots){
-   const reserved=mowerDormTaskReservations(simulation,reservedPending)
-   if(hasOptReservedNames)for(const name of options.reservedNames!)reserved.names.add(name)
-   if(hasOptReservedSlots)for(const slot of options.reservedSlots!)reserved.slots.add(slot)
-   reservedNames=reserved.names;reservedSlots=reserved.slots
-  }else{
-   reservedNames=EMPTY_STRING_SET;reservedSlots=EMPTY_STRING_SET
+  if(!stableReservations){
+   // A private replay keeps both the clock and the real pending queue fixed.
+   // A retained SHIFT_ON in the reservation list can still depend on changing
+   // standby positions. Recompute whenever one survives the ordinary filter.
+   stableReservations=simple&&!hasOptReservedNames&&!hasOptReservedSlots
+   reservedPending.length=0
+   for(let i=0;i<pending.length;i++){
+    const t=pending[i]!
+    if(t.type===T.SHIFT_ON){
+     if(!t.retainsExecution&&!t.backupShiftActive&&!t.productShiftLocked&&!t.dormRecoveryRestore.length&&!hasOwnKeys(t.groupShiftExpected))continue
+     stableReservations=false
+    }
+    reservedPending.push(t)
+   }
+   if(reservedPending.length>0||hasOptReservedNames||hasOptReservedSlots){
+    const reserved=mowerDormTaskReservations(simulation,reservedPending)
+    if(hasOptReservedNames)for(const name of options.reservedNames!)reserved.names.add(name)
+    if(hasOptReservedSlots)for(const slot of options.reservedSlots!)reserved.slots.add(slot)
+    reservedNames=reserved.names;reservedSlots=reserved.slots
+   }else{
+    reservedNames=EMPTY_STRING_SET;reservedSlots=EMPTY_STRING_SET
+   }
   }
   let hasNonDormExplicit=false
   if(explicitSlots.size>0){
@@ -780,7 +813,9 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
     if(slot.length>0&&!isDormRoom(slot)&&slot.charCodeAt(0)!==0){hasNonDormExplicit=true;break}
    }
   }
-  const completed=hasNonDormExplicit?completeMowerBackupDepartureRecovery(simulation,step.plan,explicitSlots,reservedSlots,pending,false,true):clonePlan(step.plan)
+  // In a simple preview the ranking helpers either return the input unchanged
+  // or own the edited rows. Neither normalization nor replay writes a row.
+  const completed=hasNonDormExplicit?completeMowerBackupDepartureRecovery(simulation,step.plan,explicitSlots,reservedSlots,pending,false,true):simple?step.plan:clonePlan(step.plan)
   if(!completed)throw new MowerShiftPreviewError('副表下班干员尚无可用恢复床位，保留原任务')
   const reservedBeds=explicitSlots.size?(reservedSlots.size?new Set([...reservedSlots,...explicitSlots]):explicitSlots):reservedSlots
   const layoutChanged=simulation!==prevSim
@@ -792,6 +827,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   if(!normalizeMowerSharedArrangement(simulation,step.plan,directTransitions,explicitSlots))throw new MowerShiftPreviewError('绑组共享替班冲突，保留原任务并等待岗位释放')
   if(hasOwnKeys(step.plan)){
    if(!simple&&pending.length>0)suppressMowerRetainedArrangements(simulation,step.plan,pending,dependencyProofs)
+   else if(step.plan===intent)step.plan=stripMowerCurrent(step.plan)
    else stripAllCurrentInPlace(step.plan)
   }
   let returnPlan=step.plan
@@ -816,7 +852,10 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    const row=step.plan[room]!
    for(let i=0;i<row.length;i++){
     const name=row[i]!,op=simOpsMap[name]
-    if(op){if(!positions)positions=new Map();if(!positions.has(name))positions.set(name,[op.currentRoom,op.currentIndex])}
+    // Only incoming fillers and prior temporary residents can change admission.
+    if(!op||!op.temporaryDormFill&&(op.isHigh()||isDormRoom(op.currentRoom)))continue
+    positions??=new Map()
+    if(!positions.has(name))positions.set(name,[op.currentRoom,op.currentIndex])
    }
   }
   const returnTransitions=returnPlan===step.plan&&directTransitions?directTransitions:mowerArrangementGroupTransitions(simulation,returnPlan)
@@ -825,7 +864,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   // Initial correction can use a narrower return plan than the actual step.
   const stepTransitions=returnPlan===step.plan?returnTransitions:directTransitions??mowerArrangementGroupTransitions(simulation,step.plan)
   projectPlanInPlace(simulation,step.plan,stepTransitions,!!journal&&pass===0&&simulation===prevSim,changedRooms)
-  if(positions)recordMowerDormAdmissions(simulation,step,positions)
+  if(positions)recordStepDormAdmissions(simulation,step,positions)
   for(const room in step.plan){
    const names=step.plan[room]!,fillRow=step.dormFillPlan[room]
    for(let index=0;index<names.length;index++){
@@ -835,7 +874,7 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    }
   }
   if(pass>0){
-   const key=buildCycleSeenKey(conditions,explicitSlots,unresolved,simulation)
+   const key=buildCycleSeenKey(conditions,explicitSlots,unresolved,simulation,simple?data:undefined)
    if(seen!.has(key))throw new MowerShiftPreviewError('完整换班预演出现循环，保留原任务，暂不执行换人')
    seen!.add(key)
   }
@@ -858,7 +897,9 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
   if(reorder)mergeMowerPlanOverlay(rest,reorder,simulation)
   let next=stripMowerCurrent(rest),fill:MowerTaskPlan={}
   if(!hasOwnKeys(next)){
-   next=mowerCorrectionPlan(simulation,false,explicitSlots,pending,step)
+   // Only the real pending tasks are visible to correction. The transient
+   // step is never a member of that queue, so there is no identity to exclude.
+   next=mowerCorrectionPlan(simulation,false,explicitSlots,pending)
    if(hasOwnKeys(next)){
     const cPos=simulation._getValidPosIndex(),cByRoom=cPos.byRoom,cEpoch=cPos.epoch
     for(const room in next){
@@ -891,16 +932,15 @@ export function prepareMowerShiftCycle(data:MowerSchedulingData,task:MowerTask,q
    }
   }
   if(hasOwnKeys(next)){
-   if(pass===0){seen=new Set<string>();seen.add(buildCycleSeenKey(conditions,explicitSlots,unresolved,simulation))}
-   step=new MowerTask({type:T.SHIFT_OFF,plan:next})
+   if(pass===0){seen=new Set<string>();seen.add(buildCycleSeenKey(conditions,explicitSlots,unresolved,simulation,simple?data:undefined))}
+   step=newShiftPreviewStep(T.SHIFT_OFF,next,explicitSlots,fill)
    if(restRequests&&restRequests.length){
     step.ordinaryCoordination=true
     const uniq:string[]=[]
     for(let i=0;i<restRequests.length;i++){const n=restRequests[i]!;if(!uniq.includes(n))uniq.push(n);ordinaryRequests.add(n)}
     step.coordinationRequestNames=uniq
    }
-   if(explicitSlots.size)for(const slot of explicitSlots)step.backupExplicitSlots.add(slot)
-   step.dormFillPlan=fill;continue
+   continue
   }
   const final:MowerTaskPlan={},simPlan=simulation.plan,hasUnresolved=unresolved.size>0
   const dPos=data._getValidPosIndex(),dByRoom=dPos.byRoom,dEpoch=dPos.epoch

@@ -77,33 +77,11 @@ interface AlphaMetadataCache {
 }
 const alphaMetaCacheMap=new WeakMap<MowerSchedulingData,AlphaMetadataCache>()
 
-function sortTasksByTimeMicros(tasks:MowerTask[]):void {
- const len=tasks.length
- if(len<=1)return
- for(let i=1;i<len;i++){
-  if(tasks[i-1]!.timeMicros>tasks[i]!.timeMicros){
-   tasks.sort((a,b)=>a.timeMicros-b.timeMicros)
-   return
-  }
- }
-}
-
-function sortActiveKeepingRetained(queue:MowerTaskQueue):void {
- const tasks=queue.tasks,len=tasks.length
- if(len<=1)return
- let seenRetained=false,needFix=false,prevActiveTime=-Infinity
- for(let i=0;i<len;i++){
-  const t=tasks[i]!
-  if(t.retainsExecution){seenRetained=true;continue}
-  if(seenRetained){needFix=true;break}
-  if(t.timeMicros<prevActiveTime){needFix=true;break}
-  prevActiveTime=t.timeMicros
- }
- if(!needFix)return
- const active:MowerTask[]=[],retained:MowerTask[]=[]
- for(let i=0;i<len;i++){const t=tasks[i]!;if(t.retainsExecution)retained.push(t);else active.push(t)}
- sortTasksByTimeMicros(active)
- queue.tasks=[...active,...retained]
+function matchesTimedTask(tasks:MowerTask[],times:number[],offset:number,current:MowerTask):boolean {
+ // Unchanged derived lists are linear to verify. Explicit queue edits may
+ // reorder them, so accept the same identities and times in another order.
+ const i=tasks[offset]===current?offset:tasks.indexOf(current)
+ return i>=0&&times[i]===current.timeMicros
 }
 function isInertRetainedTask(t:MowerTask):boolean {
  if(t.backupShiftActive||t.productShiftLocked||t.backupGroupRequest)return false
@@ -112,7 +90,7 @@ function isInertRetainedTask(t:MowerTask):boolean {
  for(const _ in t.plan)return false
  return true
 }
-function isAlphaMetaCacheHit(c:AlphaMetadataCache,actual:MowerSchedulingData,queue:MowerTaskQueue):boolean {
+function reuseAlphaMetadata(c:AlphaMetadataCache,actual:MowerSchedulingData,queue:MowerTaskQueue):boolean {
  if(!c.valid||c.queue!==queue)return false
  const now=actual.nowMicros
  if(now<c.validFromMicros||now>=c.validUntilMicros)return false
@@ -158,6 +136,7 @@ function isAlphaMetaCacheHit(c:AlphaMetadataCache,actual:MowerSchedulingData,que
  const minRel=c.minReleaseTime,splitOrders=actual.adjustForRunOrders===false
  const pLen=c.postReleaseCount,pTasks=c.postReleaseTasks,pTimes=c.postReleaseTimes
  let matchedDerived=0,matchedPost=0,matchedRetained=0
+ let previous=-Infinity,sort=false,split=false
  for(let i=0;i<tLen;i++){
   const t=tasks[i]!
   if(t.backupShiftActive||t.productShiftLocked||t.backupGroupRequest)return false
@@ -165,17 +144,16 @@ function isAlphaMetaCacheHit(c:AlphaMetadataCache,actual:MowerSchedulingData,que
   if(t.retainsExecution){
    if(t.type===T.RELEASE_DORM||t.type===T.FILL_DORM)return false
    for(const _ in t.plan)return false
-   let found=false
-   for(let j=0;j<rLen;j++){if(rTasks[j]===t){found=true;break}}
-   if(!found)return false
+   if(rTasks[matchedRetained]!==t&&!rTasks.includes(t))return false
    matchedRetained++
    continue
   }
+  if(matchedRetained)split=true
+  if(t.timeMicros<previous)sort=true
+  previous=t.timeMicros
   const type=t.type
   if(type===T.SHIFT_ON||type===T.RELEASE_DORM){
-   let found=false
-   for(let j=0;j<dLen;j++){if(dTasks[j]===t&&dTimes[j]===t.timeMicros){found=true;break}}
-   if(!found)return false
+   if(!matchesTimedTask(dTasks,dTimes,matchedDerived,t))return false
    matchedDerived++
    continue
   }
@@ -184,13 +162,21 @@ function isAlphaMetaCacheHit(c:AlphaMetadataCache,actual:MowerSchedulingData,que
   }
   if(type===T.FILL_DORM&&!t.dormRecoveryRestore.length)return false
   if(minRel!==Infinity&&t.timeMicros>=minRel&&!(splitOrders&&isMowerRunOrderTask(t))){
-   let found=false
-   for(let j=0;j<pLen;j++){if(pTasks[j]===t&&pTimes[j]===t.timeMicros){found=true;break}}
-   if(!found)return false
+   if(!matchesTimedTask(pTasks,pTimes,matchedPost,t))return false
    matchedPost++
   }
  }
- return matchedDerived===dLen&&matchedPost===pLen&&matchedRetained===rLen
+ if(matchedDerived!==dLen||matchedPost!==pLen||matchedRetained!==rLen)return false
+ if(sort||split){
+  if(!rLen)tasks.sort((a,b)=>a.timeMicros-b.timeMicros)
+  else{
+   const active:MowerTask[]=[],retained:MowerTask[]=[]
+   for(let i=0;i<tLen;i++){const t=tasks[i]!;if(t.retainsExecution)retained.push(t);else active.push(t)}
+   if(sort)active.sort((a,b)=>a.timeMicros-b.timeMicros)
+   queue.tasks=[...active,...retained]
+  }
+ }
+ return true
 }
 
 function captureAlphaMetaCache(actual:MowerSchedulingData,queue:MowerTaskQueue,now:number):void {
@@ -416,11 +402,7 @@ function hasPreferredRestoreCandidate(actual:MowerSchedulingData):boolean {
 export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTaskQueue,limited:MowerTask[],dependencyReturn?:MowerDependencyReturnAdmission):void {
  if(!limited.length){
   const cached=alphaMetaCacheMap.get(actual)
-  if(cached&&isAlphaMetaCacheHit(cached,actual,queue)){
-   if(cached.retainedCount)sortActiveKeepingRetained(queue)
-   else sortTasksByTimeMicros(queue.tasks)
-   return
-  }
+  if(cached&&reuseAlphaMetadata(cached,actual,queue))return
  }
  // Partial execution keeps its confirmed destinations and the untouched ordinary
  // queue. Personal upper-limit departures still follow actual bed observations.
@@ -548,10 +530,16 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
  }
 
  const waitingForActualGroup=(name:string)=>{const op=actualOps[name];return !!op?.independentRest&&mowerRestingBindingGroups(actual,op).length>0}
- const grouped=new Map<string,MowerDormState[]>(),free:MowerDormState[]=[]
+ type RecoveryGroup={rank:number;beds:MowerDormState[];recovery?:ReturnType<typeof mowerGroupRecoveryDeadline>}
+ const grouped=new Map<string,RecoveryGroup>()
+ const groupEntry=(name:string)=>{
+  let entry=grouped.get(name)
+  if(!entry)grouped.set(name,entry={rank:0,beds:[]})
+  return entry
+ }
  const hasSlots=!!slots?.size,hasNames=!!names?.size,hasGroups=!!groups?.size
  const dorms=data.dorms,groupDorms=data.groupDorms,hasGroupDorms=groupDorms.length>0
- let batches:Map<number,MowerDormBatch>|undefined
+ let batches:Map<number,MowerDormBatch>|undefined,releases:Map<number,MowerDormBatch>|undefined
  const add=(time:number,beds:MowerDormState[],full:boolean)=>{const map=batches??=new Map();const previous=map.get(time);if(previous){for(let i=0;i<beds.length;i++)previous.dorms.push(beds[i]!);previous.restInFull=!!(previous.restInFull||full)}else map.set(time,{timeMicros:time,dorms:beds.slice(),restInFull:full})}
  const addSingle=(time:number,bed:MowerDormState,full:boolean)=>{const map=batches??=new Map();const previous=map.get(time);if(previous){previous.dorms.push(bed);previous.restInFull=!!(previous.restInFull||full)}else map.set(time,{timeMicros:time,dorms:[bed],restInFull:full})}
  let nonRestingRecoveryBackup:Map<string,[string[]|undefined,number|undefined]>|undefined
@@ -559,17 +547,13 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
   if(!useActual||nonRestingRecoveryBackup?.has(group)||actual.groupIsResting(group))return
   ;(nonRestingRecoveryBackup??=new Map()).set(group,[actual.groupRecoveryFullMembers[group]?.slice(),actual.groupRecoveryReturnMicros[group]])
  }
- let recoveryCache:Map<string,{requiredNames:string[];timeMicros:number|undefined}>|undefined
- const getGroupRecovery=(group:string)=>{
-  let rec=recoveryCache?.get(group)
-  if(rec===undefined){
+ const getGroupRecovery=(group:string,entry=groupEntry(group))=>{
+  if(entry.recovery===undefined){
    snapshotNonRestingRecovery(group)
-   rec=mowerGroupRecoveryDeadline(data,group)
-   ;(recoveryCache??=new Map()).set(group,rec)
+   entry.recovery=mowerGroupRecoveryDeadline(data,group)
   }
-  return rec
+  return entry.recovery
  }
- const priority:MowerDormState[]=[],ordinary:MowerDormState[]=[],fallback:MowerDormState[]=[]
  if(swappedPending)actual.pendingGroupTransitions=EMPTY_PENDING_TRANSITIONS
  try {
  const visitDorm=(bed:MowerDormState,isGroupDorm:boolean,isRegularDorm:boolean)=>{
@@ -577,11 +561,22 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
   const op=dataOps[bed.name]
   if(!op||(!isGroupDorm&&!data.effectiveFreeSlot(bed))||(hasNames&&names!.has(op.name))||(hasGroups&&groups!.has(op.group))||(hasSlots&&slots!.has(alphaPosition(bed.position[0],bed.position[1]))))return
   if(!waitingForActualGroup(op.name)&&(op.hasNormalShift||op.independentRest)&&(!op.group||data.isGroupShiftAnchor(op)||op.isHigh()&&!op.workaholic&&!op.room.startsWith('dorm')&&data.groupRecoveryFullMembers[op.group]?.includes(op.name))){
-   let list=grouped.get(op.group)
-   if(!list){list=[];grouped.set(op.group,list)}
-   list.push(bed)
+   // Reserve a group's original encounter order even for an ungrouped
+   // low operator. Only the best class contributes to ordinary returns.
+   const entry=groupEntry(op.group)
+   if(op.isHigh()){
+    const rank=op.restingPriority==='high'?3:op.restingPriority!=='standby'?2:op.group&&data.canStandby(op)?0:1
+    if(rank>entry.rank){entry.rank=rank;entry.beds.length=0}
+    if(rank===entry.rank)entry.beds.push(bed)
+   }
   }
-  if(dataFreeRoom&&isRegularDorm&&!op.restMoodLimit&&!data.skipIdleDormRelease(op.name))free.push(bed)
+  if(dataFreeRoom&&isRegularDorm&&!op.restMoodLimit&&!data.skipIdleDormRelease(op.name)){
+   const time=hasObservedFullMood(op)?now:bed.timeMicros
+   if(time===undefined)return
+   const map=releases??=new Map(),previous=map.get(time)
+   if(previous)previous.dorms.push(bed)
+   else map.set(time,{timeMicros:time,dorms:[bed],restInFull:null})
+  }
  }
  for(let i=0;i<dorms.length;i++){
   const bed=dorms[i]!
@@ -593,19 +588,11 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    if(bed.name)visitDorm(bed,true,dorms.includes(bed))
   }
  }
- for(const [group,beds] of grouped){
+ for(const [group,entry] of grouped){
   if(held.has(group))continue
-  priority.length=0;ordinary.length=0;fallback.length=0
-  for(let i=0;i<beds.length;i++){
-   const b=beds[i]!,op=dataOps[b.name]!
-   if((!op.hasNormalShift&&!op.independentRest)||!op.isHigh())continue
-   if(op.restingPriority==='high')priority.push(b)
-   if(op.restingPriority!=='standby')ordinary.push(b)
-   if(!(group&&data.canStandby(op)))fallback.push(b)
-  }
-  const high=priority.length?priority:ordinary.length?ordinary:fallback
+  const high=entry.beds
   if(group){
-   const recovery=getGroupRecovery(group)
+   const recovery=getGroupRecovery(group,entry)
    let recTime=recovery.timeMicros
    if(hasPreviousReturns&&recovery.requiredNames.length){
     let maxPrev=-Infinity
@@ -617,9 +604,11 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    }
    if(!useActual&&data.groupRecoveryFullMembers[group]&&data.groupIsResting(group)&&actual.groupIsResting(group)){actual.groupRecoveryFullMembers[group]=data.groupRecoveryFullMembers[group]!.slice();if(data.groupRecoveryReturnMicros[group]!==undefined)actual.groupRecoveryReturnMicros[group]=data.groupRecoveryReturnMicros[group]!}
    if(recTime!==undefined){
-    add(recTime,high.length?high:beds.filter(b=>dataOps[b.name]!.isHigh()),true)
+    // A strict deadline can still include a standby-only group.
+    add(recTime,high,true)
     continue
    }
+   if(!entry.rank)continue
    const ordinaryDue=normalReturnTime(high)
    if(ordinaryDue!==undefined)add(ordinaryDue,high,false)
   }
@@ -631,10 +620,6 @@ export function planMowerAlphaMetadata(actual:MowerSchedulingData,queue:MowerTas
    else if(hasPreviousReturns){const p=previousReturnTime(b.name);if(p!==undefined)due=p+EIGHT_MIN_MICROS}
    if(due!==undefined)addSingle(due,b,full)
   }
- }
- let releases:Map<number,MowerDormBatch>|undefined
- if(dataFreeRoom&&free.length){
-  for(let i=0;i<free.length;i++){const b=free[i]!,op=dataOps[b.name]!,observed=hasObservedFullMood(op);if(b.timeMicros===undefined&&!observed)continue;const time=observed?now:b.timeMicros!;const map=releases??=new Map(),previous=map.get(time);if(previous)previous.dorms.push(b);else map.set(time,{timeMicros:time,dorms:[b],restInFull:null})}
  }
  const allBatches:MowerDormBatch[]=[]
  if(batches)for(const b of batches.values())allBatches.push(b)

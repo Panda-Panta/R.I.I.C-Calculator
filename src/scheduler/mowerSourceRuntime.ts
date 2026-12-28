@@ -290,6 +290,7 @@ interface SourcePerfCache {
  repSync?:ReplacementSyncCache
  failedResume?:FailedResumeCache
  planningWake?:PlanningWakeCache
+ arrangementBase?:{intent:MowerTaskPlan;data:MowerSchedulingData;bindings:readonly string[];transitions:Record<string,boolean>}
  readMood?:ReadAgentMoodCache
  emptyCorr?:EmptyCorrectionCache
 }
@@ -1257,7 +1258,7 @@ function physicalRooms(s:RuntimeState,data:MowerSchedulingData,perf:SourcePerfCa
  if(!data._isPrivateRoster())return
  const epoch=getCachedOccBedCfgEpoch(s,perf)
  let rooms=perf.physicalRooms
- if(!rooms||rooms.data!==data||rooms.occupants!==s.occupants||rooms.beds!==s.bedOccupants||rooms.epoch!==epoch&&!rooms.recheck(epoch)){
+ if(!rooms||rooms.data!==data||rooms.occupants!==s.occupants||rooms.beds!==s.bedOccupants||!rooms.sameDormTables()||rooms.epoch!==epoch&&!rooms.recheck(epoch)){
   rooms=perf.physicalRooms=new MowerPhysicalRooms(data,s,epoch,getWorkSlotSet(s.config.positions,perf))
  }
  if(rooms.valid)return rooms
@@ -1368,7 +1369,7 @@ function currentRoomChanged(s:RuntimeState,op:MowerOperatorState,startedWorking=
   if(data.alpha&&!member.currentRoom&&member.depletionRate===0&&hasObservedFullMood(member)&&!member.moodIsPrediction)return
   member.timeStampMicros=undefined
  }
- for(const exhaust of data.operatorList()){
+ for(const exhaust of data._roleList('exhaust')){
   if(!exhaust.exhaustRequire||solved.has(exhaust.name))continue
   const queued=queue.find({time:s.time+1/60,type:T.EXHAUST_OFF,metadata:exhaust.name,comparison:'>'})
   if(queued){queue.consume(queued);queued.metadata.split(',').forEach(n=>{solved.add(n);if(data.operators[n])invalidateExhaust(data.operators[n]!)})}
@@ -1394,10 +1395,11 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
  let measuredWorkDepartures:Set<string>|undefined
  const source=existingSource&&existingSource.config===s.config?existingSource:getMowerSourceRuntime(s),{data,queue}=source
  const perf=existingPerf??getSourcePerf(source)
- const names=physicalRooms(s,data,perf)?.byRoom[room]?.names??physicalRoom(s,room,data.plan[room]?.length??5)
+ const physical=physicalRooms(s,data,perf)?.byRoom[room]
+ const names=physical?.names??physicalRoom(s,room,data.plan[room]?.length??5)
  perf.syncEpoch++
  const isDormRoom=room.length>0&&room.charCodeAt(0)===100&&room.startsWith('dorm')
- const activeReadTimes=!isDormRoom&&readTimes.length===0?0:mowerRoomReadIndexes(data,room,task,readTimes,true)
+ const activeReadTimes=!isDormRoom&&readTimes.length===0?0:mowerRoomReadIndexes(data,room,task,readTimes,true,physical?.automaticReads)
  let hasDormInTaskPlan=!!(data.alpha&&task&&isDormRoom&&task.plan[room])
  if(data.alpha&&task&&!hasDormInTaskPlan){
   const plan=task.plan
@@ -1418,7 +1420,7 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
    let depCount=0
    for(let i=0;i<first.length;i++){
     const op=first[i]
-    if(op!==undefined&&op.currentRoom===room&&!namesContains(names,op.name)){
+    if(op!==undefined&&op.name!==names[i]&&op.currentRoom===room&&!namesContains(names,op.name)){
      depCount++
      if(depCount===1)singleDepartOp=op
      else break
@@ -1443,7 +1445,7 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
    op.alpha=data.alpha
   }
   if(!op)continue
-  const departing=departingPlan!==undefined&&index<departingPlan.length&&departingPlan[index]!=='Current'&&!namesContains(departingPlan,name)
+  const departing=departingPlan!==undefined&&index<departingPlan.length&&departingPlan[index]!==name&&departingPlan[index]!=='Current'&&!namesContains(departingPlan,name)
   const timerRequested=typeof activeReadTimes==='number'?(activeReadTimes&(1<<index))!==0:activeReadTimes.includes(index)
   // A requested timer always measures mood, except for Fia's restricted dorm read.
   const read=departing&&task?.type!==T.FIAMMETTA||
@@ -1451,7 +1453,8 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
    shouldMowerReadMood(data,name,room,index,timerRequested,task,firstTask)
   const prevRoom=op.currentRoom,prevIndex=op.currentIndex
   const displayedMood=read?s.morale[name]!:timerRequested?op.currentMood(data.nowMicros):undefined
-  const missing=mowerUpdateDetail(data,name,read?displayedMood!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,onRoomChanged)
+  const fixedBed=physical?.fixedBeds?.[index]
+  const missing=mowerUpdateDetail(data,name,read?displayedMood!:op.mood,room,index,read,TRUE_EXHAUST_ROOMS,onRoomChanged,fixedBed)
   if(read)op.moodIsPrediction=false
   if(read&&departing&&!isDormRoom)(measuredWorkDepartures??=new Set()).add(name)
   // A high operator can only clear a previous temporary admission.
@@ -1466,7 +1469,7 @@ function observeRoom(s:RuntimeState,rates:RuntimeRates,room:string,task?:MowerTa
     const mood=s.morale[name]!,rate=physicalRate(s,rates,name,room),remaining=isDormRoom?24-mood:mood
     due=rate!==0?data.nowMicros+toMowerMicros(Math.max(0,remaining/Math.abs(rate))):data.nowMicros
    }
-   mowerRefreshDormTime(data,room,index,name,due,TRUE_EXHAUST_ROOMS)
+   mowerRefreshDormTime(data,room,index,name,due,TRUE_EXHAUST_ROOMS,fixedBed)
   }
  }
  if(fastDepartMode!==1){
@@ -1711,19 +1714,15 @@ function projectPublicState(s:RuntimeState,existingSource?:MowerSourceRuntime,ex
 function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingSource?:MowerSourceRuntime,existingPerf?:SourcePerfCache):void {
  const source=existingSource??(s.config.mowerAlpha?getMowerSourceRuntime(s):s.mowerSource)
  const perf=existingPerf??(source?getSourcePerf(source):undefined)
- const workSlots=getWorkSlotSet(s.config.positions,perf),bedInfo=getBedSlotInfo(s.config.beds,perf),bedSlots=bedInfo.set
- const occ=s.occupants,beds=s.bedOccupants,prefix=room+'_',prefixLen=prefix.length,p0=prefix.charCodeAt(0),pLast=prefix.charCodeAt(prefixLen-2)
- const isDormRoom=room.length>0&&p0===100&&room.startsWith('dorm')
+ const bedInfo=getBedSlotInfo(s.config.beds,perf),bedSlots=bedInfo.set
+ const isDormRoom=room.startsWith('dorm')
  const checkBedsInRoom=isDormRoom||bedInfo.rooms.has(room)
  const nLen=names.length
  const roomSlots=getRoomSlots(room,nLen)
  const alphaData=s.config.mowerAlpha&&isDormRoom?source!.data:undefined
- let cLen=0
  for(let i=0;i<nLen;i++){
   const slot=roomSlots[i]!
   confirmTargetIsBedScratch[i]=bedSlots.has(slot)||(alphaData!==undefined&&alphaData.dynamicDormPosition(room,i))
-  const name=names[i]!
-  if(name!==''&&name!=='Free'&&name!=='Current')confirmConcreteNamesScratch[cLen++]=name
  }
  if(perf&&source){
   const rooms=physicalRooms(s,source.data,perf)
@@ -1740,6 +1739,14 @@ function confirmPhysicalRoom(s:RuntimeState,room:string,names:string[],existingS
     return
    }
   }
+ }
+ // Only a rejected or externally owned selection needs a complete map scan.
+ const workSlots=getWorkSlotSet(s.config.positions,perf)
+ const occ=s.occupants,beds=s.bedOccupants,prefix=room+'_',prefixLen=prefix.length,p0=prefix.charCodeAt(0),pLast=prefix.charCodeAt(prefixLen-2)
+ let cLen=0
+ for(let i=0;i<nLen;i++){
+  const name=names[i]!
+  if(name!==''&&name!=='Free'&&name!=='Current')confirmConcreteNamesScratch[cLen++]=name
  }
  const c0=cLen>0?confirmConcreteNamesScratch[0]!:'\0'
  const c1=cLen>1?confirmConcreteNamesScratch[1]!:'\0'
@@ -2907,8 +2914,14 @@ function startMowerArrangement(s:RuntimeState,rates:RuntimeRates,source:MowerSou
   rememberMowerGroupTargets(data,task)
  }
  perf.ptValid=false
- data.pendingGroupTransitions={...mowerArrangementGroupTransitions(data,task.plan),...task.groupShiftTransitions}
+ const transitions=mowerArrangementGroupTransitions(data,task.plan)
+ data.pendingGroupTransitions={...transitions,...task.groupShiftTransitions}
  const intent=clonePlan(task.plan),positions=capturePositions(data)
+ // Only multi-group bindings consult live recovery when resolving a plan.
+ // A new roster or a changed group/replacement invalidates the binding list.
+ if(!onPhase&&data.alpha&&data._isPrivateRoster()&&!data.hasMultiGroup()){
+  perf.arrangementBase={intent,data,bindings:data._bindingGroups()!,transitions}
+ }
  const skipFn=getPerfSkipFn(source,perf)
  const depFn=getPerfDependencyReturnFn(s,perf)
  const rooms=executeMowerTaskArrangementSteps(task,queue,{
@@ -2957,10 +2970,13 @@ function startMowerArrangement(s:RuntimeState,rates:RuntimeRates,source:MowerSou
 }
 
 function resumeMowerArrangement(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache,running:MowerArrangement,data:MowerSchedulingData):ArrangementResult {
- // The executor deletes finished rooms from task.plan. Rebuild transitions
- // from the original intent against current observations on every resume.
+ // Finished rooms disappear from task.plan. Resolve the original intent
+ // and reapply the current task's confirmations on every resume.
  perf.ptValid=false
- data.pendingGroupTransitions={...mowerArrangementGroupTransitions(data,running.intent),...running.task.groupShiftTransitions}
+ const base=perf.arrangementBase
+ const transitions=base&&base.intent===running.intent&&base.data===data&&base.bindings===data._bindingGroups()
+  ?base.transitions:mowerArrangementGroupTransitions(data,running.intent)
+ data.pendingGroupTransitions={...transitions,...running.task.groupShiftTransitions}
  return advanceMowerArrangement(s,source,perf,running,data,true)
 }
 function advanceMowerArrangement(s:RuntimeState,source:MowerSourceRuntime,perf:SourcePerfCache,running:MowerArrangement,data:MowerSchedulingData,resuming=false):ArrangementResult {
@@ -2994,6 +3010,7 @@ function advanceMowerArrangement(s:RuntimeState,source:MowerSourceRuntime,perf:S
   return ArrangementResult.Wait
  }
  source.execution=undefined
+ perf.arrangementBase=undefined
  syncPendingGroupTransitions(source,true,perf)
  const success=next.value,eventData=running.data
  const skipPlanning=!success||task.type===T.RE_ORDER
@@ -3261,12 +3278,24 @@ function settleMowerSourceLoop(s:RuntimeState,rates:RuntimeRates,onPhase:((phase
  }
  driveMowerRun(s,rates,onPhase,source,perf,clock,startEpoch,publicDirty,checksClean)
 }
-function driveMowerRun(s:RuntimeState,rates:RuntimeRates,onPhase:((phase:BackupTiming)=>boolean)|undefined,source:MowerSourceRuntime,perf:SourcePerfCache,clock:RuntimeConfig['mowerRunLoopClock'],startEpoch:number,publicDirty:boolean,checksClean:boolean,pass=0):void {
+const enum RunEntry { Inspect, Plain, ResumeAfterError }
+function driveMowerRun(s:RuntimeState,rates:RuntimeRates,onPhase:((phase:BackupTiming)=>boolean)|undefined,source:MowerSourceRuntime,perf:SourcePerfCache,clock:RuntimeConfig['mowerRunLoopClock'],startEpoch:number,publicDirty:boolean,checksClean:boolean,entry=RunEntry.Inspect):void {
  const queue=source.queue
+ let pass=entry===RunEntry.ResumeAfterError?1:0
  if(!pass&&!source.execution&&!source.phaseExecution){
   source.runFlags={planned:false,todoTask:false,collectNotification:false};source.error=false
-  if(source.partyTimeMicros!==undefined&&source.partyTimeMicros!==null&&source.partyTimeMicros<source.data.nowMicros)clearExpiredPartyTime(s)
-  if(clock){prepareMowerRunEntry(queue,source.data.nowMicros,source.data.alpha,s.config.mowerTaskScheduling);checksClean=false;publicDirty=true}
+  if(source.partyTimeMicros!==undefined&&source.partyTimeMicros!==null&&source.partyTimeMicros<source.data.nowMicros){
+   clearExpiredPartyTime(s)
+   entry=RunEntry.Inspect
+  }
+  if(clock){
+   prepareMowerRunEntry(queue,source.data.nowMicros,source.data.alpha,s.config.mowerTaskScheduling)
+   // A closed plain queue already proved that there are no replacement
+   // targets or checks. Entry can remove tasks or add a blank one, never
+   // create a replacement. Staffing and group changes below revoke this.
+   checksClean=entry===RunEntry.Plain
+   publicDirty=true
+  }
  }
  let schedulingData:MowerSchedulingData|undefined
  let cachedScheduling:MowerTaskSchedulingOptions|undefined
@@ -3292,13 +3321,19 @@ function driveMowerRun(s:RuntimeState,rates:RuntimeRates,onPhase:((phase:BackupT
     cachedScheduling={...s.config.mowerTaskScheduling,alpha:curData.alpha,mergeIntervalMinutes:curData.mergeIntervalMinutes,experimental:curData.policy.experimentalDormLogic}
    }
    scheduleMowerTasks(queue.tasks,curData.nowMicros,cachedScheduling!)
-   protectMowerSupportSwaps(queue.tasks,curData.nowMicros,cachedScheduling!)
+   // Alpha handles support inside scheduleMowerTasks, including stable
+   // placement of retained failures after the dispatchable tasks.
+   if(!curData.alpha)protectMowerSupportSwaps(queue.tasks,curData.nowMicros,cachedScheduling!)
   }
   checksClean=false
   const selected=runningPhase?undefined:running?.task??peekNextOrderReadTask(queue,source.data.nowMicros,s.config.mowerTaskScheduling)
   const task=selected&&(running||selected.timeMicros<=source.data.nowMicros)?selected:undefined
   if(!task&&!runningPhase)break
-  if(!running&&!runningPhase){runMowerCorrectDorm(source.data,perf);runMowerBackupPhase(s,source,perf,onPhase,'BEGINNING',task);syncMowerGroupRequests(s,source,perf)}
+  if(!running&&!runningPhase){
+   runMowerCorrectDorm(source.data,perf)
+   if(onPhase)runMowerBackupPhase(s,source,perf,onPhase,'BEGINNING',task)
+   if(source.data.backupGroupTasks.length)syncMowerGroupRequests(s,source,perf)
+  }
   let data=source.data
   // infra_main must not execute a task removed by entry metadata rebuilding.
   if(task&&!running&&(!queue.tasks.includes(task)||task.timeMicros>data.nowMicros)){
@@ -3408,7 +3443,7 @@ function driveMowerRun(s:RuntimeState,rates:RuntimeRates,onPhase:((phase:BackupT
       if(!data.hasMultiGroup())perf.groupShiftsReadyData=data
      }
      queue.consume(task)
-     if(queue.find({ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?.type===T.SHIFT_ON){
+     if(onPhase&&queue.find({ignoreRunOrders:s.config.mowerTaskScheduling?.adjustForRunOrders===false})?.type===T.SHIFT_ON){
       const result=runMowerBackupPhase(s,source,perf,onPhase,'AFTER_PLANNING',task,{appendEmptyTask:true,restoreOnDeactivate:false})
       for(let i=0;i<result.generated.length;i++){const g=result.generated[i]!;if(!queue.tasks.includes(g))queue.tasks.push(g)}
      }
@@ -3504,7 +3539,7 @@ function resumeClosedMowerRoom(s:RuntimeState,rates:RuntimeRates,source:MowerSou
   if(recoverMowerTaskError(s,source,task,data,error)){
    // This was already the first pass. A parked task must not start a new
    // native run, reset runFlags or regain a full 256-pass budget.
-   driveMowerRun(s,rates,undefined,source,perf,clock,perf.syncEpoch,true,false,1)
+   driveMowerRun(s,rates,undefined,source,perf,clock,perf.syncEpoch,true,false,RunEntry.ResumeAfterError)
    return
   }
   result=ArrangementResult.SkipPlanning
@@ -3560,7 +3595,7 @@ export function createClosedMowerClock(s:RuntimeState,rates:RuntimeRates){
    settleMowerSource(s,rates)
    return
   }
-  driveMowerRun(s,rates,undefined,source,cache,clock,cache.syncEpoch,false,true)
+  driveMowerRun(s,rates,undefined,source,cache,clock,cache.syncEpoch,false,true,RunEntry.Plain)
  }
  const settle=(onPhase?: (phase:BackupTiming)=>boolean)=>{
   const source=owner

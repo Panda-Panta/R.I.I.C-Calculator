@@ -7,6 +7,7 @@ import {createMowerClueIO} from './mowerNativeClueIO'
 import {createReceptionClueTimeline, type ReceptionClueCacheHint, type ReceptionClueReport} from './receptionClueTimeline'
 import {createMowerProductionIO} from './mowerNativeProductionIO'
 import {mowerConfirmedRecoveryTargets} from '../scheduler/mowerDormRecovery'
+import {mowerOperatorConstructEpoch,OPERATOR_OWNER} from '../scheduler/mowerOperatorState'
 import type { SegmentTimelineIndex } from './segmentTimelineIndex'
 import { createBackupPlanController } from '../scheduler/backupPlans'
 import { inventoryOperatorRecords, operatorFor, hasOperatorSkill } from '../domain/operatorContext'
@@ -23,6 +24,7 @@ import type {AppConfig,EfficiencyResources} from '../domain/types'
 import {currentMoraleRates} from '../engine/morale'
 import {evaluateRecycleEfficiency} from '../engine/supportFacilitySkills'
 import {createDormRecoveryIndex,fillSingleRecoveryCandidates,type DormRecoveryLineup} from './dormRecoveryIndex'
+import {createDormRateTable} from './dormRateTable'
 import {evaluateDormitoryRecovery,DORM_POWER as GLOBAL_POWER,DORM_PROFESSION as GLOBAL_PROFESSION,DORM_GROUP as GLOBAL_GROUP,DORM_RESONANCE as GLOBAL_BD,DORM_TIRED_18 as MASK_18,DORM_TIRED_20 as MASK_20} from '../engine/dormitoryRecovery'
 import {evaluateOperators,justiceKnightSupportsWildMane,type OperatorEfficiencyResult} from '../engine/operatorRules'
 import {buildRiicGlobalContext,createFrameGlobalContext} from '../engine/globalContext'
@@ -621,6 +623,8 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   let rateRevision=0,workValidRev=-1,recoveryValidRev=-1,recoveryValidOrderVer=-1,occupancyRevision=0,occMapRevision=0,bedMapRevision=0,productRevision=0,moraleWriteRevision=0,moraleKeysRevision=0
   let cachedWork:Record<string,number>={},cachedRecovery:Record<string,number>=Object.create(null)
   const staleRecoveryIds:string[]=[]
+  const touchedDorms:number[]=[]
+  const dormRateTable=createDormRateTable(privateInputs,options.recoveryOverrides)
   let cachedBaseConfig:ReturnType<typeof projectScheduleState>|undefined,cachedBaseConfigRevision=-1
   let prevProjectOccMapRev=-1,prevProjectProdRev=-1,prevProjectSchedRev=-1,hasNonDormBed=false
   interface OutputRoomTemplate {
@@ -1320,7 +1324,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   suiCount:number
   resonanceTier:number
   confirmedSig:string
-  resolvedSig:string|undefined
+  resolvedSig:string|number|undefined
   rateIds:string[]
   rateVals:number[]
  }
@@ -1443,22 +1447,29 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  const flagCountSeen=new Set<string>()
  let cachedNonDormFlagOccMapRev=-1,cachedNonDormFlagSchedRev=-1
  const nonDormWanderingIds:string[]=[],nonDormSuiIds:string[]=[]
+ // Projected room arrays are replaced on any slot change. Extra workplaces
+ // and arrays handed to an external clock can change in place.
+ const roomsWithoutDormFlags=new WeakSet<readonly string[]>()
  const syncNonDormFlagIds=(c:AppConfig)=>{
   if(cachedNonDormFlagOccMapRev===occMapRevision&&cachedNonDormFlagSchedRev===scheduleCacheRevision)return
   cachedNonDormFlagOccMapRev=occMapRevision
   cachedNonDormFlagSchedRev=scheduleCacheRevision
   nonDormWanderingIds.length=0;nonDormSuiIds.length=0
   flagCountSeen.clear()
-  const scan=(ids:readonly string[])=>{
+  const scan=(ids:readonly string[],stable=privateInputs)=>{
+   if(ids.length===0||stable&&roomsWithoutDormFlags.has(ids))return
+   let tagged=false
    for(let i=0;i<ids.length;i++){
     const id=ids[i]!
     const isW=WANDERING_MEDIC_IDS.has(id),isS=SUI_OPERATOR_IDS.has(id)
     if(!isW&&!isS)continue
+    tagged=true
     if(flagCountSeen.has(id))continue
     flagCountSeen.add(id)
     if(isW&&nonDormWanderingIds.length<4)nonDormWanderingIds.push(id)
     if(isS&&nonDormSuiIds.length<4)nonDormSuiIds.push(id)
    }
+   if(stable&&!tagged)roomsWithoutDormFlags.add(ids)
   }
   const rooms=c.rooms
   for(let i=0;i<rooms.length;i++)scan(rooms[i]!.operatorIds)
@@ -1468,7 +1479,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   scan(c.facilityOperatorIds.office)
   scan(c.facilityOperatorIds.training)
   if(c.facilities.recycle&&c.facilityOperatorIds.recycle)scan(c.facilityOperatorIds.recycle)
-  scan(c.efficiencyResources.extraWorkplaceOperatorIds)
+  scan(c.efficiencyResources.extraWorkplaceOperatorIds,false)
  }
  const countPresentFlagCapped4=(c:AppConfig,flagBit:number):number=>{
   syncNonDormFlagIds(c)
@@ -1550,6 +1561,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   let cachedControlDormSourceRef:readonly string[]|undefined,cachedControlDormIds:string[]=EMPTY_STRING_ARRAY
   let cachedUpdateConfig:AppConfig|undefined,cachedUpdateConfigBase:AppConfig|undefined,cachedUpdateConfigMorale:Record<string,number>|undefined,cachedUpdateConfigZeroIds:string[]|undefined
   let cachedConfirmedSource:object|undefined,cachedConfirmedOccRev=-1,cachedConfirmedOrderVer=-1
+  let positionSource:object|undefined,positionEpoch=-1,positionConstructEpoch=-1
   let cachedConfirmedTargetsMap:ReturnType<typeof mowerConfirmedRecoveryTargets>|undefined
   const singleTargetsScratch=new Map<string,string>()
   const suppressedSingleScratch=new Set<string>()
@@ -1766,11 +1778,19 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     }
     return confirmedTargets
    }
-   const trackProviders=automaticRecoveryTargets.size>0
-   if(trackProviders)presentProvidersScratch.clear()
-   const mowerOps=state.mowerSource?.data.operators
+   // Sticky targets only need pruning when a provider can have left a room.
+   // A provider moving between rooms must be looked up in the final lineup.
+   let checkDepartures=!privateInputs||lastRecoveryDormCount!==dorms.length
+   const source=state.mowerSource?.data,mowerOps=source?.operators
+   // Both room and slot setters (including a round trip) notify the roster.
+   // A missing or not-yet-attached resident cannot certify the next read.
+   const observedEpoch=source?.posMutationEpoch??-1,constructEpoch=mowerOperatorConstructEpoch
+   let trackPositions=privateInputs&&source?._isPrivateRoster()===true
+   const reusePositions=trackPositions&&source===positionSource&&observedEpoch===positionEpoch&&
+    constructEpoch===positionConstructEpoch&&lastRecoveryDormCount===dorms.length
    let allDormsHit=true
    staleRecoveryIds.length=0
+   touchedDorms.length=0
    for(let index=0;index<dorms.length;index++){
     const room=dorms[index]!
     const lineup=dormIndex.rooms[index]!
@@ -1782,6 +1802,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     const idsMatch=entry!==undefined&&entry.roomId===room.roomId&&entry.dormLevel===dormLevel&&entry.dormAtmo===dormAtmo&&
      (entry.lineup===lineup||sameLineup(entry.lineup.ids,ids))
     if(!idsMatch){
+     if(entry&&!checkDepartures&&entry.lineup.providers.length&&!sameLineup(entry.lineup.providers,providers))checkDepartures=true
      const n=ids.length
      if(entry===undefined){
       entry={roomId:room.roomId,dormLevel,dormAtmo,lineup,hasMop:undefined,mopRoom:undefined,mopIndex:undefined,mopVer:undefined,valid:false,scheduleRev:-1,dormMoodMask:-1,dormMoodMoraleWriteRev:-1,centralDormKey:'',orderVer:-1,powerCount:-1,wanderingCount:-1,suiCount:-1,resonanceTier:-1,confirmedSig:'',resolvedSig:undefined,rateIds:[],rateVals:[]}
@@ -1800,10 +1821,11 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     }
     const e=entry!
     let positionsMatch=idsMatch
-    if(hasSingle){
+    if(hasSingle&&(!idsMatch||!reusePositions)){
      const hasMop=e.hasMop!,mopRoom=e.mopRoom!,mopIndex=e.mopIndex!,mopVer=e.mopVer!
      for(let j=0;j<ids.length;j++){
       const mop=mowerOps?.[ids[j]!]
+      if(trackPositions&&mop?.[OPERATOR_OWNER]!==source)trackPositions=false
       if(mop!==undefined){
        if(hasMop[j]===1&&mopRoom[j]===mop.currentRoom&&mopIndex[j]===mop.currentIndex&&mopVer[j]===mop.dormPositionVersion)continue
        hasMop[j]=1;mopRoom[j]=mop.currentRoom;mopIndex[j]=mop.currentIndex;mopVer[j]=mop.dormPositionVersion
@@ -1881,7 +1903,6 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     if(sameFactors&&positionsMatch){
      if(e.orderVer===effOrderVer){
       if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
-      if(trackProviders)for(let j=0;j<providers.length;j++)presentProvidersScratch.add(providers[j]!)
       continue
      }
      if(hasSingle){
@@ -1895,24 +1916,29 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       if(curSig===e.confirmedSig){
        e.orderVer=effOrderVer
        if(!atBoundary)e.dormMoodMoraleWriteRev=moraleWriteRevision
-       if(trackProviders)for(let j=0;j<providers.length;j++)presentProvidersScratch.add(providers[j]!)
        continue
       }
      }
     }
+    // Canonical rooms use three bits per provider: 0 absent, 1..5 a physical
+    // target, 6 an explicitly suppressed bonus. Resolve every target now.
+    // Only a formula miss needs the provider-to-ID maps.
+    const compactTargets=roles!==undefined&&!atBoundary&&!!state.config.mowerSourcePlan
+    let targetSlots=0
     let targets:Map<string,string>|undefined
     let suppressedSingleProviders:Set<string>|undefined
     let newConfirmedSig=''
     if(hasSingle){
-     singleTargetsScratch.clear()
-     suppressedSingleScratch.clear()
-     targets=singleTargetsScratch
-     suppressedSingleProviders=suppressedSingleScratch
+     if(!compactTargets){
+      singleTargetsScratch.clear()
+      suppressedSingleScratch.clear()
+      targets=singleTargetsScratch
+      suppressedSingleProviders=suppressedSingleScratch
+     }
      const ctRoom=getConfirmedTargets()?.get(room.roomId)
      const opMorale=c.operatorMorale
      for(let j=0;j<providers.length;j++){
       const id=providers[j]!
-      if(trackProviders)presentProvidersScratch.add(id)
       const candLen=fillSingleRecoveryCandidates(lineup,id,dormMoodMask,opMorale,singleCandIdsScratch)
       const confirmed=ctRoom?.get(id)
       if(j>0)newConfirmedSig+='|'
@@ -1920,8 +1946,10 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       const requested=options.recoveryTargetByProvider?.[id]
       if(requested!==undefined){
        automaticRecoveryTargets.delete(id)
-       if(singleCandIdsScratch.includes(requested))targets.set(id,requested)
-       else suppressedSingleProviders.add(id)
+       const valid=singleCandIdsScratch.includes(requested)
+       if(compactTargets)targetSlots=targetSlots*8+(valid?ids.indexOf(requested)+1:6)
+       else if(valid)targets!.set(id,requested)
+       else suppressedSingleProviders!.add(id)
        continue
       }
       let target=confirmed&&singleCandIdsScratch.includes(confirmed)?confirmed:undefined
@@ -1965,23 +1993,22 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
         }else automaticRecoveryTargets.delete(id)
        }
       }
-      if(target)targets.set(id,target)
+      if(compactTargets)targetSlots=targetSlots*8+(target?ids.indexOf(target)+1:0)
+      else if(target)targets!.set(id,target)
      }
     }
     // Resolve requested, confirmed and sticky automatic targets first. Position
     // changes can invalidate any one of them even with the same physical IDs.
-    let resolvedSig:string|undefined
-     let targetSlots=0
+    let resolvedSig:string|number|undefined
     if(!orderClockFactory&&state.config.mowerSourcePlan&&!atBoundary&&ids.length<=5){
-     resolvedSig=''
-     for(let j=0;j<providers.length;j++){
-      const id=providers[j]!
-      if(j>0)resolvedSig+='|'
-       const suppressed=suppressedSingleProviders!.has(id),target=targets!.get(id)
-       resolvedSig+=suppressed?'-':target??''
-       // Each provider has one of five slots, no target, or an explicitly
-       // suppressed target. Preserve provider order, including tied moods.
-       targetSlots=targetSlots*8+(suppressed?6:target===undefined?0:ids.indexOf(target)+1)
+     if(compactTargets)resolvedSig=targetSlots
+     else{
+      resolvedSig=''
+      for(let j=0;j<providers.length;j++){
+       const id=providers[j]!
+       if(j>0)resolvedSig+='|'
+       resolvedSig+=suppressedSingleProviders!.has(id)?'-':targets!.get(id)??''
+      }
      }
      if(sameFactors&&e.resolvedSig===resolvedSig){
       e.orderVer=effOrderVer;e.confirmedSig=newConfirmedSig;e.dormMoodMoraleWriteRev=moraleWriteRevision
@@ -1997,6 +2024,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
       sameLineup(lastDorm.ids,roles)?lastDorm.values:undefined
     const rIds=e.rateIds,rVals=e.rateVals
     const prevValid=e.valid&&(positionsMatch||resolvedSig!==undefined),prevLen=rIds.length
+    touchedDorms.push(index)
     for(let k=0;k<prevLen;k++)staleRecoveryIds.push(rIds[k]!)
      let ratesChanged=!prevValid
      if(slotRates){
@@ -2017,6 +2045,17 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
         if((globalMask&GLOBAL_PROFESSION)!==0){for(let k=0;k<wCount;k++)dormStubPresentOps.push(STUB_WANDERING_OP!)}
         if((globalMask&GLOBAL_GROUP)!==0){for(let k=0;k<sCount;k++)dormStubPresentOps.push(STUB_SUI_OP!)}
         preparedGlobal=dormStubGlobal
+       }
+      }
+      if(compactTargets&&hasSingle){
+       singleTargetsScratch.clear()
+       suppressedSingleScratch.clear()
+       targets=singleTargetsScratch
+       suppressedSingleProviders=suppressedSingleScratch
+       for(let j=0;j<providers.length;j++){
+        const code=(targetSlots>>>(3*(providers.length-1-j)))&7
+        if(code===6)suppressedSingleProviders.add(providers[j]!)
+        else if(code)targets.set(providers[j]!,ids[code-1]!)
        }
       }
       const recovery=evaluateDormitoryRecovery(c,index,EMPTY_MORALE_MAP,dormAtmo!,targets,false,suppressedSingleProviders,false,preparedGlobal)
@@ -2041,21 +2080,22 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
     }
    }
    if(!allDormsHit||lastRecoveryDormGen!==dormCacheGeneration||lastRecoveryDormCount!==dorms.length){
-    if(lastRecoveryDormCount!==dorms.length){
-     cachedRecovery=Object.create(null)
-    }else{
-     for(let k=0;k<staleRecoveryIds.length;k++)cachedRecovery[staleRecoveryIds[k]!]=0
-    }
-    for(let i=0;i<dorms.length;i++){
-     const e=dormRecoveryCache[i]!,rIds=e.rateIds,rVals=e.rateVals
-     for(let j=0;j<rIds.length;j++)cachedRecovery[rIds[j]!]=rVals[j]!
-    }
-    if(options.recoveryOverrides)Object.assign(cachedRecovery,options.recoveryOverrides)
+    cachedRecovery=dormRateTable.refresh(dormRecoveryCache,dorms.length,touchedDorms,staleRecoveryIds)
     lastRecoveryDormGen=dormCacheGeneration
     lastRecoveryDormCount=dorms.length
     recoveryDataGen++
    }
-   if(trackProviders&&automaticRecoveryTargets.size>0)for(const provider of automaticRecoveryTargets.keys())if(!presentProvidersScratch.has(provider))automaticRecoveryTargets.delete(provider)
+   if(checkDepartures&&automaticRecoveryTargets.size>0){
+    presentProvidersScratch.clear()
+    for(let i=0;i<dorms.length;i++){
+     const providers=dormIndex.rooms[i]!.providers
+     for(let j=0;j<providers.length;j++)presentProvidersScratch.add(providers[j]!)
+    }
+    for(const provider of automaticRecoveryTargets.keys())if(!presentProvidersScratch.has(provider))automaticRecoveryTargets.delete(provider)
+   }
+   positionSource=trackPositions?source:undefined
+   positionEpoch=observedEpoch
+   positionConstructEpoch=constructEpoch
    recoveryValidRev=rateRevision
    recoveryValidOrderVer=recoveryOrderVersion
   }
@@ -3197,6 +3237,12 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
  }
  let cachedControlKeys:ReturnType<typeof buildControlKeys>|undefined
  const frameGlobalContext=privateInputs?createFrameGlobalContext():buildRiicGlobalContext
+ // Only room-level consumers of dorm resources and time need refreshing
+ // on a bed-only transition. A control grant, overlap, caller overrides,
+ // or an activity change requires the ordinary dependency pass.
+ const dormEvaluationRooms:number[]=[]
+ let boundProjection:AppConfig|undefined
+ const ownsFrameInputs=privateInputs&&!options.efficiencyResources?.extraWorkplaceOperatorIds&&!hasExplicitTrainingOverride
  const frameAtSlow=(offset:number,preparedDerivatives?:Record<string,number>):ProductionFrame=>{
   const stateMorale=state.morale
   const base=ensureBaseConfig()
@@ -3258,11 +3304,23 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   let evaluations=cachedEvaluations
   const fullEvaluationChanged=!evaluations||!isEvalOccupancyUnchanged()||zeroMoraleKey!==cachedZeroMorale||moodEffCode!==cachedMoodEffCode
   if(fullEvaluationChanged){
-   const context=frameGlobalContext(c,active,morale)
-   cachedGlobalContext=context
    // getActiveSet creates a new set on any activity change. With the same
    // schedule, each room slot still describes the previous full evaluation.
    const sameActivity=!orderClockFactory&&cachedControlKeys?.active===active&&cachedEvalSchedRev===scheduleCacheRevision
+   const previousControls=cachedControlKeys
+   const sameWork=ownsFrameInputs&&sameActivity&&!hasNonDormBed&&
+    boundProjection?.rooms===c.rooms&&boundProjection.controlOperatorIds===c.controlOperatorIds&&
+    boundProjection.facilityOperatorIds.office===c.facilityOperatorIds.office&&
+    boundProjection.facilityOperatorIds.training===c.facilityOperatorIds.training&&
+    boundProjection.facilityOperatorIds.reception===c.facilityOperatorIds.reception&&
+    boundProjection.facilityOperatorIds.workshop===c.facilityOperatorIds.workshop&&
+    boundProjection.facilityOperatorIds.recycle===c.facilityOperatorIds.recycle&&
+    cachedEvalOccMapRev===occMapRevision&&cachedEvalProdRev===productRevision&&
+    cachedMoodEffCode===moodEffCode&&cachedZeroMorale===zeroMoraleKey&&
+    cachedEvalDormGlobalSig>=0&&computeDormGlobalSig(c,cachedEvalDormSigMode===2)>=0
+   boundProjection=c
+   const context=frameGlobalContext(c,active,morale,sameWork)
+   cachedGlobalContext=context
    if(!cachedControlKeys||!sameActivity||cachedControlKeys.ctrlIds!==c.controlOperatorIds||
       cachedControlKeys.centralManufactureBonus!==context.centralManufactureBonus||
       (cachedControlKeys.dormCount!==undefined&&cachedControlKeys.dormCount!==c.dormitoryOccupantCount)||
@@ -3273,15 +3331,24 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
    let {anyPresentDep,dormSigMode}=cachedControlKeys
    // Facility-count rules and NON_DORM_OCC_SCALAR_BUFFS only consume the
    // facility key. Keep the full set for mixed rooms and dorm-dependent buffs.
-   const facilityScalarKey=`${scheduleCacheRevision}|${context.engineeringRobots}|${context.effectivePowerStations.count}|${context.tradeStationCount}|${context.ursuSpecialDrink}|${context.droneCapacity}|${context.centralManufactureBonus}|${context.trainingOperatorIds.length?context.trainingOperatorIds.join(','):''}`
+   let facilityScalarKey:string|undefined
    let fullScalarKey:string|undefined
    let workHoursReady=false
    let allTemporalAdditiveNonPower=true
    const temporalRosterChanged=boundTemporalRoster!==temporalEntered
    boundTemporalRoster=temporalEntered
    currentRoomAdditiveTemporal.clear()
-   evaluations={}
-   for(let i=0;i<c.rooms.length;i++){
+   const onlyDorm=sameWork&&previousControls===cachedControlKeys&&!temporalRosterChanged&&evaluations!==undefined
+   if(onlyDorm){
+    dormSigMode=cachedEvalDormSigMode
+    evaluations={...evaluations}
+   }else{
+    dormEvaluationRooms.length=0
+    evaluations={}
+   }
+   const roomCount=onlyDorm?dormEvaluationRooms.length:c.rooms.length
+   for(let index=0;index<roomCount;index++){
+    const i=onlyDorm?dormEvaluationRooms[index]!:index
     const room=c.rooms[i]!
     const opIds=room.operatorIds
     let slot=roomFastEvalSlots[i]
@@ -3302,20 +3369,26 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
      if(temporal!==slot.isTemporalRoom){slot.isTemporalRoom=temporal;slot.lastResult=undefined}
     }
     const {ownKey,depMask,isTemporalRoom,hasJaye}=slot
+    if(!onlyDorm&&(isTemporalRoom||(depMask&(EVAL_DEP_CROSS|EVAL_DEP_DORM_OCC|EVAL_DEP_PRESENT))!==0)){
+     dormEvaluationRooms.push(i)
+    }
     if((depMask&EVAL_DEP_PRESENT)!==0)anyPresentDep=true
     else if(dormSigMode<slot.dormMode)dormSigMode=slot.dormMode
     // A pure perception consumer reads just one final resource. Even another
     // facility-count skill in this room must retain the full dependency key.
     let globalScalarKey:string|number=''
     if(depMask&EVAL_DEP_SCALAR){
-     if(!(depMask&EVAL_DEP_DORM_OCC))globalScalarKey=facilityScalarKey
-     else if(depMask===(EVAL_DEP_DORM_OCC|EVAL_DEP_PERCEPTION)&&room.type==='manufacture'){
+     if(depMask===(EVAL_DEP_DORM_OCC|EVAL_DEP_PERCEPTION)&&room.type==='manufacture'){
       globalScalarKey=context.thoughtChain.effective
      }else if(depMask===(EVAL_DEP_DORM_OCC|EVAL_DEP_PERCEPTION)&&room.type==='trading'){
       globalScalarKey=context.silentResonance.effective
      }else{
-      fullScalarKey??=`${facilityScalarKey}|${context.dreamLayers}|${context.thoughtChain.effective}|${context.silentResonance.effective}|${context.goldProductionLines.effective}|${context.physicalGoldProductionLines}|${context.durinGoldProductionLines}|${context.monsterCuisine}|${context.worldlyFireworks}|${context.suiFacilities}|${context.eliteFacilities}|${context.woodCatnip}`
-      globalScalarKey=fullScalarKey
+      facilityScalarKey??=`${scheduleCacheRevision}|${context.engineeringRobots}|${context.effectivePowerStations.count}|${context.tradeStationCount}|${context.ursuSpecialDrink}|${context.droneCapacity}|${context.centralManufactureBonus}|${context.trainingOperatorIds.length?context.trainingOperatorIds.join(','):''}`
+      if(!(depMask&EVAL_DEP_DORM_OCC))globalScalarKey=facilityScalarKey
+      else{
+       fullScalarKey??=`${facilityScalarKey}|${context.dreamLayers}|${context.thoughtChain.effective}|${context.silentResonance.effective}|${context.goldProductionLines.effective}|${context.physicalGoldProductionLines}|${context.durinGoldProductionLines}|${context.monsterCuisine}|${context.worldlyFireworks}|${context.suiFacilities}|${context.eliteFacilities}|${context.woodCatnip}`
+       globalScalarKey=fullScalarKey
+      }
      }
     }
     // Only reuse static cross-room results whose external inputs are fully
@@ -3891,6 +3964,7 @@ export function simulateSchedule(schedule:CompiledSchedule,options:ScheduleSimul
   if(frame.config.facilities.recycle)efficiencyPercent.recycle=recycleEff
   rows.push({start:state.time,end:state.time+dt,occupants,bedOccupants,morale,efficiencyPercent})
  }
+ if(ownedConstantFrames&&options.recordSegments)recorder?.beginHourly?.(report.segments)
  let previousStart=0,previousEnd=0
  const recordSegment=(dt:number,frame:ProductionFrame,recycleEff:number)=>{
   const rows=report.segments

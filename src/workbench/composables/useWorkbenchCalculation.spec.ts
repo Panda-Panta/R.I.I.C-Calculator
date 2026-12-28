@@ -53,10 +53,7 @@ beforeEach(() => {
   setActivePinia(createPinia())
   store = useRosterWorkbenchStore()
   session = createWorkbenchSession()
-  wrapper = mount(defineComponent({ setup() {
-    api = useWorkbenchCalculation(store, session, computed(() => ({ isValid: true, criticalErrors: [], warnings: [], issues: [], power: { generation: 0, consumption: 0, margin: 0, sufficient: true } })))
-    return () => h('div')
-  } }))
+  mountCalculation()
 })
 afterEach(() => { wrapper.unmount(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
@@ -512,4 +509,106 @@ it.each(['abort', 'change', 'failure', 'unmount'])('immediately releases a reuse
   expect(worker.terminate).toHaveBeenCalledOnce()
   expect(vi.getTimerCount()).toBe(0)
   expect(session.isCalculating.value).toBe(false)
+})
+
+function mountCalculation() {
+  wrapper = mount(defineComponent({ setup() {
+    api = useWorkbenchCalculation(store, session, computed(() => ({ isValid: true, criticalErrors: [], warnings: [], issues: [], power: { generation: 0, consumption: 0, margin: 0, sufficient: true } })))
+    return () => h('div')
+  } }))
+}
+
+function mountWithIdleLoading() {
+  wrapper.unmount()
+  const tasks: Array<() => void> = []
+  vi.stubGlobal('requestIdleCallback', (run: () => void) => tasks.push(run) - 1)
+  const cancel = vi.fn()
+  vi.stubGlobal('cancelIdleCallback', cancel)
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  mountCalculation()
+  return { tasks, cancel }
+}
+
+it('preloads only the module and reads the current settings, inventory and seed on first use', () => {
+  const { tasks } = mountWithIdleLoading()
+  vi.stubEnv('VITEST', '')
+  const draw = vi.fn((values: Uint32Array) => { values[0] = 93; return values })
+  vi.stubGlobal('crypto', { getRandomValues: draw })
+  expect(workers).toHaveLength(0)
+  api.handleCalculate()
+  expect(tasks).toHaveLength(1)
+  tasks[0]!()
+  expect(workers).toHaveLength(1)
+  const ready = workers[0]!
+  const stale = ready.onmessageerror!
+  expect(ready.postMessage).not.toHaveBeenCalled()
+  expect(draw).not.toHaveBeenCalled()
+  expect(session.isCalculating.value).toBe(false)
+  expect(api.calculationProgress.value).toBeNull()
+  localStorage.setItem('arcinc-operator-inventory-v1', JSON.stringify({ enabled: true, text: '砾,2,70' }))
+  session.simSettings.value.sampleDays = 14
+  vi.advanceTimersByTime(44_999)
+  api.handleConfirmCalculation({ droneTarget: 'none', droneTradingRoomId: '', useOperatorInventory: true })
+  stale()
+  vi.advanceTimersByTime(2)
+  expect(draw).toHaveBeenCalledOnce()
+  expect(ready.terminate).not.toHaveBeenCalled()
+  expect(workers).toHaveLength(1)
+  expect(ready.postMessage).toHaveBeenCalledOnce()
+  expect(ready.postMessage.mock.calls[0]![0]).toMatchObject({
+    requestId: 1, options: { simulationOptions: { sampleHours: 336, production: { seed: 93 },
+      operatorInventory: [{ operator: '砾', elitePhase: 2, level: 70 }] } },
+  })
+  api.handleAbortCalculation()
+  expect(ready.terminate).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['start', 'unmount'] as const)('cancels a pending idle preload on %s', action => {
+  const { tasks, cancel } = mountWithIdleLoading()
+  if (action === 'start') start()
+  else wrapper.unmount()
+  expect(cancel).toHaveBeenCalledWith(0)
+  tasks[0]!()
+  expect(workers).toHaveLength(action === 'start' ? 1 : 0)
+  if (action === 'start') expect(workers[0]!.postMessage).toHaveBeenCalledOnce()
+})
+
+it.each(['error', 'message', 'timeout', 'unmount'] as const)('releases a preloaded thread on %s', action => {
+  const { tasks } = mountWithIdleLoading()
+  tasks[0]!()
+  const first = workers[0]!
+  if (action === 'timeout') vi.advanceTimersByTime(45_000)
+  else if (action === 'unmount') wrapper.unmount()
+  else if (action === 'error') first.onerror!({ message: 'unavailable' } as ErrorEvent)
+  else first.progress()
+  expect(first.terminate).toHaveBeenCalledOnce()
+  expect(session.calculationError.value).toBeNull()
+  expect(first.postMessage).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+  if (action === 'unmount') return
+  api.handleCalculate()
+  expect(tasks).toHaveLength(2)
+  tasks[1]!()
+  start()
+  expect(workers).toHaveLength(2)
+  expect(workers[1]!.postMessage).toHaveBeenCalledOnce()
+})
+
+it('tries normal startup if the idle constructor fails', () => {
+  const { tasks } = mountWithIdleLoading()
+  vi.stubGlobal('Worker', class { constructor() { throw new Error('not ready') } })
+  tasks[0]!()
+  expect(session.calculationError.value).toBeNull()
+  vi.stubGlobal('Worker', TestWorker)
+  start()
+  expect(workers[0]!.postMessage).toHaveBeenCalledOnce()
+})
+
+it.each(['generate', 'hidden'] as const)('does not preload during %s', mode => {
+  const { tasks } = mountWithIdleLoading()
+  if (mode === 'generate') session.isGeneratingRoster.value = true
+  else vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+  tasks[0]!()
+  expect(workers).toHaveLength(0)
 })

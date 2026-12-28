@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ProductionFrame } from '../simulator/productionTimeline'
+import type { ScheduleSegment, ScheduleSimulationReport } from '../simulator/scheduleSimulation'
 import { SegmentTimelineIndex } from '../simulator/segmentTimelineIndex'
 import { runCalculationBridge, type CalculationBridgeOptions } from './calculationBridge'
 import { createCalculationResultReceiver, createCalculationResultSender, type CalculationResultPayload } from './calculationResultTransport'
@@ -26,7 +27,11 @@ async function transfer(payload: CalculationResultPayload, recorder: WorkerSegme
   return { complete, packed }
 }
 
-it.each([10000, 165])('preserves rows, endpoints and partial failure with event budget %i', async maxEvents => {
+it.each([
+  { maxEvents: 10000, warmupModel: 'continuous' as const },
+  { maxEvents: 165, warmupModel: 'continuous' as const },
+  { maxEvents: 10000, warmupModel: 'hourly' as const },
+])('preserves rows and endpoints under $warmupModel warmup with event budget $maxEvents', async ({ maxEvents, warmupModel }) => {
   const workspace = createDefaultWorkspace()
   const { room_1_1: room, dormitory_1: dorm } = workspace.mainPlan.facilities
   room.level = 1
@@ -34,7 +39,7 @@ it.each([10000, 165])('preserves rows, endpoints and partial failure with event 
   dorm.level = 1
   dorm.slots = [{ occupant: { kind: 'free' }, groupId: null, replacements: [] }]
   const options: CalculationBridgeOptions = { engine: 'simulation', simulationOptions: {
-    schedulingModel: 'mower-alpha', warmupHours: .125, warmupModel: 'continuous',
+    schedulingModel: 'mower-alpha', warmupHours: .125, warmupModel,
     sampleHours: 48, maxStepHours: .0625, maxEvents, recordSegments: true,
     production: { outputMode: 'potential', runOrderMode: 'ideal', droneTarget: 'none', seed: 42 },
   } }
@@ -130,4 +135,49 @@ it('packs wide morale tables under both the worker and a smaller sender budget',
     expect(restored.every((row, i) => row.morale[keys[0]!] === i / 64 && row.occupants.room === keys[i % keys.length])).toBe(true)
     expect(Object.getOwnPropertyDescriptor(report, 'segments')?.get).toBeTypeOf('function')
   }
+})
+
+it('keeps skipped slot changes and hourly columns across sparse endpoints and skipped blocks', () => {
+  const recorder = new WorkerSegmentRecorder()
+  const rows: ScheduleSegment[] = []
+  const report = { segments: rows } as ScheduleSimulationReport
+  const keys = ['a', 'b'], values = [0, 0]
+  const source = { a: 0, b: 0 }
+  const work = { room: 'a' }, beds = { dorm: 'b' }
+  const frame = {
+    config: { facilities: { recycle: 1 } },
+    evaluations: { room: { efficiencyPercent: 100 }, recycle: { efficiencyPercent: 25 } },
+  } as unknown as ProductionFrame
+  const expected: ScheduleSegment[] = []
+  recorder.beginHourly(rows)
+  for (let i = 0; i < 400; i++) {
+    const changedWork = [0, 2, 4, 10, 153, 264, 300].includes(i)
+    const changedBed = [0, 3, 14, 200, 266, 302].includes(i)
+    if (changedWork) work.room = 'op' + i
+    if (changedBed) beds.dorm = 'bed' + i
+    if (i === 7) frame.evaluations = {
+      ...frame.evaluations, room: { ...frame.evaluations.room!, efficiencyPercent: 145.5 },
+    }
+    const recycle = i < 9 ? 0 : i < 20 ? -0 : 112
+    values[0] = i === 6 ? -0 : i / 13
+    values[1] = i === 11 ? NaN : i === 12 ? Infinity : 24 - i / 19
+    recorder.record(rows, i, i + .25, changedWork ? work : undefined, changedBed ? beds : undefined,
+      source, keys, values, frame, recycle)
+    expected.push({
+      start: i, end: i + .25, occupants: { ...work }, bedOccupants: { ...beds },
+      morale: { a: values[0]!, b: values[1]! }, efficiencyPercent: { room: i < 7 ? 100 : 145.5, recycle },
+    })
+  }
+  const endpoints = [0, 1, 6, 7, 9, 12, 18, 127, 256, 258, 271, 300, 310, 399]
+  recorder.finish(report, endpoints)
+  const points = recorder.timeline(report)!
+  expect(points.map(point => {
+    if (!('numbers' in point)) return point
+    const columns = (index: Map<string, number>) =>
+      Object.fromEntries([...index].map(([key, col]) => [key, point.numbers[point.offset + col]]))
+    const { start, end, occupants, bedOccupants } = point
+    return { start, end, occupants, bedOccupants, morale: columns(point.moods), efficiencyPercent: columns(point.efficiencies) }
+  })).toStrictEqual(endpoints.map(i => expected[i]))
+  expect(Object.getOwnPropertyDescriptor(report, 'segments')?.get).toBeTypeOf('function')
+  expect(report.segments).toStrictEqual(expected)
 })

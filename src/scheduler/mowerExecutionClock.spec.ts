@@ -206,3 +206,20 @@ describe('closed native clock continuations',()=>{
   expect(clock.nextActionHours()).toBe(0)
  })
 })
+
+it('refreshes the original room intent when a group changes between device returns',()=>{
+ const {state,source,clock,at}=fixture()
+ state.config.mowerDeviceTiming={roomReturnMicros:500_000}
+ const task=new MowerTask({type:T.SHIFT_OFF,plan:{room_1_1:['R'],dormitory_1:['A']}})
+ source.queue.tasks=[task]
+ clock.settle()
+ expect(source.execution?.task).toBe(task)
+ expect(task.plan.room_1_1).toBeUndefined()
+ expect(source.execution?.intent.room_1_1).toEqual(['R'])
+ source.data.operators.A!.group='new-group'
+ task.groupShiftTransitions={confirmed:false}
+ at(500_000)
+ clock.settle()
+ expect(source.data.pendingGroupTransitions).toEqual({'new-group':true,confirmed:false})
+ expect(source.execution?.wakeMicros).toBe(1_000_000)
+})

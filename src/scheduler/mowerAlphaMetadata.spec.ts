@@ -44,6 +44,35 @@ describe('current metadata over frozen October 3 input cases',()=>{
 
 
 describe('alpha group recovery gap with strict full completion',()=>{
+ it('uses the highest class and preserves equal-time order across a reordered cached queue',()=>{
+  const names=['low','high']
+  const operators=Object.fromEntries(names.map((name,index)=>[name,new MowerOperatorState({
+   name,room:'central',index,group:'G',operatorType:'high',restingPriority:index?'high':'low',
+   currentRoom:'dormitory_1',currentIndex:index,mood:12,timeStampMicros:0
+  })]))
+  const data=new MowerSchedulingData({
+   alpha:true,operators,plan:{central:names,dormitory_1:['Free','Free']},nowMicros:0,freeRoom:false,
+   dorms:names.map((name,index)=>new MowerDormState(['dormitory_1',index],name,toMowerMicros(index+1))),
+   groupRestInFullOnMoodGap:false
+  })
+  const queue=new MowerTaskQueue(),retained=new MowerTask({time:1}),a=new MowerTask({time:3}),b=new MowerTask({time:3})
+  retained.executionRetained=true
+  queue.tasks.push(retained,a,b)
+  planMowerMetadata(data,queue)
+  planMowerMetadata(data,queue)
+  const shift=queue.tasks.find(t=>t.type===T.SHIFT_ON)!
+  const due=toMowerMicros(2-8/60)
+  expect(shift.timeMicros).toBe(due)
+  queue.tasks=[retained,b,shift,a]
+  planMowerMetadata(data,queue)
+  expect(queue.tasks[0]).toBe(shift)
+  expect(queue.tasks[1]).toBe(b)
+  expect(queue.tasks[2]).toBe(a)
+  expect(queue.tasks[3]).toBe(retained)
+  shift.timeMicros++
+  planMowerMetadata(data,queue)
+  expect(queue.tasks.find(t=>t.type===T.SHIFT_ON)?.timeMicros).toBe(due)
+ })
  function returnTime(times:number[],enabled=true,threshold=60,maxWait=0){
   const operators=Object.fromEntries(times.map((_,index)=>{const name='N'+index;return [name,new MowerOperatorState({name,room:'central',index,group:'G',operatorType:'high',restingPriority:'high',currentRoom:'dormitory_1',currentIndex:index,mood:12,timeStampMicros:0})]}))
   const data=new MowerSchedulingData({alpha:true,operators,plan:{central:Object.keys(operators),dormitory_1:times.map(()=>'Free')},dorms:times.map((time,index)=>new MowerDormState(['dormitory_1',index],'N'+index,toMowerMicros(time))),nowMicros:0,groupRestInFullOnMoodGap:enabled,groupMoodGapThresholdMinutes:threshold,groupMoodGapMaxExtraWaitHours:maxWait})

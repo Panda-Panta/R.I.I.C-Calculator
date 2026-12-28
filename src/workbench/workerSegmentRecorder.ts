@@ -10,12 +10,13 @@ type Block = Omit<SegmentRun, 'values'> & {
   keys: NonNullable<ReturnType<typeof layout>>
   numbers: Float64Array
   remaining: number
+  changes: number[]
 }
 
-// Keep the original order, including the explicit recycle override. Continuous
-// warmup may update evaluations in place, so read the values on every call.
+// Preserve the exact column order, including the explicit recycle override.
+// Reuse is local to the last successfully appended row in this same block.
 function appendNumbers(block: Block, start: number, end: number, values: number[], frame: ProductionFrame, recycle: number,
-  work: Slots | undefined, beds: Slots | undefined) {
+  work: Slots | undefined, beds: Slots | undefined, hourly: boolean, sameEfficiency: boolean) {
   const { numbers, keys } = block
   // A wide morale table or frequent moves can reach the wire budget before
   // the row limit. Start a new block while this row is still available.
@@ -27,10 +28,20 @@ function appendNumbers(block: Block, start: number, end: number, values: number[
   let at = (block.count - 1) * keys.width
   numbers[at++] = start
   numbers[at++] = end
-  for (let i = 0; i < values.length; i++) {
-    const value = values[i]
-    if (typeof value !== 'number') return false
-    numbers[at++] = value
+  if (hourly) {
+    numbers.set(values, at)
+    at += values.length
+    if (sameEfficiency && block.count > 1) {
+      const previous = at - keys.width
+      numbers.copyWithin(at, previous, previous + keys.efficiencies.length)
+      return true
+    }
+  } else {
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i]
+      if (typeof value !== 'number') return false
+      numbers[at++] = value
+    }
   }
   let i = 0, seenRecycle = false
   for (const id in frame.evaluations) {
@@ -64,6 +75,13 @@ export class WorkerSegmentRecorder implements SegmentRecorder {
   private work: Slots = {}
   private beds: Slots = {}
   private moraleKeys?: string[]
+  private hourlyRows?: ScheduleSegment[]
+  private lastEvaluations?: ProductionFrame['evaluations']
+  private lastRecycle?: number
+
+  beginHourly(rows: ScheduleSegment[]) {
+    this.hourlyRows = rows
+  }
 
   record(rows: ScheduleSegment[], start: number, end: number, work: Slots | undefined, beds: Slots | undefined,
     source: Record<string, number>, keys: string[], values: number[] | undefined, frame: ProductionFrame, recycle: number) {
@@ -72,14 +90,23 @@ export class WorkerSegmentRecorder implements SegmentRecorder {
       this.blocks = new Map()
       this.deferred = undefined
       this.block = undefined
+      this.lastEvaluations = undefined
     }
     if (work) this.work = { ...work }
     if (beds) this.beds = { ...beds }
     const block = this.block
+    const hourly = this.hourlyRows === rows
+    const override = hourly && frame.config.facilities.recycle ? recycle : undefined
+    const sameEfficiency = hourly && frame.evaluations === this.lastEvaluations && Object.is(override, this.lastRecycle)
     if (block && block.count < maxRows && values && this.moraleKeys === keys && values.length === keys.length
       && (!work || Object.values(this.work).every(x => typeof x === 'string'))
       && (!beds || Object.values(this.beds).every(x => typeof x === 'string'))
-      && appendNumbers(block, start, end, values, frame, recycle, work && this.work, beds && this.beds)) {
+      && appendNumbers(block, start, end, values, frame, recycle, work && this.work, beds && this.beds, hourly, sameEfficiency)) {
+      if (hourly) {
+        this.lastEvaluations = frame.evaluations
+        this.lastRecycle = override
+      }
+      if (work || beds) block.changes.push(block.count)
       if (work) block.work[block.count] = this.work
       if (beds) block.beds[block.count] = this.beds
       block.count++
@@ -105,7 +132,7 @@ export class WorkerSegmentRecorder implements SegmentRecorder {
     }
     this.moraleKeys = keys
     const numbers = new Float64Array((maxRows - 1) * schema.width)
-    this.block = { kind: 'segment-run', first, index: rows.length, count: 1, work: {}, beds: {}, keys: schema, numbers, remaining: segmentRunSpace(first) }
+    this.block = { kind: 'segment-run', first, index: rows.length, count: 1, work: {}, beds: {}, keys: schema, numbers, remaining: segmentRunSpace(first), changes: [] }
     this.blocks.set(rows.length, this.block)
     rows.length++
   }
@@ -114,6 +141,8 @@ export class WorkerSegmentRecorder implements SegmentRecorder {
   // messages and structured clones all get ordinary independent snapshots.
   finish(report: ScheduleSimulationReport, endpoints: number[]) {
     const rows = report.segments, blocks = this.blocks
+    this.hourlyRows = undefined
+    this.lastEvaluations = undefined
     this.deferred = report
     this.endpoints = endpoints
     const publish = (value: ScheduleSegment[]) => {
@@ -146,19 +175,30 @@ export class WorkerSegmentRecorder implements SegmentRecorder {
         i++
         continue
       }
-      const { numbers, keys, first, count } = block
-      const moods = new Map(keys.morale.map((key, j) => [key, j + 2]))
-      const efficiencies = new Map(keys.efficiencies.map((key, j) => [key, j + 2 + keys.morale.length]))
-      let occupants = first.occupants, bedOccupants = first.bedOccupants
+      const { numbers, keys, first, changes } = block
+      const limit = i + block.count
       if (this.endpoints[points.length] === i) points.push(first)
-      for (let j = 1; j < count; j++) {
-        occupants = block.work[j] ?? occupants
-        bedOccupants = block.beds[j] ?? bedOccupants
-        if (this.endpoints[points.length] !== i + j) continue
-        const offset = (j - 1) * keys.width
-        points.push({ start: numbers[offset]!, end: numbers[offset + 1]!, occupants, bedOccupants, numbers, offset, moods, efficiencies })
+      let endpoint = this.endpoints[points.length]
+      if (endpoint !== undefined && endpoint < limit) {
+        const moods = new Map<string, number>(), efficiencies = new Map<string, number>()
+        for (let j = 0; j < keys.morale.length; j++) moods.set(keys.morale[j]!, j + 2)
+        for (let j = 0; j < keys.efficiencies.length; j++) efficiencies.set(keys.efficiencies[j]!, j + 2 + keys.morale.length)
+        // Endpoints and changes are both in row order. A skipped sample can
+        // still change the room or bed seen by a later endpoint.
+        let occupants = first.occupants, bedOccupants = first.bedOccupants, change = 0
+        while (endpoint !== undefined && endpoint > i && endpoint < limit) {
+          const row = endpoint - i
+          while (change < changes.length && changes[change]! <= row) {
+            const at = changes[change++]!
+            occupants = block.work[at] ?? occupants
+            bedOccupants = block.beds[at] ?? bedOccupants
+          }
+          const offset = (row - 1) * keys.width
+          points.push({ start: numbers[offset]!, end: numbers[offset + 1]!, occupants, bedOccupants, numbers, offset, moods, efficiencies })
+          endpoint = this.endpoints[points.length]
+        }
       }
-      i += count
+      i = limit
     }
     return points
   }

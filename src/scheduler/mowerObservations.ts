@@ -18,8 +18,8 @@ export function mowerHasMeasuredDormDeparture(data:MowerSchedulingData,op:MowerO
 }
 /** Actual get_agent_from_room input expansion; FIA reads only explicitly passed indexes. */
 export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:MowerTask,requested?:readonly number[]):number[]
-export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task:MowerTask|undefined,requested:readonly number[],compact:true):number|number[]
-export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:MowerTask,requested:readonly number[]=[],compact=false):number|number[] {
+export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task:MowerTask|undefined,requested:readonly number[],compact:true,automaticReads?:number):number|number[]
+export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:MowerTask,requested:readonly number[]=[],compact=false,automaticReads?:number):number|number[] {
  const row=data.plan[room]
  // Device observations only test membership. Keep ordered, unbounded lists for other callers.
  const indexes=compact&&(row?.length??5)<=30?undefined:[...requested]
@@ -28,6 +28,7 @@ export function mowerRoomReadIndexes(data:MowerSchedulingData,room:string,task?:
   const index=requested[i]!
   if(index>=0&&index<30&&Number.isInteger(index))mask|=1<<index
  }
+ if(!indexes&&automaticReads!==undefined)return task?.type===T.FIAMMETTA?mask:mask|automaticReads
  if(row&&room.startsWith('dorm')&&task?.type!==T.FIAMMETTA)for(let index=0;index<row.length;index++){
   const name=row[index]!
   if(name==='Free'||data.operators[name]?.nativeName==='菲亚梅塔'){
@@ -44,7 +45,7 @@ export function shouldMowerReadMood(data:MowerSchedulingData,name:string,room:st
  return op.needToRefresh(data.nowMicros,2,room)||firstTask?.type===T.SHIFT_ON||requested
 }
 /** The native SQLite decorator discards the inner return when update_time is false. */
-export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:number,room:string,index:number,updateTime=false,trueExhaustRooms:ReadonlySet<string>=EMPTY_STRING_SET,onRoomChanged?:(op:MowerOperatorState,startedWorking:boolean)=>void):number|undefined {
+export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:number,room:string,index:number,updateTime=false,trueExhaustRooms:ReadonlySet<string>=EMPTY_STRING_SET,onRoomChanged?:(op:MowerOperatorState,startedWorking:boolean)=>void,fixedBed?:MowerDormState|null):number|undefined {
  const op=data.operators[name]!
  data.syncOperatorRegistration(op)
  const alpha=data.alpha
@@ -52,7 +53,9 @@ export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:numb
  const roomChanged=oldRoom!==room,indexChanged=oldIndex!==index
  if(alpha&&(updateTime||roomChanged||indexChanged)&&data.dormMoodEstimates.size>0)data.dormMoodEstimates.delete(name)
  const wasResting=oldRoom.charCodeAt(0)===100&&oldRoom.startsWith('dorm')
- const previousBed=wasResting?data.getDormByName(name)?.[1]:undefined
+ // A compiled slot describes the destination only. Always resolve a
+ // different origin before changing the operator's room or index.
+ const previousBed=wasResting?(!roomChanged&&!indexChanged&&fixedBed!==undefined?fixedBed:data.getDormByName(name)?.[1]):undefined
  // Clearing an automatic bed can change its own eligibility. Without a
  // move or that reset, bed selection depends only on unchanged positions
  // and group bindings; an ordinary read needs one lookup, even for keepers.
@@ -101,7 +104,7 @@ export function mowerUpdateDetail(data:MowerSchedulingData,name:string,mood:numb
  else if(room&&!isDorm||mood>=24)op.restingFromTrain=false
  if(mood>=24)op.clearDormRecovery()
  if(isDorm){
-  const bed=sameBed?previousBed:data.getDormByName(name)?.[1]
+  const bed=sameBed?previousBed:fixedBed!==undefined?fixedBed:data.getDormByName(name)?.[1]
   if(bed){bed.name=name;if(alpha)bed.timeMicros=retained;if(bed.timeMicros===undefined)return updateTime?index:undefined}
  }
  if(op.nativeName==='菲亚梅塔'&&(op.timeStampMicros===undefined||op.timeStampMicros<data.nowMicros))return updateTime?index:undefined
@@ -124,14 +127,14 @@ export function invalidateMowerDormTime(data:MowerSchedulingData,room:string):vo
  const ops=data.operatorList()
  for(let i=0;i<ops.length;i++)if(ops[i]!.currentRoom===room)ops[i]!.dormRecoveryObservation=undefined
 }
-export function mowerRefreshDormTime(data:MowerSchedulingData,room:string,index:number,name:string,timeMicros:number,trueExhaustRooms:ReadonlySet<string>=EMPTY_STRING_SET):void {
+export function mowerRefreshDormTime(data:MowerSchedulingData,room:string,index:number,name:string,timeMicros:number,trueExhaustRooms:ReadonlySet<string>=EMPTY_STRING_SET,fixedBed?:MowerDormState|null):void {
  const op=data.operators[name];if(!op)return
  const exactDorm=room.startsWith('dorm')&&op.currentRoom===room&&op.currentIndex===index
  if(data.alpha&&exactDorm&&op.timeStampMicros!==undefined&&!op.moodIsPrediction&&op.mood>=0&&op.mood<=24&&Number.isFinite(timeMicros))op.dormRecoveryObservation=[room,index,op.timeStampMicros,timeMicros]
  let bed:MowerDormState|undefined
  // Use the registered slot only when this timer belongs to the observed
  // resident. The position index still evaluates live regular and group rules.
- if(exactDorm&&data._isPrivateRoster())bed=data.getDormByName(name)?.[1]
+ if(exactDorm&&data._isPrivateRoster())bed=fixedBed===undefined?data.getDormByName(name)?.[1]:fixedBed??undefined
  else{
   const dorms=data.dorms
   for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.position[0]===room&&b.position[1]===index&&data._recoveryRegularOrGroupDorm(b,name)){bed=b;break}}
