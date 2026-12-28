@@ -55,6 +55,7 @@ function runFor(block: Block): SegmentRun {
 
 /** Private to a single worker job, from simulation until the last ACK. */
 export class WorkerSegmentRecorder implements SegmentRecorder {
+  readonly readsInputsOnly = true as const
   private rows?: ScheduleSegment[]
   private endpoints: number[] = []
   private deferred?: ScheduleSimulationReport

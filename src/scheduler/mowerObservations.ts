@@ -126,13 +126,19 @@ export function invalidateMowerDormTime(data:MowerSchedulingData,room:string):vo
 }
 export function mowerRefreshDormTime(data:MowerSchedulingData,room:string,index:number,name:string,timeMicros:number,trueExhaustRooms:ReadonlySet<string>=EMPTY_STRING_SET):void {
  const op=data.operators[name];if(!op)return
- if(data.alpha&&room.charCodeAt(0)===100&&room.startsWith('dorm')&&op.currentRoom===room&&op.currentIndex===index&&op.timeStampMicros!==undefined&&!op.moodIsPrediction&&op.mood>=0&&op.mood<=24&&Number.isFinite(timeMicros))op.dormRecoveryObservation=[room,index,op.timeStampMicros,timeMicros]
- let bed=undefined
- const dorms=data.dorms
- for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.position[0]===room&&b.position[1]===index&&data._recoveryRegularOrGroupDorm(b,name)){bed=b;break}}
- if(!bed){
-  const groupDorms=data.groupDorms
-  for(let i=0;i<groupDorms.length;i++){const b=groupDorms[i]!;if(b.position[0]===room&&b.position[1]===index&&data._recoveryGroupDormBed(b,name)){bed=b;break}}
+ const exactDorm=room.startsWith('dorm')&&op.currentRoom===room&&op.currentIndex===index
+ if(data.alpha&&exactDorm&&op.timeStampMicros!==undefined&&!op.moodIsPrediction&&op.mood>=0&&op.mood<=24&&Number.isFinite(timeMicros))op.dormRecoveryObservation=[room,index,op.timeStampMicros,timeMicros]
+ let bed:MowerDormState|undefined
+ // Use the registered slot only when this timer belongs to the observed
+ // resident. The position index still evaluates live regular and group rules.
+ if(exactDorm&&data._isPrivateRoster())bed=data.getDormByName(name)?.[1]
+ else{
+  const dorms=data.dorms
+  for(let i=0;i<dorms.length;i++){const b=dorms[i]!;if(b.position[0]===room&&b.position[1]===index&&data._recoveryRegularOrGroupDorm(b,name)){bed=b;break}}
+  if(!bed){
+   const groupDorms=data.groupDorms
+   for(let i=0;i<groupDorms.length;i++){const b=groupDorms[i]!;if(b.position[0]===room&&b.position[1]===index&&data._recoveryGroupDormBed(b,name)){bed=b;break}}
+  }
  }
  if(bed){
   if(data.alpha&&bed.name===name&&bed.timeMicros!==undefined)return

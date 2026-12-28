@@ -77,6 +77,10 @@ function slotKey(index:number):string {
  return index<SLOT_STRINGS.length?SLOT_STRINGS[index]!:String(index)
 }
 
+/** The ungrouped case never needs a projected plan for a capacity check. */
+export function mowerMayHaveConditionalBeds(data:MowerSchedulingData):boolean {
+ return data.hasReferencedReplacement('Free')||hasFiammettaFree(data)
+}
 /** Grouped Free contributes recovery quota, independent of its physical position. */
 export function mowerDormCapacityAllows(
  data:MowerSchedulingData,
@@ -88,7 +92,7 @@ export function mowerDormCapacityAllows(
 ):boolean {
  if(!data.alpha)return true
  if(alphaRestingTier(data,name)>3)return true
- if(!data.hasReferencedReplacement('Free')&&!hasFiammettaFree(data))return true
+ if(!mowerMayHaveConditionalBeds(data))return true
  const dataPlan=data.plan,ops=data.operators
  let hasConditionalFree=false
  for(const room in dataPlan){

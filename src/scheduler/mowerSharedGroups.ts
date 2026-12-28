@@ -164,7 +164,7 @@ export function normalizeMowerSharedArrangement(data:MowerSchedulingData,plan:Mo
  let shifting:string[]|undefined
  for(const group in transitions){
   if(!transitions[group])continue
-  const members=data.shiftGroupMembers(group)
+  const members=data.shiftGroupMembersReadonly(group)
   if(members.length){
    if(!shifting)shifting=members.slice()
    else for(let i=0;i<members.length;i++)shifting.push(members[i]!)

@@ -24,6 +24,27 @@ function setup(){
 function at(op:MowerOperatorState,room:string,index:number){op.currentRoom=room;op.currentIndex=index}
 
 describe('Mower ae9fc322 observed group execution confirmation',()=>{
+ it('keeps only the last destination when the first plan names an operator twice',()=>{
+  const {data,task}=setup()
+  task.plan={work:['A'],dormitory_1:['Manager','A','R']}
+  rememberMowerGroupTargets(data,task)
+  expect(Object.entries(task.groupShiftExpected)).toEqual([
+   [alphaPosition('dormitory_1',0),'Manager'],[alphaPosition('dormitory_1',1),'A'],[alphaPosition('dormitory_1',2),'R'],
+  ])
+ })
+ it('moves even an unchanged row to the end in the original target order',()=>{
+  const {task}=setup(),room='dormitory_1',a=alphaPosition(room,1),b=alphaPosition(room,0),other=alphaPosition('work',0)
+  task.groupShiftExpected={[a]:'A',[other]:'R',[b]:'Manager'}
+  const targets=task.groupShiftExpected
+  for(let i=0;i<2;i++){
+   expect(relocateAndCheckMowerGroupTargets(task,room,['Manager','A','Free'])).toBe(true)
+   expect(task.groupShiftExpected).toBe(targets)
+   expect(Object.keys(targets)).toEqual([other,a,b])
+  }
+  expect(relocateAndCheckMowerGroupTargets(task,room,['Manager','A','A'])).toBe(false)
+  expect(relocateAndCheckMowerGroupTargets(task,room,['A','Free','Manager'])).toBe(true)
+  expect(Object.keys(targets)).toEqual([other,b,alphaPosition(room,2)])
+ })
  it('certifies only rows that need no further group repair after compaction',()=>{
   const {data,task}=setup(),room='dormitory_1',choices=['Manager','A','R','Current','Free','']
   let certified=0,repaired=0

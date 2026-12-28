@@ -246,15 +246,7 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
   const op=projOps[bed.name]
   if(bed.name&&(!op||(hasReservedNames&&reservedNames.has(bed.name))||projected.freeRoomExcluded(bed.name,op)||projected.restMoodComplete(bed.name,op)||getRawTier(bed.name)===7))(lockedRooms??=new Set<string>()).add(bed.position[0])
  }
- const beds:MowerDormState[]=[]
- if(lockedRooms){
-  for(let i=0;i<effectiveBeds.length;i++){
-   const bed=effectiveBeds[i]!
-   if(!lockedRooms.has(bed.position[0]))beds.push(bed)
-  }
- }else{
-  for(let i=0;i<effectiveBeds.length;i++)beds.push(effectiveBeds[i]!)
- }
+ const beds=lockedRooms?effectiveBeds.filter(b=>!lockedRooms.has(b.position[0])):effectiveBeds
  const bedCount=beds.length
  const actualNames=new Array<string>(bedCount)
  let allSame=true
@@ -305,40 +297,38 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
  if(names.length>1)names.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b)))
  if(bedCount>1)desired.sort((a,b)=>a-b)
  const allocated=new Array<string|undefined>(bedCount)
- let offset=0
  const groupCount=groups.length
- const quotas=new Array<Int32Array>(groupCount)
- for(let g=0;g<groupCount;g++){
-  const group=groups[g]!,quota=new Int32Array(9)
-  for(let j=0;j<group.length;j++){const d=desired[offset+j]!;quota[d]=quota[d]!+1}
-  offset+=group.length
-  quotas[g]=quota
- }
- const assign=(bedIdx:number,name:string,quota:Int32Array,level:number)=>{
-  allocated[bedIdx]=name;quota[level]=quota[level]!-1
-  if(name){const idx=names.indexOf(name);if(idx>=0)names.splice(idx,1)}
- }
+ // Each group is a contiguous slice of the sorted tiers. Consume one entry
+ // per resident, keeping the remaining quotas in ascending order.
  const retain=(index:number,completedOnly=false)=>{
-  const quota=quotas[index]!,group=groups[index]!
+  const group=groups[index]!
   for(let j=0;j<group.length;j++){
-   const bedIdx=group[j]!,bedName=beds[bedIdx]!.name,level=tier(bedName)
-   if(allocated[bedIdx]!==undefined||completedOnly&&(!bedName||level!==fillerTier))continue
-   if(bedName&&actualNames[bedIdx]===bedName&&names.includes(bedName)&&quota[level]!>0)assign(bedIdx,bedName,quota,level)
+   const bedIdx=group[j]!,name=beds[bedIdx]!.name
+   if(!name||allocated[bedIdx]!==undefined||actualNames[bedIdx]!==name)continue
+   const level=tier(name)
+   if(completedOnly&&level!==fillerTier)continue
+   const n=names.indexOf(name)
+   if(n<0)continue
+   for(let k=0;k<group.length;k++){
+    const slot=group[k]!
+    if(desired[slot]!==level)continue
+    desired[slot]=-1;allocated[bedIdx]=name;names.splice(n,1)
+    break
+   }
   }
  }
  const fill=(index:number,includeFillers=false)=>{
-  const quota=quotas[index]!,group=groups[index]!,vacant:number[]=[]
-  for(let j=0;j<group.length;j++){const bedIdx=group[j]!;if(allocated[bedIdx]===undefined)vacant.push(bedIdx)}
-  let vCursor=0
-  const maxLevel=includeFillers?8:7
-  for(let level=0;level<=maxLevel;level++){
-   const count=quota[level]!
-   if(count<=0)continue
-   for(let i=0;i<count;i++){
-    let found=''
-    for(let n=0;n<names.length;n++){if(tier(names[n]!)===level){found=names[n]!;break}}
-    assign(vacant[vCursor++]!,found,quota,level)
-   }
+  const group=groups[index]!
+  let cursor=0
+  for(let j=0;j<group.length;j++){
+   const slot=group[j]!,level=desired[slot]!
+   if(level<0||!includeFillers&&level===fillerTier)continue
+   while(allocated[group[cursor]!]!==undefined)cursor++
+   let n=0
+   while(n<names.length&&tier(names[n]!)!==level)n++
+   allocated[group[cursor++]!]=names[n]??''
+   if(n<names.length)names.splice(n,1)
+   desired[slot]=-1
   }
  }
  const targets:number[]=[],ordinary:number[]=[]
@@ -362,12 +352,23 @@ export function alphaPrioritizeRecovery(data:MowerSchedulingData,plan:MowerTaskP
   for(let i=0;i<bedCount;i++){const n=beds[i]!.name;if(n&&tier(n)!==fillerTier)remaining.push(n)}
   for(let i=0;i<bedCount;i++){const n=allocated[i];if(n!==undefined&&tier(n)!==fillerTier)allocated[i]=undefined}
   for(let g=0;g<groupCount;g++){
-   const group=groups[g]!,slots:number[]=[],residents=new Set<string>()
+   const group=groups[g]!
+   if(group.length===1){
+    const slot=group[0]!
+    if(allocated[slot]!==undefined)continue
+    const resident=actualNames[slot]!
+    // Keep the stable tie order for later rooms, even if this resident loses.
+    if(remaining.length>1)remaining.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b))||Number(b===resident)-Number(a===resident))
+    allocated[slot]=remaining.shift()
+    continue
+   }
+   const slots:number[]=[],residents=new Set<string>()
    for(let j=0;j<group.length;j++){
     const bedIdx=group[j]!
     if(allocated[bedIdx]===undefined){slots.push(bedIdx);residents.add(actualNames[bedIdx]!)}
    }
-   remaining.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b))||Number(residents.has(b))-Number(residents.has(a)))
+   if(!slots.length)continue
+   if(remaining.length>1)remaining.sort((a,b)=>compareAlphaKeys(restingKey(a),restingKey(b))||Number(residents.has(b))-Number(residents.has(a)))
    const selected=remaining.splice(0,slots.length)
    for(let j=0;j<slots.length;j++){
     const bedIdx=slots[j]!,name=actualNames[bedIdx]!,index=selected.indexOf(name)

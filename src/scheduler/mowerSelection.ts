@@ -2,8 +2,8 @@
 // Default: c6bdbb292fe7fcd84c6dfb66154a12a1a9bc5b88; alpha cancellation: ab0a4e5bec23f6f8d7c37b0648f05dda28f31866.
 // Mower (MIT, Copyright 2021 Nano).
 import type {MowerSchedulingData} from './mowerSchedulingData'
-import {alphaRestingTier} from './mowerAlphaDorm'
-import {mowerDormCapacityAllows} from './mowerDormCapacity'
+import {alphaDormExcluded,alphaRestingTier} from './mowerDormPolicy'
+import {mowerDormCapacityAllows,mowerMayHaveConditionalBeds} from './mowerDormCapacity'
 import {mowerArrangementGroupTransitions,mowerRestingBindingGroups,mowerSharedReplacements,type MowerGroupTransitions} from './mowerSharedGroups'
 import type {MowerTask,MowerTaskPlan} from './mowerTaskQueue'
 
@@ -54,6 +54,7 @@ export function prepareMowerDormSelection(data:MowerSchedulingData,names:string[
   return transitions
  }
  const ops=data.operators,planRow=data.plan[room]
+ const checkCapacity=alpha&&(!data._isPrivateRoster()||mowerMayHaveConditionalBeds(data))
  let quotaChecks:number[]|undefined
  for(let index=0;index<len;index++){
   const name=names[index]!
@@ -72,20 +73,19 @@ export function prepareMowerDormSelection(data:MowerSchedulingData,names:string[
   const op=ops[curName]
   if(!op){
    // An unregistered card can still have an explicit recovery priority.
-   if(alpha&&curName!==''&&curName!=='Free'&&curName!=='Current')(quotaChecks??=[]).push(index)
+   if(checkCapacity&&curName!==''&&curName!=='Free'&&curName!=='Current')(quotaChecks??=[]).push(index)
    continue
   }
   const dynamic=alpha?dynamicSelectionPosition(data,room,index,op.name,getTransitions):planRow?.[index]==='Free'
   const limited=!moodProbe&&dynamic&&op.restMoodLimit&&data.restMoodComplete(op.name)
   // Alpha cancels excluded or personally capped recovery targets, not ordinary full-mood names.
-  const tier=alpha&&!preserve&&dynamic?alphaRestingTier(data,op.name):undefined
-  const excluded=tier===7
+  const excluded=alpha&&!preserve&&dynamic&&alphaDormExcluded(data,op.name)
   const full=!alpha&&!preserve&&op.mood===op.upperLimit&&!isDormRoom(op.room)&&!mowerDormReplacementForSlot(data,op.name,room,index)
   if(limited||full||excluded){
    if(!orig)orig=names.slice()
    names[index]='Free'
    if(!alpha&&(limited||full))op.depletionRate=0
-  }else if(alpha&&(op.name!==curName||dynamic&&(tier===undefined||tier<=3)))(quotaChecks??=[]).push(index)
+  }else if(checkCapacity&&(op.name!==curName||dynamic))(quotaChecks??=[]).push(index)
  }
  // Eligibility is fixed during selection. Capacity still sees the complete
  // row after cancellations and every preceding rejection, in slot order.

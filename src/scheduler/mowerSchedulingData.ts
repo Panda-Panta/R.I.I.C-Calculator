@@ -1,4 +1,5 @@
 import type {BackupGroupState} from './backupGroups'
+import {compileMowerOrdinaryRoster,type MowerOrdinaryRoster} from './mowerOrdinaryRoster'
 import {mowerNormalRestGroups} from '../domain/mowerRosterRules'
 import {mowerDormCandidateMood,mowerDormCandidateMoodForOp} from './mowerDormMood'
 import type {MowerBackupGroupTask} from '../domain/mowerBackupGroupTasks'
@@ -21,7 +22,7 @@ interface DormPosEntry {entry:[number,MowerDormState];isGroup:boolean;next:DormP
 interface DormPosIndex {dorms:MowerDormState[];dormsLen:number;groupDorms:MowerDormState[];groupDormsLen:number;byRoom:Record<string,(DormPosEntry|undefined)[]|undefined>}
 interface ArraySetCache {arr:readonly string[];len:number;set:Set<string>}
 type RosterRole='primary'|'workers'|'exhaust'|'multi'
-interface RosterOrdinals extends Record<RosterRole,number[]> {groups:string[]}
+interface RosterOrdinals extends Record<RosterRole,number[]> {groups:string[];ordinary?:MowerOrdinaryRoster}
 // A projection clones operators in registration order. Share only ordinals,
 // never a reference to a different projection's mutable operator.
 function compileRosterOrdinals(ops:readonly MowerOperatorState[]):RosterOrdinals {
@@ -453,7 +454,13 @@ export class MowerSchedulingData implements MowerOperatorOwner {
   }
  }
  /** @internal */ _invalidateGroupCache():void{const c=this[DATA_CACHE];c.groupCache=undefined;c.shiftGroupCache=undefined;c.ordinals=undefined;c.roles=undefined}
- /** @internal */ _invalidateReplacementCache():void{this[DATA_CACHE].referencedReplacements=undefined}
+ /** @internal */ _invalidateReplacementCache():void{
+  const c=this[DATA_CACHE]
+  c.referencedReplacements=undefined
+  // Preferred cover eligibility depends on replacement count. Leave the
+  // previous ordinals intact for projections with their own replacement lists.
+  c.ordinals=undefined
+ }
  /** @internal */ _invalidateAllOperatorCaches():void{this._invalidateGroupCache();this._invalidateReplacementCache()}
  private _syncOperators(force=false):MowerOperatorState[]{
   const c=this[DATA_CACHE]
@@ -485,6 +492,14 @@ export class MowerSchedulingData implements MowerOperatorOwner {
  }
  operatorList():readonly MowerOperatorState[]{
   return this._syncOperators()
+ }
+ /** @internal Static ordinary roles are valid only for the owned alpha roster. */
+ _ordinaryRoster():MowerOrdinaryRoster|undefined{
+  const c=this[DATA_CACHE]
+  if(!c.privateRoster||!this.alpha)return
+  const ops=this._syncOperators()
+  const ordinals=c.ordinals??=compileRosterOrdinals(ops)
+  return ordinals.ordinary??=compileMowerOrdinaryRoster(this,ops)
  }
  /** @internal External callers can mutate roles in place. In that case use
   * the complete list and let the caller apply the regular live checks. */

@@ -23,8 +23,13 @@ export function alphaFullDormFiller(data:MowerSchedulingData,name:string):boolea
  }
  return true
 }
+/** Selection and group cancellation only need the exclusion test, even
+ * when no binding reserves any of the recovery capacity. */
+export function alphaDormExcluded(data:MowerSchedulingData,name:string,op=data.operators[name]):boolean {
+ return data.isFreeBlacklisted(name)||!!op?.workaholic
+}
 export function alphaRestingTier(data:MowerSchedulingData,name:string,referencedReplacements?:ReadonlySet<string>,op=data.operators[name]):number{
- if(data.isFreeBlacklisted(name)||op?.workaholic)return 7
+ if(alphaDormExcluded(data,name,op))return 7
  if(op&&!(op.operatorType==='high'&&isDormRoom(op.room))&&!data.isFreeRoomExcludedName(name)){
   const mood=mowerDormCandidateMoodForOp(data,op,name)
   if(mood!==undefined&&mood>=op.upperLimit)return 6

@@ -247,6 +247,19 @@ it('preserves rooms containing a named reservation or a different pending admiss
   data.dorms.find((b) => b.position[0] === 'dormitory_1' && b.position[1] === 4)!.name = '预约者'
   expect(alphaPrioritizeRecovery(data, plan)).toEqual(plan)
 })
+it('consumes the retained filler quota once when a new first-bed resident is chosen', () => {
+  const data = fixture(false)
+  resident(data, '留床', 'dormitory_1', 3, 24)
+  resident(data, '第二间', 'dormitory_2', 2, 24)
+  const plan = misplaced()
+  plan.dormitory_2[2] = 'Current'
+  plan.dormitory_2[3] = '黑键'
+  const corrected = alphaPrioritizeRecovery(data, plan)
+  const final = projectMowerArrangements(data, [corrected])
+  expect(final.currentRoom('dormitory_1', true)?.slice(2)).toEqual(['绮良', '留床', '黑键'])
+  expect(final.currentRoom('dormitory_2', true)?.slice(2)).toEqual(['第二间', '', ''])
+  expect(alphaPrioritizeRecovery(final, corrected)).toEqual(corrected)
+})
 
 it('still applies explicit dorm isolation after recovery allocation', () => {
   const data = fixture()
