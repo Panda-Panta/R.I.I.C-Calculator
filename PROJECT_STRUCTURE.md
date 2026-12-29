@@ -20,6 +20,7 @@
 | `src/components/workbench/` | 页面、编辑器与弹窗；WorkbenchShell 只组装界面和路由交互 |
 | `src/data/` | 固定版本数据、来源清单和生成结果，不手改自动生成数据 |
 | `src/test/` | 架构契约、报告输出与测试辅助；相应业务测试通常与模块放在一起 |
+| `rust/` | 独立 Rust 仿真内核与命令行程序，直接读取排班与参数 |
 | `scripts/` | 数据审计、结构生成、性能诊断、构建和安全安装同步 |
 | `desktop/` | Windows WebView2 外壳；浏览器数据位于用户 LocalApplicationData 下 |
 | `.codex/skills/arknights-riic-mechanics/` | 项目后勤 skill、来源证据和离线查询；同步发布到独立仓库 |
@@ -39,7 +40,7 @@
 
 ## 纳入范围
 
-共 968 个索引文件，其中应用 TypeScript/Vue/CSS 文件 347 个，业务测试文件 445 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
+共 1160 个索引文件，其中应用 TypeScript/Vue/CSS 文件 347 个，业务测试文件 445 个。纳入 Git 已登记和未忽略的源码路径，排除仅存本地的忽略文件，保证干净检出可重新生成相同索引。大批头像、技能图标等静态资源按目录汇总；`artifacts/`、`validation/`、`release/`、`dist/`、依赖目录、临时实验和 Git 内部文件不作为源码树展开。`validation/` 保存历史输入与核验记录，`artifacts/` 保存本次生成的证据和备份。
 
 ### 根目录管理入口
 
@@ -139,12 +140,236 @@ docs/
 └── 用户说明书.md
 ```
 
+### rust
+
+```text
+rust/
+└── simulator/
+    ├── src/
+    │   ├── catalog/
+    │   │   ├── identity.rs
+    │   │   ├── inventory.rs
+    │   │   ├── mod.rs
+    │   │   └── tests.rs
+    │   ├── compile/
+    │   │   ├── assumptions.rs
+    │   │   ├── config.rs
+    │   │   ├── import.rs
+    │   │   ├── mod.rs
+    │   │   ├── overlay.rs
+    │   │   ├── tests.rs
+    │   │   └── validate.rs
+    │   ├── dorm/
+    │   │   ├── cache.rs
+    │   │   ├── mod.rs
+    │   │   ├── skills.rs
+    │   │   ├── targets.rs
+    │   │   └── tests.rs
+    │   ├── efficiency/
+    │   │   ├── cache.rs
+    │   │   ├── inputs.rs
+    │   │   ├── manufacture.rs
+    │   │   ├── parse.rs
+    │   │   ├── power.rs
+    │   │   ├── temporal.rs
+    │   │   ├── tests.rs
+    │   │   └── trade.rs
+    │   ├── global/
+    │   │   └── tests.rs
+    │   ├── morale/
+    │   │   ├── boundaries.rs
+    │   │   ├── control.rs
+    │   │   ├── skills.rs
+    │   │   └── tests.rs
+    │   ├── mower/
+    │   │   ├── alpha/
+    │   │   │   ├── assignment.rs
+    │   │   │   ├── candidates.rs
+    │   │   │   ├── capacity.rs
+    │   │   │   ├── isolation.rs
+    │   │   │   ├── migration.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── order.rs
+    │   │   │   ├── planning.rs
+    │   │   │   ├── policy.rs
+    │   │   │   ├── recovery.rs
+    │   │   │   └── tests.rs
+    │   │   ├── backup/
+    │   │   │   ├── expression/
+    │   │   │   │   ├── format.rs
+    │   │   │   │   ├── lexer.rs
+    │   │   │   │   ├── literals.rs
+    │   │   │   │   ├── mod.rs
+    │   │   │   │   ├── parser.rs
+    │   │   │   │   ├── query.rs
+    │   │   │   │   ├── tests.rs
+    │   │   │   │   ├── unicode15.txt
+    │   │   │   │   └── values.rs
+    │   │   │   ├── groups.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── overlay.rs
+    │   │   │   ├── phase.rs
+    │   │   │   ├── plans.rs
+    │   │   │   ├── refresh.rs
+    │   │   │   ├── replacements.rs
+    │   │   │   ├── selection.rs
+    │   │   │   ├── tests.rs
+    │   │   │   └── transition.rs
+    │   │   ├── correction/
+    │   │   │   ├── alpha_support.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── planning.rs
+    │   │   │   ├── posts.rs
+    │   │   │   ├── replacements.rs
+    │   │   │   ├── reservations.rs
+    │   │   │   ├── scheduling.rs
+    │   │   │   ├── support.rs
+    │   │   │   └── tests.rs
+    │   │   ├── data/
+    │   │   │   ├── beds.rs
+    │   │   │   ├── groups.rs
+    │   │   │   ├── init.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── mood.rs
+    │   │   │   ├── operator.rs
+    │   │   │   ├── positions.rs
+    │   │   │   ├── projection.rs
+    │   │   │   ├── roster.rs
+    │   │   │   └── tests.rs
+    │   │   ├── io/
+    │   │   │   ├── clue.rs
+    │   │   │   ├── drone.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── notification.rs
+    │   │   │   ├── orders.rs
+    │   │   │   ├── services.rs
+    │   │   │   └── tests.rs
+    │   │   ├── meta/
+    │   │   │   ├── alpha.rs
+    │   │   │   ├── cache.rs
+    │   │   │   ├── dorm_tasks.rs
+    │   │   │   ├── fixed.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── oracle.rs
+    │   │   │   ├── recovery.rs
+    │   │   │   ├── release.rs
+    │   │   │   ├── retained.rs
+    │   │   │   ├── standard.rs
+    │   │   │   ├── tests.rs
+    │   │   │   └── urgent.rs
+    │   │   ├── ordinary/
+    │   │   │   ├── admission.rs
+    │   │   │   ├── check.rs
+    │   │   │   ├── coordination.rs
+    │   │   │   ├── exhaust.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── ranking.rs
+    │   │   │   ├── reorder.rs
+    │   │   │   └── tests.rs
+    │   │   ├── preview/
+    │   │   │   ├── cycle.rs
+    │   │   │   ├── departure.rs
+    │   │   │   ├── dependency.rs
+    │   │   │   ├── dispatch.rs
+    │   │   │   ├── journal.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── overlay.rs
+    │   │   │   ├── projection.rs
+    │   │   │   ├── tests.rs
+    │   │   │   ├── transition.rs
+    │   │   │   └── wait.rs
+    │   │   ├── queue/
+    │   │   │   ├── admission.rs
+    │   │   │   ├── beds.rs
+    │   │   │   ├── confirmation.rs
+    │   │   │   ├── failure.rs
+    │   │   │   ├── guard.rs
+    │   │   │   ├── kind.rs
+    │   │   │   ├── maintenance.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── orders.rs
+    │   │   │   ├── protection.rs
+    │   │   │   ├── releases.rs
+    │   │   │   ├── scheduling.rs
+    │   │   │   ├── tests.rs
+    │   │   │   └── wake.rs
+    │   │   ├── rooms/
+    │   │   │   ├── arrange.rs
+    │   │   │   ├── indexed.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── observations.rs
+    │   │   │   ├── physical.rs
+    │   │   │   ├── projection.rs
+    │   │   │   ├── read.rs
+    │   │   │   ├── recovery.rs
+    │   │   │   ├── selection.rs
+    │   │   │   └── tests.rs
+    │   │   ├── runtime/
+    │   │   │   ├── arrangement.rs
+    │   │   │   ├── clock.rs
+    │   │   │   ├── dispatch.rs
+    │   │   │   ├── groups.rs
+    │   │   │   ├── mod.rs
+    │   │   │   ├── planning.rs
+    │   │   │   ├── run.rs
+    │   │   │   └── tests.rs
+    │   │   └── mod.rs
+    │   ├── production/
+    │   │   ├── ledger/
+    │   │   │   └── report.rs
+    │   │   ├── clock.rs
+    │   │   ├── drones.rs
+    │   │   ├── factory.rs
+    │   │   ├── io.rs
+    │   │   ├── ledger.rs
+    │   │   ├── mod.rs
+    │   │   ├── order.rs
+    │   │   ├── policy.rs
+    │   │   ├── recycle.rs
+    │   │   ├── switching.rs
+    │   │   └── tests.rs
+    │   ├── stats/
+    │   │   ├── clues.rs
+    │   │   ├── mod.rs
+    │   │   ├── recycle.rs
+    │   │   ├── score.rs
+    │   │   └── tests.rs
+    │   ├── clock.rs
+    │   ├── efficiency.rs
+    │   ├── global.rs
+    │   ├── host.rs
+    │   ├── layout.rs
+    │   ├── lib.rs
+    │   ├── main.rs
+    │   ├── model.rs
+    │   ├── morale.rs
+    │   ├── placement.rs
+    │   ├── plan.rs
+    │   ├── projection.rs
+    │   ├── report.rs
+    │   ├── request.rs
+    │   └── simulation.rs
+    ├── tests/
+    │   └── simulation.rs
+    ├── Cargo.lock
+    ├── Cargo.toml
+    ├── README.md
+    └── benchmark.json
+```
+
 ### scripts
 
 ```text
 scripts/
 ├── fixtures/
 │   └── neighborhood-request.json
+├── rust-simulation/
+│   ├── compare-reports.mjs
+│   ├── compare-selftest.mjs
+│   ├── compare.mjs
+│   ├── measure.mjs
+│   ├── minimal.json
+│   └── reference.mjs
 ├── unicode-escape-names/
 │   ├── LICENSE.txt
 │   ├── NameAliases-15.0.0.txt

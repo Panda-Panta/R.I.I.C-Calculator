@@ -6,8 +6,8 @@ import { spawnSync } from 'node:child_process'
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const indexName = 'PROJECT_STRUCTURE.md'
 const compareNames = (a, b) => a < b ? -1 : a > b ? 1 : 0
-const ignoredNames = new Set(['node_modules', 'bin', 'obj', 'dist', '.git', '__pycache__', '.DS_Store'])
-const indexedRoots = ['.github/workflows', '.codex/skills/arknights-riic-mechanics', 'desktop', 'docs', 'scripts', 'src']
+const ignoredNames = new Set(['node_modules', 'bin', 'obj', 'dist', '.git', '__pycache__', '.DS_Store', 'target'])
+const indexedRoots = ['.github/workflows', '.codex/skills/arknights-riic-mechanics', 'desktop', 'docs', 'rust', 'scripts', 'src']
 const rootFiles = [
   '.gitattributes', '.gitignore', 'AGENTS.md', 'DEVELOPMENT_WORKFLOW.md', indexName, 'README.md', 'UPDATE_PLAN.md',
   'THIRD_PARTY_MOWER_LICENSE', 'THIRD_PARTY_NOTICES.md', 'index.html', 'package.json',
@@ -89,6 +89,7 @@ export function renderProjectStructure(root = projectRoot) {
 | \`src/components/workbench/\` | 页面、编辑器与弹窗；WorkbenchShell 只组装界面和路由交互 |
 | \`src/data/\` | 固定版本数据、来源清单和生成结果，不手改自动生成数据 |
 | \`src/test/\` | 架构契约、报告输出与测试辅助；相应业务测试通常与模块放在一起 |
+| \`rust/\` | 独立 Rust 仿真内核与命令行程序，直接读取排班与参数 |
 | \`scripts/\` | 数据审计、结构生成、性能诊断、构建和安全安装同步 |
 | \`desktop/\` | Windows WebView2 外壳；浏览器数据位于用户 LocalApplicationData 下 |
 | \`.codex/skills/arknights-riic-mechanics/\` | 项目后勤 skill、来源证据和离线查询；同步发布到独立仓库 |

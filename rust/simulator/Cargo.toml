@@ -1,0 +1,19 @@
+[package]
+name = "riic-simulator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+num-bigint = "0.4"
+num-traits = "0.2"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

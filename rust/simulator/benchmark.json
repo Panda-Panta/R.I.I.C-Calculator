@@ -1,0 +1,1092 @@
+{
+  "date": "2026-12-29",
+  "version": "1.2.0",
+  "baseline": "12b9399f0e0517ed3899ec74cbca6bcc26eda938",
+  "archivedAs": "archive/typescript-final-20261229",
+  "rustc": "1.101.0 (4fe83d837 2026-12-22)",
+  "target": "x86_64-pc-windows-gnu",
+  "build": "cargo build --release --locked --manifest-path rust/simulator/Cargo.toml",
+  "cpu": "12th Gen Intel(R) Core(TM) i7-12700H",
+  "node": "v24.15.0",
+  "reference": {
+    "source": "5bf1054487d68617bf4521a58644af80abd96abb197cecfe20500c3d78b5faf9",
+    "bundle": "5059c32c83add4d7e45b84ed9992961ebee086006e25d56b8c3c827540e53fc1",
+    "esbuild": "0.28.2"
+  },
+  "binarySHA256": "5d4639fbd497055ac5e434777b661475d90c2996b8a8f52f1a1527cfe66acb69",
+  "localRustSources": "540f10ccbf6d1c69f234cc81677f2854ee41480d5fc4298d4b2bbee373464d5c",
+  "harnessSHA256": "28433e1397d8e90aa4537fdbd2132e690a2376bf26a00b3f9489fad27748cef3",
+  "frontend": {
+    "before": 1025,
+    "after": 1025,
+    "differentFiles": 0,
+    "manifestSHA256": "697ac6e67e7b8bf7d5e7c96cb92a939ce36fb8a8bc1ac6c4b47aff0bb29fb304"
+  },
+  "tolerance": {
+    "absolute": 1e-09,
+    "relative": 1e-12
+  },
+  "fixedCases": {
+    "243": {
+      "inputSHA256": "74dcc0f543b1757fdcd700e7150092dc5db1529d875fee079785bd16fde8bb72",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 256,
+        "segments": 0,
+        "productionEvents": 1859,
+        "operators": 75,
+        "rooms": 9
+      }
+    },
+    "252": {
+      "inputSHA256": "e5260ed622c5c0519527ce6bdca99c9819b1cd40ee70aa38db7e7d590fb88170",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 138,
+        "segments": 0,
+        "productionEvents": 1822,
+        "operators": 71,
+        "rooms": 9
+      }
+    },
+    "342": {
+      "inputSHA256": "e4da1fc09bc04e24b3b5078acf97f6006a57f7475961b6cb7d8a84770cdf99e2",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 140,
+        "segments": 0,
+        "productionEvents": 2560,
+        "operators": 72,
+        "rooms": 9
+      }
+    },
+    "drone-exp": {
+      "inputSHA256": "84d56a5f025c2ad375480a5bcdf8ef2b1da34f0a1a7c81483a4052dedcab6fc8",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "exp"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 258,
+        "segments": 0,
+        "productionEvents": 10500,
+        "operators": 75,
+        "rooms": 9
+      }
+    },
+    "drone-gold": {
+      "inputSHA256": "eb5a750c57db0eae7dcf7c767457b854e0ae29ff5ce7590598ff48ff67e3a153",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "gold"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 258,
+        "segments": 0,
+        "productionEvents": 10475,
+        "operators": 75,
+        "rooms": 9
+      }
+    },
+    "drone-trading": {
+      "inputSHA256": "e71959862528f73285e15e65ba8fde8d7156bdeeb2ff7ae954ea1c25e911940f",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "trading"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 258,
+        "segments": 0,
+        "productionEvents": 8058,
+        "operators": 75,
+        "rooms": 9
+      }
+    },
+    "overlay": {
+      "inputSHA256": "4802c4d4406ef289a3f978868d686002cd0c45c690955162ace858dbab05d932",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 28,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "gold"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 125,
+        "segments": 0,
+        "productionEvents": 5025,
+        "operators": 26,
+        "rooms": 5
+      }
+    },
+    "recycle-243": {
+      "inputSHA256": "ef2f77fcf53ead1aa816f5d407ca14af0abcf000df675526af1fb6a7e9b7fcf6",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 256,
+        "segments": 0,
+        "productionEvents": 1861,
+        "operators": 75,
+        "rooms": 10
+      }
+    },
+    "stock-group": {
+      "inputSHA256": "fcb5036763e2aa707a06d837e77c093bd1ae5b6eabe0078f9ded01ed9963243e",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 72,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "continuous",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 28,
+        "seed": 42,
+        "outputMode": "settled",
+        "droneTarget": "gold"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 133,
+        "segments": 0,
+        "productionEvents": 5149,
+        "operators": 26,
+        "rooms": 5
+      }
+    }
+  },
+  "specCases": {
+    "matched": 301,
+    "complete": 230,
+    "rejectedByBoth": 66,
+    "partialByBoth": 5
+  },
+  "additionalBackupCases": {
+    "adjustedPower": 42,
+    "synthetic": 28,
+    "matched": 70,
+    "complete": 67,
+    "switchEvents": 76
+  },
+  "timingUnit": "ms",
+  "sampleColumns": [
+    "phase",
+    "round",
+    "firstEngine",
+    "tsEngine",
+    "rustEngine",
+    "tsWall",
+    "rustWall"
+  ],
+  "cases": {
+    "14d": {
+      "inputSHA256": "d7169c69fe5cd1d6e6cf17f4b36feb2a6b0c91b6c93dfa34fc1a543b2d1baa36",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 336,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "hourly",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": true,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 1218,
+        "segments": 23060,
+        "productionEvents": 5274,
+        "operators": 75,
+        "rooms": 9
+      },
+      "rounds": {
+        "cold": 2,
+        "warm": 4,
+        "preheat": 1
+      },
+      "exportWallMs": {
+        "reference": 1858.555,
+        "rust": 501.503
+      },
+      "reportSHA256": {
+        "reference": "4903cb0d4eb504de883a8ad28b1ada264ae22e64749dfa2b826236df0c43707c",
+        "rust": "7734910d9a45f8c2da000f04463cc82d04055b93e00114a35fcf459161196b48"
+      },
+      "cold": {
+        "engine": {
+          "referenceMedianMs": 1322.585,
+          "rustMedianMs": 304.576,
+          "pairedMedianSpeedup": 4.342
+        },
+        "wall": {
+          "referenceMedianMs": 1486.249,
+          "rustMedianMs": 404.589,
+          "pairedMedianSpeedup": 3.678
+        }
+      },
+      "warm": {
+        "engine": {
+          "referenceMedianMs": 1000.466,
+          "rustMedianMs": 318.888,
+          "pairedMedianSpeedup": 3.167
+        },
+        "wall": {
+          "referenceMedianMs": 1001.509,
+          "rustMedianMs": 319.852,
+          "pairedMedianSpeedup": 3.116
+        }
+      },
+      "samples": [
+        [
+          "cold",
+          1,
+          "reference",
+          1279.405,
+          304.746,
+          1440.721,
+          414.312
+        ],
+        [
+          "cold",
+          2,
+          "rust",
+          1365.765,
+          304.407,
+          1531.777,
+          394.867
+        ],
+        [
+          "preheat",
+          1,
+          "reference",
+          1324.381,
+          310.618,
+          1435.008,
+          331.257
+        ],
+        [
+          "warm",
+          1,
+          "reference",
+          1131.044,
+          323.106,
+          1132.043,
+          323.859
+        ],
+        [
+          "warm",
+          2,
+          "rust",
+          972.774,
+          309.105,
+          973.763,
+          314.429
+        ],
+        [
+          "warm",
+          3,
+          "reference",
+          963.895,
+          315.062,
+          964.695,
+          315.846
+        ],
+        [
+          "warm",
+          4,
+          "rust",
+          1028.158,
+          322.714,
+          1029.254,
+          328.243
+        ]
+      ]
+    },
+    "30d-timeline": {
+      "inputSHA256": "650443642997e9ed5930b65870deebebb789630cb54a8cb921743a849fe6166e",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 720,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "hourly",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": true,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 2622,
+        "segments": 49640,
+        "productionEvents": 10218,
+        "operators": 75,
+        "rooms": 9
+      },
+      "rounds": {
+        "cold": 3,
+        "warm": 7,
+        "preheat": 2
+      },
+      "exportWallMs": {
+        "reference": 3904.268,
+        "rust": 1182.851
+      },
+      "reportSHA256": {
+        "reference": "5986dd37f06bb68d2631f7f6fc78a13d595eb4610b4d2446247c4218faa86c56",
+        "rust": "b681ef89b9a6dfb695ce714fa187622f4600bd20d21bd05ed81049bac55c8b49"
+      },
+      "cold": {
+        "engine": {
+          "referenceMedianMs": 3845.273,
+          "rustMedianMs": 870.87,
+          "pairedMedianSpeedup": 4.562
+        },
+        "wall": {
+          "referenceMedianMs": 4108.176,
+          "rustMedianMs": 1021.1,
+          "pairedMedianSpeedup": 4.079
+        }
+      },
+      "warm": {
+        "engine": {
+          "referenceMedianMs": 2420.469,
+          "rustMedianMs": 710.371,
+          "pairedMedianSpeedup": 3.302
+        },
+        "wall": {
+          "referenceMedianMs": 2421.405,
+          "rustMedianMs": 720.155,
+          "pairedMedianSpeedup": 3.299
+        }
+      },
+      "samples": [
+        [
+          "cold",
+          1,
+          "reference",
+          4859.109,
+          1012.817,
+          5142.046,
+          1185.482
+        ],
+        [
+          "cold",
+          2,
+          "rust",
+          3180.531,
+          870.87,
+          3431.123,
+          1021.1
+        ],
+        [
+          "cold",
+          3,
+          "reference",
+          3845.273,
+          842.975,
+          4108.176,
+          1007.046
+        ],
+        [
+          "preheat",
+          1,
+          "reference",
+          3558.647,
+          979.511,
+          3708.898,
+          1004.248
+        ],
+        [
+          "preheat",
+          2,
+          "rust",
+          3994.8,
+          1065.695,
+          3996.616,
+          1078.627
+        ],
+        [
+          "warm",
+          1,
+          "reference",
+          2338.156,
+          654.519,
+          2339.144,
+          655.326
+        ],
+        [
+          "warm",
+          2,
+          "rust",
+          2078.294,
+          658.467,
+          2079.399,
+          668.372
+        ],
+        [
+          "warm",
+          3,
+          "reference",
+          2445.628,
+          699.195,
+          2446.848,
+          700.302
+        ],
+        [
+          "warm",
+          4,
+          "rust",
+          2547.169,
+          710.371,
+          2548.099,
+          720.155
+        ],
+        [
+          "warm",
+          5,
+          "reference",
+          2478.823,
+          795.927,
+          2483.094,
+          796.635
+        ],
+        [
+          "warm",
+          6,
+          "rust",
+          2120.523,
+          796.133,
+          2121.456,
+          807.053
+        ],
+        [
+          "warm",
+          7,
+          "reference",
+          2420.469,
+          733.035,
+          2421.405,
+          733.936
+        ]
+      ]
+    },
+    "30d-summary": {
+      "inputSHA256": "50250f50cd9ccdaa07e0a813fe5419930e04abe83505d36db77dc73868a556f6",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 720,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "hourly",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": false,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 2622,
+        "segments": 0,
+        "productionEvents": 10218,
+        "operators": 75,
+        "rooms": 9
+      },
+      "rounds": {
+        "cold": 3,
+        "warm": 7,
+        "preheat": 2
+      },
+      "exportWallMs": {
+        "reference": 2631.818,
+        "rust": 931.443
+      },
+      "reportSHA256": {
+        "reference": "1ad8ea671e262d6cf5f6a740deb0d035d929a7b479bb813cfe40dff94995b4e8",
+        "rust": "7ae9aad21dd153a91cc57596eebd4440747f57c2022207c9375f8ab6687485dc"
+      },
+      "cold": {
+        "engine": {
+          "referenceMedianMs": 2549.834,
+          "rustMedianMs": 758.875,
+          "pairedMedianSpeedup": 3.36
+        },
+        "wall": {
+          "referenceMedianMs": 2751.047,
+          "rustMedianMs": 882.537,
+          "pairedMedianSpeedup": 3.137
+        }
+      },
+      "warm": {
+        "engine": {
+          "referenceMedianMs": 1598.081,
+          "rustMedianMs": 585.548,
+          "pairedMedianSpeedup": 2.712
+        },
+        "wall": {
+          "referenceMedianMs": 1599.11,
+          "rustMedianMs": 586.309,
+          "pairedMedianSpeedup": 2.704
+        }
+      },
+      "samples": [
+        [
+          "cold",
+          1,
+          "reference",
+          2549.834,
+          758.875,
+          2751.047,
+          886.359
+        ],
+        [
+          "cold",
+          2,
+          "rust",
+          2453.867,
+          739.025,
+          2648.235,
+          844.191
+        ],
+        [
+          "cold",
+          3,
+          "reference",
+          2655.851,
+          768.957,
+          2870.967,
+          882.537
+        ],
+        [
+          "preheat",
+          1,
+          "reference",
+          2779.888,
+          749.769,
+          2904.359,
+          772.114
+        ],
+        [
+          "preheat",
+          2,
+          "rust",
+          2401.281,
+          698.444,
+          2402.398,
+          700.175
+        ],
+        [
+          "warm",
+          1,
+          "reference",
+          1926.512,
+          611.232,
+          1927.475,
+          612.184
+        ],
+        [
+          "warm",
+          2,
+          "rust",
+          1653.344,
+          609.545,
+          1654.895,
+          611.92
+        ],
+        [
+          "warm",
+          3,
+          "reference",
+          1557.828,
+          595.947,
+          1558.691,
+          596.71
+        ],
+        [
+          "warm",
+          4,
+          "rust",
+          1543.253,
+          572.607,
+          1544.241,
+          574.49
+        ],
+        [
+          "warm",
+          5,
+          "reference",
+          1494.956,
+          564.701,
+          1495.825,
+          565.525
+        ],
+        [
+          "warm",
+          6,
+          "rust",
+          1598.081,
+          564.722,
+          1599.11,
+          566.297
+        ],
+        [
+          "warm",
+          7,
+          "reference",
+          1615.5,
+          585.548,
+          1616.264,
+          586.309
+        ]
+      ]
+    },
+    "60d": {
+      "inputSHA256": "c3994c7641da3024447d8df2e0879326e8bfecb8d968553e806199c62dad4c87",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 1440,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "hourly",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": true,
+        "inventorySize": 441,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 5271,
+        "segments": 99508,
+        "productionEvents": 19510,
+        "operators": 75,
+        "rooms": 9
+      },
+      "rounds": {
+        "cold": 2,
+        "warm": 4,
+        "preheat": 1
+      },
+      "exportWallMs": {
+        "reference": 6284.885,
+        "rust": 1786.884
+      },
+      "reportSHA256": {
+        "reference": "538eb80f59156cc0da7b0097b9fe1a2397fe50d8f473b162b53ec99b52784ff6",
+        "rust": "dcace8a384febd90cd073f090507269f2aa1f216c711c5bb867339e5b22c0c35"
+      },
+      "cold": {
+        "engine": {
+          "referenceMedianMs": 5765.253,
+          "rustMedianMs": 1592.805,
+          "pairedMedianSpeedup": 3.627
+        },
+        "wall": {
+          "referenceMedianMs": 6008.533,
+          "rustMedianMs": 1722.761,
+          "pairedMedianSpeedup": 3.496
+        }
+      },
+      "warm": {
+        "engine": {
+          "referenceMedianMs": 10562.651,
+          "rustMedianMs": 2390.421,
+          "pairedMedianSpeedup": 4.434
+        },
+        "wall": {
+          "referenceMedianMs": 10564.528,
+          "rustMedianMs": 2391.646,
+          "pairedMedianSpeedup": 4.381
+        }
+      },
+      "samples": [
+        [
+          "cold",
+          1,
+          "reference",
+          5944.07,
+          1693.158,
+          6172.692,
+          1833.217
+        ],
+        [
+          "cold",
+          2,
+          "rust",
+          5586.436,
+          1492.453,
+          5844.374,
+          1612.306
+        ],
+        [
+          "preheat",
+          1,
+          "reference",
+          6026.053,
+          1666.928,
+          6184.519,
+          1697.464
+        ],
+        [
+          "warm",
+          1,
+          "reference",
+          10211.676,
+          3121.036,
+          10213.099,
+          3122.44
+        ],
+        [
+          "warm",
+          2,
+          "rust",
+          17852.239,
+          4159.034,
+          17854.727,
+          4201.239
+        ],
+        [
+          "warm",
+          3,
+          "reference",
+          10913.625,
+          1659.805,
+          10915.958,
+          1660.853
+        ],
+        [
+          "warm",
+          4,
+          "rust",
+          6818.43,
+          1490.245,
+          6819.812,
+          1511.4
+        ]
+      ]
+    },
+    "public-30d": {
+      "inputSHA256": "468273ce264151a74c3f740c437f5141e863369fb584fd31c01ebb89b58d702c",
+      "config": {
+        "epochMs": 1767225600000,
+        "sampleHours": 720,
+        "warmupHours": 24,
+        "maxStepHours": 0.25,
+        "maxEvents": 200000,
+        "warmupModel": "hourly",
+        "schedulingModel": "mower-alpha",
+        "recordSegments": true,
+        "seed": 42,
+        "outputMode": "potential",
+        "droneTarget": "none"
+      },
+      "exactValues": true,
+      "byteEqual": false,
+      "maxAbsError": 0,
+      "numericDifferences": 0,
+      "counts": {
+        "events": 272,
+        "segments": 7669,
+        "productionEvents": 2277,
+        "operators": 5,
+        "rooms": 3
+      },
+      "rounds": {
+        "cold": 3,
+        "warm": 7,
+        "preheat": 2
+      },
+      "exportWallMs": {
+        "reference": 589.094,
+        "rust": 155.319
+      },
+      "reportSHA256": {
+        "reference": "a00f36725bee9746e2951b5af869a47db88b4a5a6341798b81d5a8fe8d5b06a5",
+        "rust": "fd96b40d326e262f16cf25ac361f8f59a785d0d3c565fa0cb793e375ad0a7916"
+      },
+      "cold": {
+        "engine": {
+          "referenceMedianMs": 353.332,
+          "rustMedianMs": 38.205,
+          "pairedMedianSpeedup": 9.067
+        },
+        "wall": {
+          "referenceMedianMs": 554.492,
+          "rustMedianMs": 152.779,
+          "pairedMedianSpeedup": 3.551
+        }
+      },
+      "warm": {
+        "engine": {
+          "referenceMedianMs": 176.511,
+          "rustMedianMs": 25.645,
+          "pairedMedianSpeedup": 7.226
+        },
+        "wall": {
+          "referenceMedianMs": 178.063,
+          "rustMedianMs": 26.18,
+          "pairedMedianSpeedup": 7.162
+        }
+      },
+      "samples": [
+        [
+          "cold",
+          1,
+          "reference",
+          340.539,
+          38.205,
+          554.492,
+          147.144
+        ],
+        [
+          "cold",
+          2,
+          "rust",
+          353.332,
+          36.803,
+          542.592,
+          152.779
+        ],
+        [
+          "cold",
+          3,
+          "reference",
+          353.885,
+          39.031,
+          591.914,
+          185.766
+        ],
+        [
+          "preheat",
+          1,
+          "reference",
+          357.804,
+          37.705,
+          508.675,
+          63.3
+        ],
+        [
+          "preheat",
+          2,
+          "rust",
+          253.671,
+          23.141,
+          254.622,
+          23.926
+        ],
+        [
+          "warm",
+          1,
+          "reference",
+          195.824,
+          31.645,
+          196.743,
+          32.249
+        ],
+        [
+          "warm",
+          2,
+          "rust",
+          217.258,
+          25.645,
+          218.249,
+          26.18
+        ],
+        [
+          "warm",
+          3,
+          "reference",
+          190.945,
+          22.125,
+          191.776,
+          22.634
+        ],
+        [
+          "warm",
+          4,
+          "rust",
+          176.511,
+          22.546,
+          178.063,
+          23.038
+        ],
+        [
+          "warm",
+          5,
+          "reference",
+          155.823,
+          31.586,
+          156.585,
+          32.256
+        ],
+        [
+          "warm",
+          6,
+          "rust",
+          165.865,
+          22.955,
+          167.82,
+          23.432
+        ],
+        [
+          "warm",
+          7,
+          "reference",
+          172.888,
+          27.718,
+          173.757,
+          28.24
+        ]
+      ]
+    }
+  }
+}

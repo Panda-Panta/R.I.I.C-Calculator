@@ -1,0 +1,13 @@
+{
+  "default": "plan1",
+  "plan1": {
+    "room_1_1": { "name": "制造站", "product": "gold", "plans": [{ "agent": "砾", "replacement": ["斑点"] }] },
+    "room_1_2": { "name": "贸易站", "product": "lmd", "plans": [{ "agent": "芬", "replacement": ["香草"] }] },
+    "room_1_3": { "name": "发电站", "plans": [] },
+    "dormitory_1": { "name": "", "plans": [{ "agent": "Free" }, { "agent": "Free" }, { "agent": "Free" }] }
+  },
+  "facility_levels": {
+    "room_1_1": 1, "room_1_2": 1, "room_1_3": 3, "dormitory_1": 5,
+    "meeting": 0, "factory": 0, "contact": 0, "train": 0
+  }
+}
