@@ -11,6 +11,13 @@ namespace RIIC_Calculator.Desktop;
 public class MainForm : Form
 {
     private WebView2? _webView;
+    private SimulationBridge? _simulation;
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _simulation?.Dispose();
+        base.Dispose(disposing);
+    }
 
     public MainForm()
     {
@@ -78,8 +85,10 @@ public class MainForm : Form
             );
             Directory.CreateDirectory(userDataFolder);
 
-            var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+            var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, SimulationBridge.EnvironmentOptions());
+            if (IsDisposed || Disposing) return;
             await _webView.EnsureCoreWebView2Async(env);
+            if (IsDisposed || Disposing) return;
 
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
@@ -92,8 +101,10 @@ public class MainForm : Form
                 CoreWebView2HostResourceAccessKind.Allow
             );
 
+            _simulation = new SimulationBridge(_webView.CoreWebView2);
             _webView.CoreWebView2.Navigate("https://app.riic/index.html");
         }
+        catch (Exception) when (IsDisposed || Disposing) { }
         catch (Exception ex)
         {
             MessageBox.Show(

@@ -3,8 +3,11 @@ import type { ScheduleSimulationProgress } from '../simulator/scheduleSimulation
 import type { CalculationWorkerMessage } from './calculationWorker'
 import { createCalculationResultReceiver } from './calculationResultTransport'
 
-const { bridge, timeline } = vi.hoisted(() => ({ bridge: vi.fn(), timeline: vi.fn() }))
-vi.mock('./calculationBridge', () => ({ runCalculationBridge: bridge }))
+const { bridge, timeline, desktop, ensure } = vi.hoisted(() => ({
+  bridge: vi.fn(), timeline: vi.fn(), desktop: vi.fn(), ensure: vi.fn(),
+}))
+vi.mock('./simulationCalculation', () => ({ runSimulationCalculation: bridge, runDesktopCalculation: desktop }))
+vi.mock('./rustSimulation', () => ({ ensureRustSimulation: ensure }))
 vi.mock('./timeline/timelineModel', () => ({ buildTimelineData: timeline }))
 const worker = { onmessage: null as ((event: MessageEvent) => void | Promise<void>) | null, postMessage: vi.fn() }
 beforeEach(async () => {
@@ -15,24 +18,24 @@ beforeEach(async () => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-it('forwards activity unchanged with phase progress and completes normally', () => {
+it('forwards activity unchanged with phase progress and completes normally', async () => {
   const activity = { status: 'slow' as const, message: '观察', capturedHours: 73, windowSeconds: 15, advancedHours: .01, iterations: 5, operators: [], recentEvents: [] }
   bridge.mockImplementation((_workspace: unknown, _options: unknown, progress: (value: ScheduleSimulationProgress) => void) => {
     progress({ phase: 'sampling', elapsedHours: 73, warmupHours: 72, totalHours: 240, activity })
     return { success: true }
   })
-  worker.onmessage!({ data: { workspace: {}, options: {} } } as MessageEvent)
+  await worker.onmessage!({ data: { workspace: {}, options: {} } } as MessageEvent)
   const messages = worker.postMessage.mock.calls.map(([message]) => message as CalculationWorkerMessage)
   expect(messages[1]).toEqual({ type: 'progress', progress: { label: '正在采样 1.0 / 168.0 小时', fraction: 73 / 240, activity } })
   expect(messages[messages.length - 1]).toEqual({ type: 'complete', result: { success: true }, timelineData: null })
 })
 
-it('reports an error after observed progress without pretending calculation completed', () => {
+it('reports an error after observed progress without pretending calculation completed', async () => {
   bridge.mockImplementation((_workspace: unknown, _options: unknown, progress: (value: ScheduleSimulationProgress) => void) => {
     progress({ phase: 'warmup', elapsedHours: 1, warmupHours: 72, totalHours: 240 })
     throw new Error('simulation failed')
   })
-  worker.onmessage!({ data: { workspace: {}, options: {} } } as MessageEvent)
+  await worker.onmessage!({ data: { workspace: {}, options: {} } } as MessageEvent)
   expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', error: 'simulation failed' })
   expect(worker.postMessage.mock.calls.some(([message]) => message.type === 'complete')).toBe(false)
 })
@@ -154,9 +157,35 @@ it('rejects overlapping requests and duplicate IDs without running the bridge ag
   const request = (requestId: number) => worker.onmessage!({ data: { requestId, workspace: {}, options: {} } } as MessageEvent)
   const first = request(1)
   await request(2)
-  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', requestId: 2, error: '后台计算请求重复或无效' })
   await first
+  const second = worker.postMessage.mock.calls.map(([message]) => message).filter(message => message.requestId === 2)
+  expect(second).toEqual([{ type: 'error', requestId: 2, error: '后台计算请求重复或无效' }])
   await request(1)
   expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', requestId: 1, error: '后台计算请求重复或无效' })
   expect(bridge).toHaveBeenCalledOnce()
+})
+
+it('uses only the native job on the desktop and reports a missing executable', async () => {
+  vi.stubGlobal('location', { origin: 'https://app.riic' })
+  const request = { requestId: 1, desktopJob: 'job', workspace: {}, options: { engine: 'simulation' } }
+  desktop.mockRejectedValueOnce(new Error('missing simulator'))
+  await worker.onmessage!({ data: request } as MessageEvent)
+  expect(desktop).toHaveBeenCalledWith('job', request.workspace, request.options, expect.any(Function), expect.anything())
+  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', error: 'missing simulator', requestId: 1 })
+  expect(bridge).not.toHaveBeenCalled()
+  expect(ensure).not.toHaveBeenCalled()
+})
+
+it('keeps the worker retryable when the WebAssembly asset is missing', async () => {
+  vi.stubGlobal('location', { origin: 'https://example.invalid' })
+  const request = { requestId: 1, workspace: {}, options: { engine: 'simulation' } }
+  ensure.mockRejectedValueOnce(new Error('asset missing'))
+  await worker.onmessage!({ data: request } as MessageEvent)
+  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', error: 'asset missing', requestId: 1 })
+  expect(bridge).not.toHaveBeenCalled()
+  bridge.mockReturnValueOnce({ success: true })
+  await worker.onmessage!({ data: { ...request, requestId: 2 } } as MessageEvent)
+  expect(ensure).toHaveBeenCalledTimes(2)
+  expect(bridge).toHaveBeenCalledOnce()
+  expect(desktop).not.toHaveBeenCalled()
 })

@@ -31,6 +31,14 @@ export class SegmentTimelineIndex {
 
   constructor(readonly recorder?: SegmentRecorder) {}
 
+  /** Rust has already recorded all rows and selected their endpoints. */
+  adopt(rows: ScheduleSegment[], endpoints: number[]) {
+    this.source = rows
+    this.count = rows.length
+    this.endpoints = endpoints
+    this.continuing = false
+  }
+
   append(rows: ScheduleSegment[], sameState: boolean): void {
     if (this.source !== rows) {
       this.source = rows

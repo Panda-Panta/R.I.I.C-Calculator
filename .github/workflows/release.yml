@@ -52,6 +52,12 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Prepare Rust WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Check native simulation
+        run: cargo test --locked --manifest-path rust/simulator/Cargo.toml
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -90,6 +96,8 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "artifacts/$expectedZip"))
           try {
+            if (!$archive.GetEntry('R.I.I.C-Calculator/riic-simulator.exe')) { throw 'Missing native Rust simulator' }
+            if (!($archive.Entries.FullName -match '^R\.I\.I\.C-Calculator/dist/assets/riic_simulator-[^/]+\.wasm$')) { throw 'Missing Rust WebAssembly module' }
             $index = $archive.GetEntry('R.I.I.C-Calculator/dist/index.html')
             if ($null -eq $index) { throw 'Release ZIP is missing dist/index.html' }
             $reader = [IO.StreamReader]::new($index.Open())

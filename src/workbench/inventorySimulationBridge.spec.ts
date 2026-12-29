@@ -1,7 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { createDefaultWorkspace } from './defaults'
 import { runScheduleSimulationBridge } from './scheduleSimulationBridge'
-import * as runtime from '../scheduler/rosterRuntime'
 import { scoreSimulationProduction } from '../simulator/productionScore'
 import { mowerReportMetrics } from './mowerReportMetrics'
 import { captureOrder, getOrderDistribution } from '../rules/orderRules'
@@ -17,12 +16,17 @@ function workspace(trigger = "op_data.inventory_count('全部经验（计算）'
   return ws
 }
 
-afterEach(() => vi.restoreAllMocks())
+// Exercise the scheduler's actual lookup names and product, not the location
+// or internal representation of its inventory state.
+function matchingInventory(values: number[]) {
+  const items = ['赤金', '源石碎片', '固源岩', '装置', '龙门币', '全部经验（计算）']
+  return items.map((item, index) => "op_data.inventory_count('" + item + "') == " + values[index])
+    .concat("op_data.facility_product('room_1_1') == 'gold'").join(' and ')
+}
 
 describe('inventory state across the workbench simulation bridge', () => {
   it('exposes all six native item names and the physical product from the configured finite ledger', () => {
-    const ws = workspace(), before = structuredClone(ws)
-    const create = vi.spyOn(runtime, 'createRosterRuntime')
+    const ws = workspace(matchingInventory([4, 7, 6, 5, 1600, 1000])), before = structuredClone(ws)
     const options = { sampleHours: .001, production: {
       outputMode: 'potential' as const, inventoryMode: 'unlimited' as const, droneTarget: 'none' as const,
       initialResources: { gold: 4, fragment: 7, orirock: 6, device: 5, lmd: 1600, exp: 1000 },
@@ -31,9 +35,12 @@ describe('inventory state across the workbench simulation bridge', () => {
     const result = runScheduleSimulationBridge(ws, options, { idleOperators: [] })
     expect(result.error).toBeUndefined()
     expect(result.report?.success, JSON.stringify(result.report?.diagnostics)).toBe(true)
-    const state = create.mock.results[0]!.value as runtime.RuntimeState
-    expect(state.mowerInventoryCounts).toEqual({ 赤金: 4, 源石碎片: 7, 固源岩: 6, 装置: 5, 龙门币: 1600, '全部经验（计算）': 1000 })
-    expect(state.mowerFacilityProducts?.room_1_1).toBe('gold')
+    expect(result.report!.production!.ledger.initial).toMatchObject(options.production.initialResources)
+    expect(result.report!.events).toContainEqual(expect.objectContaining({ type: 'backup-plan', active: true }))
+    const changed = { ...options, production: { ...options.production, initialResources: { ...options.production.initialResources, gold: 5 } } }
+    const control = runScheduleSimulationBridge(ws, changed, { idleOperators: [] })
+    expect(control.report?.success).toBe(true)
+    expect(control.report!.events.some(event => event.type === 'backup-plan' && event.active)).toBe(false)
     expect(result.report!.production!.assumptions).toMatchObject({ outputMode: 'settled', inventoryMode: 'finite' })
     expect(result.report!.inputs.options.production).toMatchObject({ outputMode: 'settled', inventoryMode: 'finite' })
     expect(options).toEqual(originalOptions)
@@ -41,27 +48,26 @@ describe('inventory state across the workbench simulation bridge', () => {
   })
 
   it('creates a zero finite ledger when inventory conditions have no production options', () => {
-    const create = vi.spyOn(runtime, 'createRosterRuntime')
-    const result = runScheduleSimulationBridge(workspace(), { sampleHours: .001 }, { idleOperators: [] })
+    const result = runScheduleSimulationBridge(workspace(matchingInventory([0, 0, 0, 0, 0, 0])), { sampleHours: .001 }, { idleOperators: [] })
     expect(result.error).toBeUndefined(); expect(result.report?.success).toBe(true)
     expect(result.report!.production!.assumptions).toMatchObject({ outputMode: 'settled', inventoryMode: 'finite' })
-    const state = create.mock.results[0]!.value as runtime.RuntimeState
-    expect(state.mowerInventoryCounts).toEqual({ 赤金: 0, 源石碎片: 0, 固源岩: 0, 装置: 0, 龙门币: 0, '全部经验（计算）': 0 })
+    expect(result.report!.production!.ledger.initial).toMatchObject({ gold: 0, fragment: 0, orirock: 0, device: 0, lmd: 0, exp: 0 })
+    expect(result.report!.events).toContainEqual(expect.objectContaining({ type: 'backup-plan', active: true }))
   })
 
   it('keeps repeated simulations deterministic with independent inventory and product records', () => {
-    const create = vi.spyOn(runtime, 'createRosterRuntime')
     const ws = workspace()
     const options = { sampleHours: .01, production: { droneTarget: 'none' as const, initialResources: { gold: 4 } } }
     const first = runScheduleSimulationBridge(ws, options, { idleOperators: [] })
-    const firstState = create.mock.results[0]!.value as runtime.RuntimeState
     const second = runScheduleSimulationBridge(ws, options, { idleOperators: [] })
-    const secondState = create.mock.results[1]!.value as runtime.RuntimeState
     expect(first.report?.success).toBe(true); expect(second.report?.success).toBe(true)
     expect(second.report).toEqual(first.report)
-    expect(secondState.mowerInventoryCounts).not.toBe(firstState.mowerInventoryCounts)
-    expect(secondState.mowerFacilityProducts).not.toBe(firstState.mowerFacilityProducts)
-    expect(secondState.mowerInventoryCounts).toEqual(firstState.mowerInventoryCounts)
+    const firstProduction = first.report!.production!, secondProduction = second.report!.production!
+    expect(secondProduction.ledger.initial).not.toBe(firstProduction.ledger.initial)
+    expect(secondProduction.manufacturing[0]).not.toBe(firstProduction.manufacturing[0])
+    firstProduction.ledger.initial.gold = 0
+    expect(secondProduction.ledger.initial.gold).toBe(4)
+    expect(secondProduction.manufacturing[0]?.product).toBe('gold')
   })
 
   it('preserves requested potential and unlimited behavior without inventory conditions', () => {

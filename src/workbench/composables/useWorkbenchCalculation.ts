@@ -1,3 +1,4 @@
+import { cancelDesktopSimulation, isDesktopSimulationHost } from '../desktopSimulationClient'
 import { mowerAdvancedAssumptions } from '../../scheduler/mowerAdvancedSettings'
 import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch, type ComputedRef } from 'vue'
 import { parseOperatorInventory, type OwnedOperatorInput } from '../../domain/operatorInventory'
@@ -38,6 +39,7 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
   const slot = createCalculationWorkerSlot(() => !isCalculating.value && !isGeneratingRoster.value)
   onMounted(slot.preload)
   let lastRequestId = 0
+  let desktopJob: string | undefined
   let calculationTimer: ReturnType<typeof setInterval> | undefined
   const calculationTiming = computed(() => {
     const seconds = Math.floor(calculationElapsed.value)
@@ -58,6 +60,8 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
       })
     }
     bottleneckTracker = undefined
+    if (desktopJob && outcome !== 'completed') cancelDesktopSimulation(desktopJob)
+    desktopJob = undefined
     slot.finish(outcome === 'completed' && reusable)
     clearInterval(calculationTimer)
     calculationTimer = undefined
@@ -243,7 +247,8 @@ export function useWorkbenchCalculation(store: ReturnType<typeof useRosterWorkbe
       }
       worker.onerror = event => fail(`产出计算失败：${event.message || '后台任务执行失败'}`)
       worker.onmessageerror = () => fail('产出计算报告传输失败，请重试。')
-      worker.postMessage(JSON.parse(JSON.stringify({ workspace: toRaw(store.workspace), options, requestId })))
+      desktopJob = isDesktopSimulationHost() ? crypto.randomUUID() : undefined
+      worker.postMessage(JSON.parse(JSON.stringify({ workspace: toRaw(store.workspace), options, requestId, desktopJob })))
     } catch (error) {
       calculationError.value = `无法启动后台计算：${error instanceof Error ? error.message : String(error)}`
       stopCalculation('failed')

@@ -9,9 +9,9 @@ import { resolveOperatorCharId as id } from '../domain/operatorIdentifiers'
 
 const fakeBridge = vi.hoisted(() => {
   const complete = (_workspace: unknown, options: unknown) => ({ report: {
-    success: true, observedHours: 72, elapsedHours: 96, assumptions: { warmupHours: 24 }, inputs: { options },
+    success: true, observedHours: 72, elapsedHours: 96, assumptions: { warmupHours: 24 }, inputs: { options, schedule: { rooms: [], sourceWorkspace: _workspace } }, rooms: [], events: [],
     operators: [], diagnostics: [], production: { success: true, assumptions: { outputMode: 'potential' }, events: [],
-      manufacturing: [], sample: { completed: { exp: 1000, gold: 100, orderLmd: 5000 } } },
+      manufacturing: [], trading: [], sample: { inflows: {}, outflows: {}, completed: { exp: 1000, gold: 100, orderLmd: 5000 } } },
   } })
   return { complete, run: vi.fn(complete) }
 })
