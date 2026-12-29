@@ -2,7 +2,7 @@
 // This adapter mirrors calculationBridge's worker defaults before calling
 // the unmodified schedule bridge (including validation and compilation).
 import { createHash } from 'node:crypto'
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -14,15 +14,18 @@ export const hash = data => createHash('sha256').update(data).digest('hex')
 export const epochMs = Date.UTC(2026, 0, 1)
 
 export async function buildReference(tree, path) {
+  const oracle = existsSync(join(tree, 'scripts/rust-simulation/tsReferenceBridge.ts'))
+    ? './scripts/rust-simulation/tsReferenceBridge' : './src/workbench/scheduleSimulationBridge'
   const require = createRequire(import.meta.url)
   const esbuild = require(require.resolve('esbuild', { paths: [require.resolve('vite')] }))
   const { outputFiles, metafile } = await esbuild.build({
     absWorkingDir: tree, bundle: true, platform: 'node', format: 'esm', write: false, metafile: true,
     stdin: { resolveDir: tree, contents:
-      "export { runScheduleSimulationBridge } from './src/workbench/scheduleSimulationBridge'\n" +
+      `export { runScheduleSimulationBridge } from '${oracle}'\n` +
       "export { importMowerJson } from './src/workbench/compat/mowerJson'" },
   })
   const paths = Object.keys(metafile.inputs).filter(p => p !== '<stdin>').sort()
+  if (paths.includes('src/workbench/rustSimulation.ts')) throw new Error('TypeScript reference imported the Rust runtime')
   const source = hash(JSON.stringify(paths.map(p => [p, hash(readFileSync(resolve(tree, p)))])))
   const bytes = outputFiles[0].contents
   writeFileSync(path, bytes, { flag: 'wx' })

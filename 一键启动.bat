@@ -13,7 +13,7 @@ echo.
 where node >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Node.js was not found.
-    echo Install Node.js 20 or newer, then run this script again.
+    echo Install Node.js 22.12 or newer, then run this script again.
     echo.
     pause
     exit /b 1
@@ -48,8 +48,14 @@ if not exist "node_modules\.modules.yaml" (
     echo.
 )
 
+call node scripts/rust-simulation/build-wasm.mjs
+if errorlevel 1 (
+    echo [ERROR] Install Rust and run rustup target add wasm32-unknown-unknown.
+    exit /b 1
+)
+
 if /i "%~1"=="--check" (
-    echo [OK] Node.js, pnpm, and project dependencies are ready.
+    echo [OK] Node.js, pnpm, Rust WebAssembly and project dependencies are ready.
     exit /b 0
 )
 

@@ -115,6 +115,32 @@ describe('finite manufacturing crew valuation', () => {
     } finally { projects.mockRestore(); rates.mockRestore() }
   })
 
+  it('retains the full Rust sample stream and discards a cancelled partial batch', () => {
+    const domain = fixture('芬'), rows = [domain.initialColumns[0]!]
+    const options = { ...ample, now: () => 0, warmupHours: 0, sampleHours: 1, maxIntegrationStepHours: 1 / 1024, includeDetails: true }
+    const full = valueManufacturingCrewColumns(domain, rows, options)
+    expect(full.stats.projections).toBe(1024)
+    expect(full.status).toBe('complete')
+    const midpoint = valueManufacturingCrewColumns(domain, rows, { ...options, maxIntegrationStepHours: 1 })
+    expect(full.mainProfiles![rows[0]!.id]!.score).toBeCloseTo(midpoint.mainProfiles![rows[0]!.id]!.score, 8)
+    let calls = 0
+    const stop = valueManufacturingCrewColumns(domain, rows, { ...options, check: () => ++calls < full.stats.operations - 200 })
+    expect(stop.stopReason).toBe('cancelled')
+    expect(stop.stats.projections).toBeGreaterThan(512)
+    expect(stop.stats.projections).toBeLessThan(1024)
+    expect(stop.rows).toEqual([])
+    expect(stop.mainProfiles).toEqual({})
+    expect(valueManufacturingCrewColumns(domain, rows, options)).toEqual(full)
+  })
+
+  it('keeps the phase limit diagnostic and does not value a partial clock', () => {
+    const domain = fixture()
+    const result = valueManufacturingCrewColumns(domain, [domain.initialColumns[0]!], { ...ample, maxPhases: 1 })
+    expect(result.status).toBe('unsupported')
+    expect(result.rows).toEqual([])
+    expect(result.diagnostics.map(d => d.code)).toEqual(['CREW_PHASE_LIMIT'])
+  })
+
   it('uses actual unlocked stages and never supplies an absent inventory actor', () => {
     const low = fixture('砾', '斑点', 'gold', 0), high = fixture('砾', '斑点', 'gold', 1)
     const a = valueManufacturingCrewColumns(low, low.initialColumns, ample), b = valueManufacturingCrewColumns(high, high.initialColumns, ample)

@@ -1,5 +1,6 @@
 param(
     [string]$OutputDir = '',
+    [switch]$PackageOnly,
     [switch]$ValidateOnly
 )
 
@@ -36,8 +37,10 @@ $packageDist = Assert-ToolsSyncWithinRoot (Join-Path $releaseDirectory 'dist') $
 $plan = [ordered]@{
     RepositoryRoot = $repositoryRoot; PackageDirectory = $releaseDirectory; OutputDirectory = $resolvedOutputDir;
     ReportDirectory = $reportDirectory; PreviousPackageBackup = $previousReleaseDirectory; PreviousPackageFiles = $previousFiles.Count;
-    IsCI = [bool]$isCI; LocalInstallSync = -not $isCI; SyncScript = $syncScript;
+    IsCI = [bool]$isCI; LocalInstallSync = -not ($isCI -or $PackageOnly); SyncScript = $syncScript;
     SyncSourceDist = $packageDist; SyncDesktopPublish = $releaseDirectory;
+    SimulatorManifest = Join-Path $repositoryRoot 'rust/simulator/Cargo.toml'
+    SimulatorPath = Join-Path $releaseDirectory 'riic-simulator.exe'
     ForcedProcessClosure = $false; InstallTarget = 'D:\Tools\R.I.I.C-Calculator'
 }
 if ($ValidateOnly) {
@@ -75,13 +78,9 @@ try {
         Invoke-CheckedCommand $node @((Join-Path $repositoryRoot 'node_modules/vite/bin/vite.js'), 'build', '--outDir', $frontendDirectory)
     } finally { $env:BASE_URL = $oldBase }
 
-    Write-Host '>>> [2/5] Publishing Windows desktop wrapper...'
+    Write-Host '>>> [2/5] Publishing Windows desktop wrapper and locked Rust simulator...'
     if (Test-Path -LiteralPath $releaseDirectory) {
-        foreach ($process in @(Get-Process 'R.I.I.C-Calculator', 'ArcIncCalc' -ErrorAction SilentlyContinue)) {
-            $processPath = $null
-            try { $processPath = $process.Path } catch { }
-            if (-not $processPath -or $processPath.StartsWith($releaseDirectory + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'The previous package application is running. Close it normally before replacing its staging directory.' }
-        }
+        Assert-ToolsSyncStopped $releaseDirectory
         # Preserve the previous package instead of recursively deleting it.
         $verifiedRelease = Assert-ToolsSyncWithinRoot $releaseDirectory $releaseRoot
         [void](Assert-ToolsSyncWithinRoot $verifiedRelease $repositoryRoot)
@@ -102,6 +101,7 @@ try {
         '-p:EnableCompressionInSingleFile=true', '-o', $releaseDirectory
     )
 
+    Publish-ToolsSyncSimulator -DesktopPublish $releaseDirectory
     Write-Host '>>> [3/5] Copying verified frontend and instructions...'
     foreach ($entry in @(Get-ToolsSyncInventory $frontendDirectory)) { Copy-ReleaseFile (Join-Path $frontendDirectory $entry.Path) (Join-Path $packageDist $entry.Path) $releaseDirectory $entry.Size $entry.Sha256 }
     $readme = Join-Path $repositoryRoot 'desktop/README.txt'
@@ -148,7 +148,7 @@ try {
     Write-ToolsSyncJson (Join-Path $reportDirectory 'package-result.json') @{ Status = 'verified'; ZipPath = $zipPath; Sha256 = $zipHash; FileCount = $packageFiles.Count; PreviousPackageBackup = $previousReleaseDirectory; IsCI = [bool]$isCI; ApplicationStartupTested = $false }
 
     Write-Host '>>> [5/5] Delivering package...'
-    if (-not $isCI) {
+    if (-not ($isCI -or $PackageOnly)) {
         # The same installer backs up, preserves user files and verifies hashes.
         & $syncScript -SourceDist $packageDist -DesktopPublish $releaseDirectory
     }

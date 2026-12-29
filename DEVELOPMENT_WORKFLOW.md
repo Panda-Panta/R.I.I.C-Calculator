@@ -42,6 +42,8 @@
 
 验证新内容时同时覆盖同站、全局在岗、设施等级与数量、阵营与技能类别、精英阶段、心情、候补、主副表及长期产出。没有新内容的旧输入应保持原数值；来源版本或新增但未建造的设施结构差异应单独解释。数据收录、算法量化、静态测试、动态模拟及真实游戏运行分别记录。
 
+源码运行使用 Node.js 22.12 以上、pnpm 和稳定版 Rust。首次运行执行 `rustup target add wasm32-unknown-unknown`。Vite 在启动和测试前编译当前 Rust 库。修改仿真时，用同一原始请求核对 TypeScript 参考、Rust 原生、WebAssembly、完整分段及工作台时间线。修改桌面桥时另用临时 WebView2 配置目录验证计算、取消、重试与智能排班。
+
 常规检查使用项目本地工具；需要独立构建时显式指定产物目录，避免覆盖仍被使用的安装或旧构建：
 
 ```powershell
@@ -92,11 +94,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sync-tools.ps1 `
   -SourceDist "<已验证前端目录>"
 ```
 
-修改了 Windows 外壳时，可提供 `-DesktopPublish "<已发布外壳目录>"`，或加 `-PublishDesktop` 在 artifacts 下执行 dotnet publish。前端仅同步至目标 dist；原生文件仅接受外壳、明确依赖及说明文件。配置、干员库、主副排班、`干员练度` 等用户文件保留。WebView2 的实际数据位于 `%LOCALAPPDATA%\R.I.I.C-Calculator\WebView2Data`，同步工具不会写入该位置。
+修改了 Windows 外壳时，可提供 `-DesktopPublish "<已发布外壳目录>"`，或加 `-PublishDesktop` 在 artifacts 下执行 dotnet publish。前端仅同步至目标 dist；原生文件仅接受外壳、同版 Rust 仿真程序、明确依赖及说明文件。配置、干员库、主副排班、`干员练度` 等用户文件保留。WebView2 的实际数据位于 `%LOCALAPPDATA%\R.I.I.C-Calculator\WebView2Data`，同步工具不会写入该位置。
 
 同步前校验绝对路径、拒绝链接跳转，生成待写文件的哈希清单，并备份安装目录中所有现有文件及校验副本。同步后逐文件核对管理文件，同时核对其他原有文件未改变。旧产物仅在上次管理清单中登记、且当前哈希仍与该清单一致时清理；首次同步不会盲删旧文件。发生错误时尝试恢复已改动文件，并保存失败与还原证据。清单、备份和结果位于 `artifacts/install-sync/` 或显式指定的 artifacts 报告目录。
 
-`scripts/pack-release.ps1` 默认将 ZIP 和 SHA256SUMS.txt 输出到项目 artifacts，也接受显式 `-OutputDir`（相对路径按项目根目录解释）。打包前端使用独立产物目录；替换已有 release 暂存包前检查绝对路径、工作区边界和链接，归档并校验旧包而不直接递归删除。ZIP 内每个文件核对大小和 SHA-256，已有输出包也先备份。打包不会结束任何应用；本地打包完成后，将绝对包内 dist 和外壳目录传给同一安全同步入口，CI 只生成包、不写 D:\Tools。`-ValidateOnly` 只展示路径与交付计划，不构建、不打包、不写安装目录。
+`scripts/pack-release.ps1` 默认将 ZIP 和 SHA256SUMS.txt 输出到项目 artifacts，也接受显式 `-OutputDir`（相对路径按项目根目录解释）。打包前端使用独立产物目录；替换已有 release 暂存包前检查绝对路径、工作区边界和链接，归档并校验旧包而不直接递归删除。ZIP 内每个文件核对大小和 SHA-256，已有输出包也先备份。打包不会结束任何应用；本地打包完成后，将绝对包内 dist 和外壳目录传给同一安全同步入口，CI 只生成包、不写 D:\Tools。仅需构建时传入 -PackageOnly，首次升级 Rust 版须同时提供桌面发布目录和对应 dist。`-ValidateOnly` 只展示路径与交付计划，不构建、不打包、不写安装目录。
 
 实际同步需要文件系统允许写入 D:\Tools；权限限制或外部服务故障不能视为交付成功。最终报告列出具体未完成项及原因，保留已完成工作及验证结果，不反复请求已经授权的操作。
 

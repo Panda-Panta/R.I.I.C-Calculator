@@ -66,10 +66,50 @@ function Write-ToolsSyncJson {
     [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 20) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 }
 
+function Assert-ToolsSyncStopped {
+    param([Parameter(Mandatory)][string]$Directory)
+    $root = (Get-ToolsSyncAbsolutePath $Directory) + '\'
+    foreach ($process in @(Get-Process -Name 'R.I.I.C-Calculator', 'ArcIncCalc', 'riic-simulator' -ErrorAction SilentlyContinue)) {
+        $processPath = $null
+        try { $processPath = $process.Path } catch { }
+        if (-not $processPath -or $processPath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "The desktop app or simulator is running (PID $($process.Id)). Close it normally before updating $root"
+        }
+    }
+}
+
+function Publish-ToolsSyncSimulator {
+    param([Parameter(Mandatory)][string]$DesktopPublish)
+    $repo = [IO.Directory]::GetParent($PSScriptRoot).FullName
+    $publish = Assert-ToolsSyncWithinRoot $DesktopPublish $repo
+    $destination = Assert-ToolsSyncWithinRoot (Join-Path $publish 'riic-simulator.exe') $publish
+    $crate = Join-Path $repo 'rust/simulator'
+    $manifest = Join-Path $crate 'Cargo.toml'
+    $target = Join-Path $crate 'target'
+    $source = Assert-ToolsSyncWithinRoot (Join-Path $target 'release/riic-simulator.exe') $target
+    foreach ($path in @($manifest, (Join-Path $crate 'Cargo.lock'), $source, $destination)) { Assert-ToolsSyncNoReparse $path }
+    if (-not (Test-Path -LiteralPath (Join-Path $publish 'R.I.I.C-Calculator.exe') -PathType Leaf)) { throw 'Publish the desktop wrapper before staging the simulator.' }
+    if (Test-Path -LiteralPath $destination) { throw "Use a fresh native publish directory. A simulator already exists at $destination" }
+    $cargo = (Get-Command cargo.exe -CommandType Application -ErrorAction Stop).Source
+    # Require Cargo to report this exact executable for this build, including cache hits.
+    # A previous executable in target/release alone is not evidence of success.
+    $messages = & $cargo build --release --locked --manifest-path $manifest --bin riic-simulator --target-dir $target --message-format=json-render-diagnostics
+    if ($LASTEXITCODE -ne 0) { throw "Rust simulator build failed with exit code $LASTEXITCODE." }
+    $artifacts = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'riic-simulator' -and $_.executable -eq $source
+    })
+    if ($artifacts.Count -ne 1 -or -not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Cargo did not produce the expected simulator: $source" }
+    Assert-ToolsSyncNoReparse $source
+    $size = (Get-Item -LiteralPath $source).Length
+    if ($size -eq 0) { throw "Empty simulator build: $source" }
+    $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    Copy-ToolsSyncVerifiedFile $source $destination $publish $hash $size
+}
+
 function Test-ToolsSyncNativePath {
     param([Parameter(Mandatory)][string]$Path)
     $localizedReadme = -join ([char[]]@(0x4f7f, 0x7528, 0x8bf4, 0x660e))
-    return $Path -in @('R.I.I.C-Calculator.exe', 'R.I.I.C-Calculator.dll', 'R.I.I.C-Calculator.deps.json', 'R.I.I.C-Calculator.runtimeconfig.json', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'Microsoft.Web.WebView2.Wpf.dll', 'WebView2Loader.dll', 'README.txt', ($localizedReadme + '.txt')) -or $Path -match '^runtimes/(win-x64|win-x86|win-arm64)/native/WebView2Loader\.dll$'
+    return $Path -in @('R.I.I.C-Calculator.exe', 'riic-simulator.exe', 'R.I.I.C-Calculator.dll', 'R.I.I.C-Calculator.deps.json', 'R.I.I.C-Calculator.runtimeconfig.json', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'Microsoft.Web.WebView2.Wpf.dll', 'WebView2Loader.dll', 'README.txt', ($localizedReadme + '.txt')) -or $Path -match '^runtimes/(win-x64|win-x86|win-arm64)/native/WebView2Loader\.dll$'
 }
 
 function New-ToolsSyncPayload {
@@ -89,20 +129,27 @@ function New-ToolsSyncPayload {
     $payload = [Collections.Generic.List[object]]::new()
     foreach ($entry in $distFiles) { $payload.Add([PSCustomObject]@{ Path = 'dist/' + $entry.Path; Source = Join-Path $distRoot $entry.Path; Size = $entry.Size; Sha256 = $entry.Sha256 }) }
     if ($DesktopPublish) {
-        $nativeRoot = Get-ToolsSyncAbsolutePath $DesktopPublish
-        $nativeFiles = @(Get-ToolsSyncInventory $nativeRoot)
-        if (-not ($nativeFiles | Where-Object Path -eq 'R.I.I.C-Calculator.exe')) { throw 'The desktop payload is missing R.I.I.C-Calculator.exe.' }
-        foreach ($entry in $nativeFiles) {
-            if ($entry.Path -match '\.(pdb|xml)$' -or $entry.Path.StartsWith('dist/', [StringComparison]::OrdinalIgnoreCase)) { continue }
-            if (-not (Test-ToolsSyncNativePath $entry.Path)) { throw "Unrecognized native payload file; keep user files out of the publish directory: $($entry.Path)" }
-            $payload.Add([PSCustomObject]@{ Path = $entry.Path; Source = Join-Path $nativeRoot $entry.Path; Size = $entry.Size; Sha256 = $entry.Sha256 })
-        }
+        foreach ($entry in @(Get-ToolsSyncNativePayload $DesktopPublish)) { $payload.Add($entry) }
     }
     return @($payload | Sort-Object Path)
 }
 
+function Get-ToolsSyncNativePayload {
+    param([Parameter(Mandatory)][string]$DesktopPublish)
+    $nativeRoot = Get-ToolsSyncAbsolutePath $DesktopPublish
+    $nativeFiles = @(Get-ToolsSyncInventory $nativeRoot)
+    foreach ($name in @('R.I.I.C-Calculator.exe', 'riic-simulator.exe')) {
+        if (-not ($nativeFiles | Where-Object { $_.Path -eq $name -and $_.Size -gt 0 })) { throw "The desktop payload is missing a nonempty $name at its root." }
+    }
+    foreach ($entry in $nativeFiles) {
+        if ($entry.Path -match '\.(pdb|xml)$' -or $entry.Path.StartsWith('dist/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not (Test-ToolsSyncNativePath $entry.Path)) { throw "Unrecognized native payload file; keep user files out of the publish directory: $($entry.Path)" }
+        [PSCustomObject]@{ Path = $entry.Path; Source = Join-Path $nativeRoot $entry.Path; Size = $entry.Size; Sha256 = $entry.Sha256 }
+    }
+}
+
 function New-ToolsSyncPlan {
-    param([Parameter(Mandatory)][object[]]$Payload, [Parameter(Mandatory)][string]$TargetDirectory, [Parameter(Mandatory)][string]$ReportDirectory)
+    param([Parameter(Mandatory)][object[]]$Payload, [Parameter(Mandatory)][string]$TargetDirectory, [Parameter(Mandatory)][string]$ReportDirectory, [switch]$RequireDesktop)
     $target = Get-ToolsSyncAbsolutePath $TargetDirectory
     $report = Get-ToolsSyncAbsolutePath $ReportDirectory
     if ($target.Equals([IO.Path]::GetPathRoot($target), [StringComparison]::OrdinalIgnoreCase)) { throw 'An installation target cannot be a drive root.' }
@@ -132,6 +179,7 @@ function New-ToolsSyncPlan {
     foreach ($entry in $before) { $beforeMap[$entry.Path] = $entry }
     $obsolete = [Collections.Generic.List[string]]::new()
     $modifiedObsolete = [Collections.Generic.List[string]]::new()
+    $priorHashes = @{}
     $priorManifest = Join-Path $target '.riic-install-manifest.json'
     if (Test-Path -LiteralPath $priorManifest -PathType Leaf) {
         $prior = [IO.File]::ReadAllText($priorManifest) | ConvertFrom-Json
@@ -139,10 +187,31 @@ function New-ToolsSyncPlan {
         foreach ($entry in $prior.Files) {
             $relative = Assert-ToolsSyncRelativePath $entry.Path
             if (-not $relative.StartsWith('dist/', [StringComparison]::OrdinalIgnoreCase) -and -not (Test-ToolsSyncNativePath $relative) -and $relative -ne 'BUILD-INFO.json') { throw "Unsafe path in previous install manifest: $relative" }
+            $priorHashes[$relative] = $entry.Sha256
             if ($seen.Contains($relative) -or -not $beforeMap.ContainsKey($relative)) { continue }
             # Frontend-only updates keep the native wrapper and its dependencies.
             if (-not $relative.StartsWith('dist/', [StringComparison]::OrdinalIgnoreCase)) { continue }
             if ($beforeMap[$relative].Sha256 -eq $entry.Sha256) { $obsolete.Add($relative) } else { $modifiedObsolete.Add($relative) }
+        }
+    }
+    # Dist-only updates are safe once a verified pair has been installed together.
+    # A lone simulator on disk does not establish support in an older wrapper.
+    if ($seen.Contains('R.I.I.C-Calculator.exe') -ne $seen.Contains('riic-simulator.exe')) {
+        throw 'The desktop wrapper and riic-simulator.exe must be installed together.'
+    }
+    if ($RequireDesktop -and -not $seen.Contains('riic-simulator.exe')) {
+        foreach ($name in @('R.I.I.C-Calculator.exe', 'riic-simulator.exe')) {
+            if (-not $beforeMap.ContainsKey($name) -or $priorHashes[$name] -ne $beforeMap[$name].Sha256) {
+                throw "Missing or unverified $name. Use -PublishDesktop or -DesktopPublish for the desktop upgrade."
+            }
+        }
+    }
+    # Protect any unrelated program using the newly reserved name on an old install.
+    if ($seen.Contains('riic-simulator.exe') -and $beforeMap.ContainsKey('riic-simulator.exe')) {
+        $currentHash = $beforeMap['riic-simulator.exe'].Sha256
+        $candidate = $Payload | Where-Object Path -eq 'riic-simulator.exe'
+        if ($currentHash -ne $priorHashes['riic-simulator.exe'] -and $currentHash -ne $candidate.Sha256) {
+            throw 'An unmanaged or locally modified riic-simulator.exe would be overwritten. Preserve it outside the installation first.'
         }
     }
     return [PSCustomObject]@{ TargetDirectory = $target; ReportDirectory = $report; Payload = $Payload; Before = $before; Obsolete = $obsolete.ToArray(); ModifiedObsolete = $modifiedObsolete.ToArray() }
@@ -195,6 +264,7 @@ function Invoke-ToolsSyncUpdate {
         $current = @(if (Test-Path -LiteralPath $target) { Get-ToolsSyncInventory $target })
         if (($current | ConvertTo-Json -Depth 5 -Compress) -ne ($Plan.Before | ConvertTo-Json -Depth 5 -Compress)) { throw 'The installation changed during staging/backup. No installation files were written.' }
         $result.BackupVerified = $true
+        Assert-ToolsSyncStopped $target
         Assert-ToolsSyncNoReparse $target
         [IO.Directory]::CreateDirectory($target) | Out-Null
         # Publish the entry point after all referenced assets are present.
@@ -328,4 +398,4 @@ function Invoke-ToolsSyncUpdate {
     }
 }
 
-Export-ModuleMember -Function Get-ToolsSyncAbsolutePath, Assert-ToolsSyncWithinRoot, Assert-ToolsSyncNoReparse, Assert-ToolsSyncRelativePath, Get-ToolsSyncInventory, Write-ToolsSyncJson, New-ToolsSyncPayload, New-ToolsSyncPlan, Invoke-ToolsSyncUpdate
+Export-ModuleMember -Function Assert-ToolsSyncStopped, Publish-ToolsSyncSimulator, Get-ToolsSyncNativePayload, Get-ToolsSyncAbsolutePath, Assert-ToolsSyncWithinRoot, Assert-ToolsSyncNoReparse, Assert-ToolsSyncRelativePath, Get-ToolsSyncInventory, Write-ToolsSyncJson, New-ToolsSyncPayload, New-ToolsSyncPlan, Invoke-ToolsSyncUpdate

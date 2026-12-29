@@ -3,6 +3,7 @@ import { parseOperatorInventory, type OwnedOperatorInput } from '../../domain/op
 import { normalizeProductionWeights } from '../../domain/productionWeights'
 import { runSmartRoster, type SmartRosterProgress, type SmartRosterResult } from '../../optimizer/smartRoster'
 import type { SmartRosterWorkerRequest, SmartRosterWorkerResponse } from '../../optimizer/smartRosterProtocol'
+import { ensureRustSimulation } from '../rustSimulation'
 import { normalizeSmartRosterComparisonOptions, type SmartRosterConfig } from '../settings'
 import type { WorkbenchSession } from '../session'
 import type { useRosterWorkbenchStore } from '../store'
@@ -337,16 +338,22 @@ export function useSmartRosterGeneration(store: ReturnType<typeof useRosterWorkb
       // Fall back to synchronous execution if Worker creation failed (e.g. in test environment)
     }
 
-    try {
-      const report = runSmartRoster(baseWorkspace, cleanEntries, runOptions, receiveProgress)
-      if (!isCurrentJob(job)) return
-      stopGeneration()
-      onSmartRosterComplete(report)
-    } catch (err: unknown) {
-      finishInterrupted(job, `自动排班生成失败：${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      if (activeJob === job) stopGeneration()
+    async function runLocally(): Promise<void> {
+      try {
+        await ensureRustSimulation()
+        // Cancellation, edits or a new generation can happen during startup.
+        if (!isCurrentJob(job)) return
+        const report = runSmartRoster(baseWorkspace, cleanEntries, runOptions, receiveProgress)
+        if (!isCurrentJob(job)) return
+        stopGeneration()
+        onSmartRosterComplete(report)
+      } catch (err: unknown) {
+        finishInterrupted(job, `自动排班生成失败：${err instanceof Error ? err.message : String(err)}`)
+      } finally {
+        if (activeJob === job) stopGeneration()
+      }
     }
+    void runLocally()
   }
 
   function handleAbortAutoGenerate(): void {

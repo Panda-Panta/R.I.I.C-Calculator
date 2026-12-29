@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { computed, defineComponent, h, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { useSmartRosterGeneration } from './useSmartRosterGeneration'
@@ -13,6 +13,7 @@ import { calculate } from '../../engine/calculate'
 import type { RosterWorkspace } from '../../domain/roster'
 import type { SmartRosterResult } from '../../optimizer/smartRoster'
 import * as smartRoster from '../../optimizer/smartRoster'
+import * as rust from '../rustSimulation'
 import { EDITION } from '../../domain/edition'
 import { exportMowerJson } from '../compat/mowerJson'
 
@@ -52,7 +53,7 @@ beforeEach(() => {
     return () => h('div')
   } }))
 })
-afterEach(() => { wrapper.unmount(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
+afterEach(() => { wrapper.unmount(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
 it.each(['current', 'stored'] as const)('rereads the %s inventory when confirming generation options', source => {
   if (source === 'stored') {
@@ -392,8 +393,81 @@ it('reports Worker failure without inventing a verified result', () => {
   expect(JSON.stringify(store.workspace)).toBe(before)
 })
 
-it('keeps a verified snapshot received in progress before a synchronous fallback error', () => {
+it.each(['unavailable', 'constructor', 'postMessage'])('waits for Rust before local generation after Worker %s failure', async reason => {
+  vi.stubGlobal('Worker', reason === 'unavailable' ? undefined : class extends PendingWorker {
+    constructor() {
+      super()
+      if (reason === 'constructor') throw new Error('Worker unavailable')
+      this.postMessage.mockImplementation(() => { throw new Error('post failed') })
+    }
+  })
+  let ready!: () => void
+  const initialize = vi.spyOn(rust, 'ensureRustSimulation').mockReturnValueOnce(new Promise<void>(resolve => { ready = resolve }))
+  const run = vi.spyOn(smartRoster, 'runSmartRoster').mockImplementationOnce(base => completed(base))
+  api.handleConfirmSmartRosterConfig(config)
+  expect(initialize).toHaveBeenCalledOnce()
+  expect(run).not.toHaveBeenCalled()
+  expect(session.isGeneratingRoster.value).toBe(true)
+  if (reason === 'postMessage') expect(workers[0]!.terminate).toHaveBeenCalledOnce()
+  ready()
+  await flushPromises()
+  expect(run).toHaveBeenCalledOnce()
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(session.replaceStatusMessage.value).toContain('排班成功')
+})
+
+it('reports a local Rust initialization failure without running or replacing the roster', async () => {
   vi.stubGlobal('Worker', undefined)
+  vi.spyOn(rust, 'ensureRustSimulation').mockRejectedValueOnce(new Error('无法加载 WASM'))
+  const run = vi.spyOn(smartRoster, 'runSmartRoster')
+  const before = JSON.stringify(store.workspace)
+  api.handleConfirmSmartRosterConfig(config)
+  await flushPromises()
+  expect(run).not.toHaveBeenCalled()
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(session.replaceStatusMessage.value).toContain('无法加载 WASM')
+  expect(JSON.stringify(store.workspace)).toBe(before)
+})
+
+it.each(['ready', 'rejected'])('ignores stale local Rust startup after cancellation and restart (%s)', async outcome => {
+  vi.stubGlobal('Worker', undefined)
+  let ready!: () => void, fail!: (reason: Error) => void
+  vi.spyOn(rust, 'ensureRustSimulation').mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+    ready = resolve
+    fail = reject
+  }))
+  const run = vi.spyOn(smartRoster, 'runSmartRoster')
+  api.handleConfirmSmartRosterConfig(config)
+  api.handleAbortAutoGenerate()
+  vi.stubGlobal('Worker', PendingWorker)
+  api.handleConfirmSmartRosterConfig(config)
+  const currentStatus = session.replaceStatusMessage.value
+  if (outcome === 'ready') ready()
+  else fail(new Error('expired startup'))
+  await flushPromises()
+  expect(run).not.toHaveBeenCalled()
+  expect(session.isGeneratingRoster.value).toBe(true)
+  expect(workers[0]!.terminate).not.toHaveBeenCalled()
+  expect(session.replaceStatusMessage.value).toBe(currentStatus)
+})
+
+it('checks same-tab storage changes before starting the local search', async () => {
+  vi.stubGlobal('Worker', undefined)
+  session.operatorInventory.value.enabled = false
+  localStorage.setItem('arcinc-operator-inventory-v1', JSON.stringify({ text: '芬,1,55' }))
+  vi.spyOn(rust, 'ensureRustSimulation').mockResolvedValueOnce(undefined)
+  const run = vi.spyOn(smartRoster, 'runSmartRoster')
+  api.handleConfirmSmartRosterConfig(config)
+  localStorage.setItem('arcinc-operator-inventory-v1', JSON.stringify({ text: '香草,1,55' }))
+  await flushPromises()
+  expect(run).not.toHaveBeenCalled()
+  expect(session.isGeneratingRoster.value).toBe(false)
+  expect(session.replaceStatusMessage.value).toContain('干员库已变更')
+})
+
+it('keeps a verified snapshot received in progress before a synchronous fallback error', async () => {
+  vi.stubGlobal('Worker', undefined)
+  vi.spyOn(rust, 'ensureRustSimulation').mockResolvedValueOnce(undefined)
   const run = vi.spyOn(smartRoster, 'runSmartRoster').mockImplementationOnce((base, _entries, _options, progress) => {
     const incumbent = completed(base)
     incumbent.workspace!.name = 'verified fallback'
@@ -402,6 +476,7 @@ it('keeps a verified snapshot received in progress before a synchronous fallback
   })
   try {
     api.handleConfirmSmartRosterConfig({ ...config, enableHighQualitySearch: true })
+    await flushPromises()
     expect(store.workspace.name).toBe('verified fallback')
     expect(session.calculationReport.value).not.toBeNull()
     expect(session.replaceStatusMessage.value).toContain('同步中断')

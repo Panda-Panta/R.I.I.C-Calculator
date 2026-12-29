@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest'
-import { runCandidateBatch, candidateConcurrency, CandidateSimulationPool } from './candidateSimulationPool'
-import type { CandidateSimulationJob, CandidateWorkerMessage } from './candidateSimulation'
-import { simulateCandidate } from './candidateSimulation'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runCandidateBatch, candidateConcurrency, CandidateSimulationPool, type CandidatePoolMessage } from './candidateSimulationPool'
+import type { CandidateSimulationJob } from './candidateSimulation'
+import * as simulation from './candidateSimulation'
+import * as rust from '../workbench/rustSimulation'
 import { createDefaultWorkspace } from '../workbench/defaults'
 
 class TestWorker {
-  onmessage: ((event: MessageEvent<CandidateWorkerMessage>) => void) | null = null
+  onmessage: ((event: MessageEvent<CandidatePoolMessage>) => void) | null = null
   onerror: ((event: ErrorEvent) => void) | null = null
   onmessageerror: ((event: MessageEvent) => void) | null = null
   jobs: CandidateSimulationJob[] = []
@@ -16,7 +17,73 @@ class TestWorker {
 }
 const jobs = [0, 1, 2, 3, 4].map(i => ({ workspace: { name: String(i) } })) as CandidateSimulationJob[]
 
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
 describe('bounded candidate CPU workers', () => {
+  it.each(['single', 'unavailable', 'constructor'])('initializes the serial Rust engine before running jobs (%s)', async reason => {
+    vi.stubGlobal('Worker', undefined)
+    let ready!: () => void
+    const initialize = vi.spyOn(rust, 'ensureRustSimulation').mockReturnValueOnce(new Promise<void>(resolve => { ready = resolve }))
+    const simulate = vi.spyOn(simulation, 'simulateCandidateWithProgress').mockImplementation(job => ({
+      completed: true, simScore: Number(job.workspace.name), diagnostics: [],
+    }))
+    const createWorker = vi.fn(() => { throw new Error('Worker unavailable') })
+    const input = jobs.slice(0, reason === 'single' ? 1 : 3)
+    const completed: number[] = []
+    const result = runCandidateBatch(input, {
+      concurrency: 2, createWorker: reason === 'unavailable' ? undefined : createWorker,
+      onComplete: (_, index) => completed.push(index),
+    })
+    expect(initialize).toHaveBeenCalledOnce()
+    expect(createWorker).toHaveBeenCalledTimes(reason === 'constructor' ? 1 : 0)
+    expect(simulate).not.toHaveBeenCalled()
+    ready()
+    expect((await result).map(r => r.simScore)).toEqual(input.map((_, index) => index))
+    expect(completed).toEqual(input.map((_, index) => index))
+    expect(simulate).toHaveBeenCalledTimes(input.length)
+  })
+
+  it('rejects overlapping serial startup and cancels before Rust becomes ready', async () => {
+    let ready!: () => void
+    vi.spyOn(rust, 'ensureRustSimulation').mockReturnValueOnce(new Promise<void>(resolve => { ready = resolve }))
+    const simulate = vi.spyOn(simulation, 'simulateCandidateWithProgress')
+    const pool = new CandidateSimulationPool({ concurrency: 1 })
+    const pending = expect(pool.run(jobs)).rejects.toThrow('已取消')
+    await expect(pool.run(jobs)).rejects.toThrow('上一批')
+    pool.dispose()
+    await pending
+    ready()
+    await Promise.resolve()
+    expect(simulate).not.toHaveBeenCalled()
+    expect(pool.initializationError).toBeUndefined()
+  })
+
+  it('rejects serial initialization failures without publishing results', async () => {
+    vi.spyOn(rust, 'ensureRustSimulation').mockRejectedValueOnce(new Error('WASM unavailable'))
+    const complete = vi.fn()
+    const pool = new CandidateSimulationPool({ concurrency: 1 })
+    await expect(pool.run(jobs, complete)).rejects.toThrow('WASM unavailable')
+    expect(pool.initializationError?.message).toBe('WASM unavailable')
+    expect(complete).not.toHaveBeenCalled()
+    await expect(pool.run(jobs)).rejects.toThrow('已关闭')
+  })
+
+  it.each(['initialization', 'simulation'] as const)('rejects a nested %s failure and ignores later replies', async stage => {
+    const workers: TestWorker[] = []
+    const pool = new CandidateSimulationPool({ concurrency: 2, createWorker: () => {
+      const worker = new TestWorker(); workers.push(worker); return worker
+    } })
+    const complete = vi.fn(), progress = vi.fn()
+    const pending = expect(pool.run(jobs, complete, progress)).rejects.toThrow('candidate error')
+    const late = workers[1]!.onmessage!
+    workers[0]!.onmessage!(new MessageEvent<CandidatePoolMessage>('message', { data: { type: 'error', stage, error: 'candidate error' } }))
+    await pending
+    late(new MessageEvent<CandidatePoolMessage>('message', { data: { completed: true, simScore: 12, diagnostics: [] } }))
+    expect(pool.initializationError?.message).toBe(stage === 'initialization' ? 'candidate error' : undefined)
+    expect(workers.every(worker => worker.terminated && worker.jobs.length === 1)).toBe(true)
+    expect(complete).not.toHaveBeenCalled()
+    expect(progress).not.toHaveBeenCalled()
+  })
   it('forwards in-flight simulation progress without completing or redispatching the job', async () => {
     const workers: TestWorker[] = [], progress: { index: number; elapsed: number }[] = [], completed: number[] = []
     const pool = new CandidateSimulationPool({ concurrency: 2, createWorker: () => {
@@ -107,7 +174,7 @@ describe('bounded candidate CPU workers', () => {
     } })
     expect(first.terminated).toBe(true)
     expect(first.jobs).toHaveLength(0)
-    expect(result).toEqual([simulateCandidate(job), simulateCandidate(job)])
+    expect(result).toEqual([simulation.simulateCandidate(job), simulation.simulateCandidate(job)])
   })
   it('releases the pool when posting input throws', async () => {
     const worker = new TestWorker()

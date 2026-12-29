@@ -1,11 +1,12 @@
 # 明日方舟基建收益预测
 
-## v1.2.0 正式版
+## v1.3.0 正式版
 
-[下载 Windows x64 便携包](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases/download/v1.2.0/R.I.I.C-Calculator-Windows-x64-Portable.zip) · [发行说明和 SHA-256 校验文件](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases/tag/v1.2.0)
+[下载 Windows x64 便携包](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases/download/v1.3.0/R.I.I.C-Calculator-Windows-x64-Portable.zip) · [发行说明和 SHA-256 校验文件](https://github.com/Panda-Panta/R.I.I.C-Calculator/releases/tag/v1.3.0)
 
 将压缩包完整解压到新目录，运行 `R.I.I.C-Calculator.exe`。Windows 10 和 11 需要 Microsoft Edge WebView2 运行时。更新前请先导出排班、备份干员库，保留旧目录直到确认新版本能读取自己的配置。
 
+- **Rust 仿真**已接入「计算产出」和智能排班。桌面版直接调用同目录的 `riic-simulator.exe`，网页和智能排班在本地加载 Rust WebAssembly。请保留完整的 `dist` 目录，无需为便携版安装 Rust 或 Node.js。
 - **自动排班**可以在快速方案基础上继续搜索，按完整仿真的工休和日均加权产出择优。支持联合比较条件副表。
 - **计算产出**会在工作台空闲时预载计算模块。已优化调度、事件推进和长报告传输。计算仍由用户确认后启动。
 - **时间轴与日志**支持更流畅的甘特图行预览、平移和缩放，修复整小时滑块可能少显示最后一小时的问题，保留全量导出。
@@ -169,6 +170,8 @@ SOFTWARE.
 详细信息请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 本地运行
+
+从源码运行需要 Node.js 22.12 或更高版本、pnpm、稳定版 Rust 和 `wasm32-unknown-unknown` 目标。请先执行 `rustup target add wasm32-unknown-unknown`。Vite 会在首次启动时编译 Rust，后续复用 Cargo 构建缓存。独立内核与对照方式见 [Rust 仿真说明](rust/simulator/README.md)。
 
 Windows 用户可直接双击 `一键启动.bat`。脚本会在首次运行时自动安装依赖并打开 `http://127.0.0.1:4173/`，关闭脚本窗口即可停止服务。启动器适用于普通工作分支和源码归档，无需 Git；运行 `一键启动.bat --check` 可检查运行依赖，不启动服务或浏览器。
 

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, File},
-    io::{self, BufRead, BufWriter, Write},
+    io::{self, BufRead, BufWriter, Read, Write},
     path::PathBuf,
     time::Instant,
 };
@@ -93,7 +93,53 @@ fn run(args: &Args, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+// The desktop process owns both pipes. A request can supply data only, never
+// CLI switches or filenames. Keep binary rows separate from status messages.
+fn desktop() -> Result<()> {
+    ensure!(
+        env::args_os().len() == 2,
+        "--desktop does not accept file arguments"
+    );
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT, "桌面仿真请求超过 64 MiB");
+    let input: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        input["workspace"].is_object() && input["options"]["engine"] == "simulation",
+        "桌面仿真请求缺少工作区或仿真选项"
+    );
+    let mut last: Option<(Instant, &str)> = None;
+    let mut latest = None;
+    let report = riic_simulator::simulate_with_progress(&input, &mut |mut p| {
+        if last.is_none_or(|(at, phase)| {
+            p.activity.is_some()
+                || phase != p.phase
+                || at.elapsed().as_millis() >= 100
+                || p.elapsed_hours >= p.total_hours
+        }) {
+            // The WebView polls the latest heartbeat. A faster progress update
+            // must not overwrite a slow-task observation before it is read.
+            if p.activity.is_none() {
+                p.activity = latest.take();
+            }
+            if let Ok(message) = serde_json::to_string(&p) {
+                eprintln!("RIIC_PROGRESS {message}");
+            }
+            latest = p.activity;
+            last = Some((Instant::now(), p.phase));
+        }
+    })?;
+    let mut out = BufWriter::with_capacity(256 * 1024, io::stdout().lock());
+    report.write_desktop(&mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop")) {
+        return desktop();
+    }
     let Some(args) = Args::parse()? else {
         return Ok(());
     };

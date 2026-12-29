@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SmartRosterProgress, SmartRosterResult } from './smartRoster'
 
-const { run, dispose } = vi.hoisted(() => ({ run: vi.fn(), dispose: vi.fn() }))
+const { run, dispose, initialize, pool } = vi.hoisted(() => ({
+  run: vi.fn(), dispose: vi.fn(), initialize: vi.fn(), pool: { initializationError: undefined as Error | undefined },
+}))
+vi.mock('../workbench/rustSimulation', () => ({ ensureRustSimulation: initialize }))
 vi.mock('./smartRoster', () => ({ runSmartRosterParallel: run }))
 vi.mock('./candidateSimulationPool', () => ({
-  CandidateSimulationPool: class { run = vi.fn(); dispose = dispose },
+  CandidateSimulationPool: class {
+    run = vi.fn()
+    dispose = dispose
+    get initializationError() { return pool.initializationError }
+  },
   candidateConcurrency: () => 2,
 }))
 const worker = { onmessage: null as ((event: MessageEvent) => Promise<void>) | null, postMessage: vi.fn() }
@@ -12,10 +19,44 @@ const worker = { onmessage: null as ((event: MessageEvent) => Promise<void>) | n
 beforeEach(async () => {
   vi.resetModules()
   vi.resetAllMocks()
+  initialize.mockResolvedValue(undefined)
+  pool.initializationError = undefined
   vi.stubGlobal('self', worker)
   await import('./smartRosterWorker')
 })
 afterEach(() => vi.unstubAllGlobals())
+
+it('awaits its own Rust instance before entering the synchronous parts of the search', async () => {
+  let ready!: () => void
+  initialize.mockReturnValueOnce(new Promise<void>(resolve => { ready = resolve }))
+  const done = worker.onmessage!(new MessageEvent('message', { data: { base: {}, entries: [] } }))
+  expect(initialize).toHaveBeenCalledOnce()
+  expect(run).not.toHaveBeenCalled()
+  ready()
+  await done
+  expect(run).toHaveBeenCalledOnce()
+})
+
+it('reports startup failure and releases the pool without starting a search', async () => {
+  initialize.mockRejectedValueOnce(new Error('WASM unavailable'))
+  await worker.onmessage!(new MessageEvent('message', { data: { base: {}, entries: [] } }))
+  expect(run).not.toHaveBeenCalled()
+  expect(worker.postMessage.mock.calls).toEqual([[{ type: 'error', error: 'WASM unavailable' }]])
+  expect(dispose).toHaveBeenCalledOnce()
+})
+
+it('surfaces a nested startup failure even if the optimizer returns its last verified result', async () => {
+  const incumbent = { status: 'draft', score: 100 } as SmartRosterResult
+  run.mockImplementation((_base, _entries, _options, _executor, progress) => {
+    progress({ phase: 'searching', phaseProgress: .5, label: '优化中', incumbent })
+    pool.initializationError = new Error('nested WASM unavailable')
+    progress({ phase: 'done', phaseProgress: 1, label: '完成' })
+    return incumbent
+  })
+  await worker.onmessage!(new MessageEvent('message', { data: { base: {}, entries: [] } }))
+  expect(worker.postMessage.mock.calls.map(([value]) => value.type)).toEqual(['incumbent', 'progress', 'error'])
+  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', error: 'nested WASM unavailable' })
+})
 
 it('sends a confirmed incumbent separately and keeps ordinary progress and complete messages compatible', async () => {
   const incumbent = { status: 'draft', score: 100 } as SmartRosterResult

@@ -1,6 +1,12 @@
 # R.I.I.C. 独立 Rust 仿真内核
 
-从原始排班 JSON 执行一次基建仿真。当前交付为 Rust 库和命令行程序。工作台、图表、Web Worker、桌面外壳和自动排班搜索继续使用原有 TypeScript 实现。基线见 [TypeScript v1.2.0 留档分支](https://github.com/Panda-Panta/R.I.I.C-Calculator/tree/archive/typescript-final-20261229)。
+Windows 工作台点击「计算产出」后，WebView2 宿主通过标准输入输出调用同目录的 `riic-simulator.exe --desktop`。网页、自动排班候选及最终复算在 Worker 中运行同一 Rust 库的 WebAssembly 版本。制造候选的工休积分也由 Rust 计算。界面、搜索策略、静态技能快照和图表仍由 TypeScript 实现。仿真失败时直接报告错误。基线见 [TypeScript v1.2.0 留档分支](https://github.com/Panda-Panta/R.I.I.C-Calculator/tree/archive/typescript-final-20261229)。
+
+## 工作台构建
+
+运行一次 `rustup target add wasm32-unknown-unknown`。Vite 启动、测试与构建会执行 `scripts/rust-simulation/build-wasm.mjs`，生成带内容指纹的本地模块。单独运行 Node 基准前可用 `pnpm build:wasm`。桌面完整打包用 `pnpm build:desktop`，保留原有安装不变。
+
+原生桌面和 WebAssembly 共用 RIICIPC1 报告。元数据描述工作区、事件、房间、首行与工位变化，连续浮点列按小端编码。工作台按块传输时间线，导出时仍可恢复全部原始分段。原版 TypeScript 对照入口位于 `scripts/rust-simulation/tsReferenceBridge.ts`。
 
 ## 运行
 

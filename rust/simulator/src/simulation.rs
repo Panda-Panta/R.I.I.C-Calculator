@@ -24,9 +24,47 @@ struct Simulation {
     failed: bool,
 }
 
+/// A snapshot of the integration clock, in hours including warmup.
+/// Consumers may coalesce these values, but never drive the scheduler with them.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub phase: &'static str,
+    pub elapsed_hours: f64,
+    pub warmup_hours: f64,
+    pub total_hours: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Value>,
+}
+
+impl Progress {
+    fn at(hours: f64, limits: Limits, activity: Option<Value>) -> Self {
+        Self {
+            phase: if hours < limits.warmup {
+                "warmup"
+            } else {
+                "sampling"
+            },
+            elapsed_hours: hours,
+            warmup_hours: limits.warmup,
+            total_hours: limits.end,
+            activity,
+        }
+    }
+}
+
 /// Simulate one request from its original workspace or Mower document. A
 /// rejected request is an error; a truncated run has a report with success=false.
 pub fn simulate(input: &Value) -> Result<Report> {
+    simulate_inner(input, None)
+}
+
+/// Run the same simulation with progress for an interactive caller.
+pub fn simulate_with_progress(input: &Value, progress: &mut dyn FnMut(Progress)) -> Result<Report> {
+    simulate_inner(input, Some(progress))
+}
+
+fn simulate_inner(input: &Value, progress: Option<&mut dyn FnMut(Progress)>) -> Result<Report> {
     let (mut report, limits, world) = request::prepare(input)?;
     let Some(mut w) = world else {
         return Ok(report);
@@ -69,7 +107,7 @@ pub fn simulate(input: &Value) -> Result<Report> {
     if sim.failed {
         return Ok(sim.report);
     }
-    sim.run()?;
+    sim.run(progress)?;
     Ok(sim.finish())
 }
 
@@ -77,6 +115,9 @@ impl Simulation {
     fn settle(&mut self) -> Result<()> {
         self.clock.interrupt();
         let w = &mut self.world;
+        // Keep the latest deferral visible to progress snapshots until the
+        // next settle. Deferrals owns the final deduplicated diagnostics.
+        w.diagnostics.retain(|d| d["code"] != "group-blocked");
         let first = w.events.len();
         let physical = self.roster.physical_revision;
         let config = w.config_revision;
@@ -114,9 +155,12 @@ impl Simulation {
         self.roster
             .next_action_internal(&mut self.world, &mut self.host)
     }
-    fn run(&mut self) -> Result<()> {
+    fn run(&mut self, mut progress: Option<&mut dyn FnMut(Progress)>) -> Result<()> {
         let limits = self.limits;
-        let mut steps = 0;
+        let mut steps: usize = 0;
+        let mut monitor = crate::activity::Monitor::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = progress.as_ref().map(|_| std::time::Instant::now());
         while self.world.time < limits.end && !self.failed {
             if steps >= limits.max_events {
                 self.report.diagnostic(
@@ -124,6 +168,16 @@ impl Simulation {
                     &format!("达到 {} 个积分区间，结果未完成", limits.max_events),
                 );
                 break;
+            }
+            if let Some(send) = &mut progress
+                && steps.is_multiple_of(8)
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                let wall = started.unwrap().elapsed().as_secs_f64() * 1000.;
+                #[cfg(target_arch = "wasm32")]
+                let wall = crate::wasm::wall_ms();
+                let activity = monitor.capture(wall, &self.world, &self.host, &self.roster, steps);
+                send(Progress::at(self.world.time, limits, activity));
             }
             steps += 1;
             let mut action = match self.clock.delay(self.world.time) {
@@ -198,6 +252,9 @@ impl Simulation {
                 }
             }
         }
+        if let Some(send) = progress {
+            send(Progress::at(self.world.time, limits, None));
+        }
         Ok(())
     }
     fn finish(mut self) -> Report {
@@ -232,6 +289,7 @@ impl Simulation {
         w.events
             .retain(|event| event["time"].as_f64().unwrap_or_default() >= self.limits.warmup - EPS);
         r.fields["events"] = Value::Array(std::mem::take(&mut w.events));
+        w.diagnostics.retain(|d| d["code"] != "group-blocked");
         r.merge(&w.diagnostics);
         self.deferrals.finish(r);
         self.timeline.finish(r);

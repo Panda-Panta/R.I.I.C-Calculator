@@ -17,6 +17,8 @@ const usage = `Usage: node scripts/benchmark-auto-roster.mjs --request <request.
 Request: { "workspace" (or "base"): ..., "entries": [...], "options": {...} }
 options must explicitly include simulationWarmupHours and simulationSampleHours.
 All options, including seed, branch count, weights and deep-search mode, pass through unchanged.
+Rust source trees must have a matching local build from node scripts/rust-simulation/build-wasm.mjs.
+The benchmark freezes that WASM alongside engine.mjs. Older trees use their TypeScript simulator.
 The output directory must not exist. It receives source/request hashes, a frozen engine,
 the full result, progress events, wall/CPU time, simulation counts and roster validation.
 `
@@ -46,8 +48,27 @@ async function freezeEngine(sourceRoot, out) {
   const enginePath = resolve(out, 'engine.mjs')
   const exported = ['optimizer/smartRoster', 'optimizer/candidateSimulation', 'optimizer/candidateSimulationPool',
     'optimizer/rosterDraft', 'optimizer/recoveryGroupCapacity']
+  const rust = existsSync(resolve(sourceRoot, 'src/workbench/rustSimulation.ts'))
+  const backend = rust ? 'rust-wasm' : 'typescript'
+  const entry = rust ? 'runRustSimulation' : 'simulateSchedule'
+  const engineFile = rust ? 'src/workbench/rustSimulation.ts' : 'src/simulator/scheduleSimulation.ts'
+  const wasmFile = 'rust/simulator/target/wasm32-unknown-unknown/release/riic_simulator.wasm'
+  const wasmPath = resolve(sourceRoot, wasmFile)
+  if (rust && !existsSync(wasmPath)) throw new Error(`Missing ${wasmPath}. Run node scripts/rust-simulation/build-wasm.mjs in the selected source tree.`)
+  const wasm = rust ? readFileSync(wasmPath) : undefined
+  const wasmSha256 = wasm ? hash(wasm) : null
+  // Both the main thread and worker_threads import this frozen module. Resolve
+  // its binary next to the bundle, independent of the launcher's cwd.
+  const bootstrap = rust ? `
+import { initRustSimulation } from './src/workbench/rustSimulation'
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+const wasm = readFileSync(new URL('./engine.wasm', import.meta.url))
+if (createHash('sha256').update(wasm).digest('hex') !== '${wasmSha256}') throw new Error('Frozen simulator binary changed')
+initRustSimulation(wasm)
+` : ''
   const result = await build({
-    stdin: { contents: exported.map(path => `export * from './src/${path}';`).join('\n'), resolveDir: sourceRoot, loader: 'ts' },
+    stdin: { contents: bootstrap + exported.map(path => `export * from './src/${path}';`).join('\n'), resolveDir: sourceRoot, loader: 'ts' },
     bundle: true, platform: 'node', format: 'esm', outfile: enginePath, metafile: true,
     plugins: [{ name: 'capture-inputs-and-observe-simulation', setup(builder) {
       builder.onLoad({ filter: /\.(?:[cm]?js|tsx?|json)$/ }, args => {
@@ -72,15 +93,15 @@ export function simulateCandidateWithProgress(job: CandidateSimulationJob, onPro
 }
 `
         }
-        if (args.path.replaceAll('\\', '/').endsWith('/simulator/scheduleSimulation.ts')) {
-          const signature = 'export function simulateSchedule('
+        if (relative(sourceRoot, args.path).replaceAll('\\', '/') === engineFile) {
+          const signature = `export function ${entry}(`
           if (!contents.includes(signature)) throw new Error('Simulation engine signature changed; update the benchmark adapter')
-          contents = contents.replace(signature, 'function benchmarkOriginalSimulateSchedule(') + `
-export function simulateSchedule(...args: Parameters<typeof benchmarkOriginalSimulateSchedule>): ReturnType<typeof benchmarkOriginalSimulateSchedule> {
-  const started = performance.now(); let report: ScheduleSimulationReport | undefined;
-  try { report = benchmarkOriginalSimulateSchedule(...args); return report }
+          contents = contents.replace(signature, 'function benchmarkOriginalSimulation(') + `
+export function ${entry}(...args: Parameters<typeof benchmarkOriginalSimulation>): ReturnType<typeof benchmarkOriginalSimulation> {
+  const started = performance.now(); let report: ReturnType<typeof benchmarkOriginalSimulation> | undefined;
+  try { report = benchmarkOriginalSimulation(...args); return report }
   finally {
-    const event = { elapsedMs: performance.now() - started, elapsedHours: report?.elapsedHours ?? null,
+    const event = { entry: '${entry}', elapsedMs: performance.now() - started, elapsedHours: report?.elapsedHours ?? null,
       observedHours: report?.observedHours ?? null,
       completed: !!(report?.success && report.production?.success && report.production.sample.completed && report.observedHours > 0) };
     (globalThis as any).__rosterBenchmarkEngineMetrics ??= [];
@@ -99,10 +120,17 @@ export function simulateSchedule(...args: Parameters<typeof benchmarkOriginalSim
     const absolute = resolve(path), capturedHash = captured.get(absolute)
     if (!capturedHash || hash(readFileSync(absolute)) !== capturedHash) throw new Error(`Source changed while bundling: ${absolute}`)
     return { path: relative(sourceRoot, absolute).replaceAll('\\', '/'), sha256: capturedHash }
-  }).sort((a, b) => a.path.localeCompare(b.path))
-  const manifest = { sourceRoot, sourceSha256: hash(JSON.stringify(inputs)), bundleSha256: hash(readFileSync(enginePath)),
+  })
+  if (!inputs.some(input => input.path === engineFile)) throw new Error(`Engine observation unavailable for ${entry}`)
+  if (wasm) {
+    if (hash(readFileSync(wasmPath)) !== wasmSha256) throw new Error(`Source changed while bundling: ${wasmPath}`)
+    writeFileSync(resolve(out, 'engine.wasm'), wasm, { flag: 'wx' })
+    inputs.push({ path: wasmFile, sha256: wasmSha256 })
+  }
+  inputs.sort((a, b) => a.path.localeCompare(b.path))
+  const manifest = { sourceRoot, backend, entry, wasmSha256, sourceSha256: hash(JSON.stringify(inputs)), bundleSha256: hash(readFileSync(enginePath)),
     nodeVersion: process.version, esbuildVersion: version, inputs,
-    observation: 'Observe candidate entry and actual simulateSchedule entry separately. Engine calls include bridge fallback and are never added to candidate-entry counts. Inputs/results are unchanged.' }
+    observation: `Observe candidate entry and actual ${entry} entry separately. Engine calls include direct final verification and exclude proposal valuation. Inputs/results are unchanged.` }
   writeFileSync(resolve(out, 'source-manifest.json'), JSON.stringify(manifest, null, 2))
   return { enginePath, manifest }
 }
@@ -223,6 +251,7 @@ parentPort.on('message', job => {
     cpuUsage: { userMicros: cpuUsage.user, systemMicros: cpuUsage.system, totalMicros: cpuUsage.user + cpuUsage.system },
     cpu: cpus()[0]?.model, logicalCpus: availableParallelism(), concurrency: args.concurrency,
     requestSha256: hash(requestBytes), normalizedRequestSha256,
+    backend: manifest.backend, engineEntry: manifest.entry, wasmSha256: manifest.wasmSha256,
     sourceSha256: manifest.sourceSha256, bundleSha256: manifest.bundleSha256,
     requestedOptions: request.options, generatedCandidates: result?.phases?.static?.candidates.length ?? 0,
     simulationCalls: engineMetrics.length, completedSimulationCalls: engineMetrics.filter(item => item.completed).length,
@@ -237,7 +266,7 @@ parentPort.on('message', job => {
     physicalErrors: result?.workspace ? engine.validatePhysicalRoster(result.workspace) : null,
     recoveryErrors: result?.workspace ? engine.recoveryGroupCapacityIssues(result.workspace) : null,
     diagnostics: result?.diagnostics, error: failure?.message,
-    evidence: 'Formal optimizer/simulator in Node with observation only. simulationCalls counts actual simulateSchedule invocations reported after return/throw, including bridge fallback; candidateEntryCalls is a separate outer-entry count, never added to it. Counts are lower bounds if the run fails or any batch rejects, even when the optimizer catches that rejection and returns a draft: terminated workers may not report in-flight calls. Check simulationCountCompleteness. CPU includes worker threads; per-engine-call wall sums are not CPU time. Clock telemetry is throttled to five seconds without changing simulation inputs. Fixed input benchmark, not browser or real game evidence.',
+    evidence: `Formal optimizer/simulator in Node with observation only. simulationCalls counts actual ${manifest.entry} invocations reported after return/throw, including direct final verification. Proposal valuations and candidateEntryCalls are separate and never added to it. Counts are lower bounds if the run fails or any batch rejects, even when the optimizer catches that rejection and returns a draft: terminated workers may not report in-flight calls. Check simulationCountCompleteness. CPU includes worker threads; per-engine-call wall sums are not CPU time. Clock telemetry is throttled to five seconds without changing simulation inputs. Fixed input benchmark, not browser or real game evidence.`,
   }
   writeFileSync(resolve(args.out, 'summary.json'), JSON.stringify(summary, null, 2))
   console.log(JSON.stringify(summary))

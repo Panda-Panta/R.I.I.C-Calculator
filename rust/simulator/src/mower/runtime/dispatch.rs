@@ -80,6 +80,17 @@ fn empty_plan(task: &Task) -> bool {
 }
 
 impl Scheduler {
+    pub(crate) fn activity_task(&self) -> Option<&Task> {
+        self.active().or_else(|| {
+            let execution = self.execution.as_ref()?;
+            self.queue
+                .tasks
+                .iter()
+                .find(|task| task.id == execution.task_id)
+                .or(execution.detached.as_deref())
+        })
+    }
+
     fn recover_task_error(
         &mut self,
         w: &mut World,

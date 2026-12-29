@@ -6,12 +6,13 @@ import { segmentRunSpace, slotChangeCost } from './calculationResultTransport'
 import { appendSegmentRun, layout, maxRows, type SegmentRun } from './segmentRun'
 
 type Slots = Record<string, string>
-type Block = Omit<SegmentRun, 'values'> & {
+export type RecordedRun = Omit<SegmentRun, 'kind' | 'values'> & {
   keys: NonNullable<ReturnType<typeof layout>>
   numbers: Float64Array
-  remaining: number
   changes: number[]
 }
+
+type Block = RecordedRun & { kind: 'segment-run'; remaining: number }
 
 // Preserve the exact column order, including the explicit recycle override.
 // Reuse is local to the last successfully appended row in this same block.
@@ -135,6 +136,20 @@ export class WorkerSegmentRecorder implements SegmentRecorder {
     this.block = { kind: 'segment-run', first, index: rows.length, count: 1, work: {}, beds: {}, keys: schema, numbers, remaining: segmentRunSpace(first), changes: [] }
     this.blocks.set(rows.length, this.block)
     rows.length++
+  }
+
+  // A desktop response is already columnar. Keep the same lazy report and
+  // sender as local recording, including repacking for smaller chunk budgets.
+  adoptRuns(report: ScheduleSimulationReport, runs: RecordedRun[], endpoints: number[]) {
+    const rows = report.segments
+    this.rows = rows
+    this.block = undefined
+    this.blocks = new Map()
+    for (const run of runs) {
+      this.blocks.set(run.index, { ...run, kind: 'segment-run', remaining: 0 })
+      rows.length += run.count
+    }
+    this.finish(report, endpoints)
   }
 
   // A single deferred array per private report. Public reads, JSON, small

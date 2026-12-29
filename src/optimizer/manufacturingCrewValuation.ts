@@ -1,3 +1,4 @@
+import { runRustValuation } from '../workbench/rustSimulation'
 import { inventoryOperatorRecords } from '../domain/operatorContext'
 import { resolveOperatorCharId as resolveId } from '../domain/operatorIdentifiers'
 import { MOWER_ROOM_IDS, type MowerRoomId, type RosterWorkspace } from '../domain/roster'
@@ -63,8 +64,23 @@ export interface ManufacturingCrewMainProfile {
 }
 type Policy = NonNullable<RuntimeConfig['mowerPolicy']>
 const EPS = 1e-8
-const MORALE_BOUNDARIES = [0, 4, 8, 12, 16, 18, 20, 24]
-const clamp = (mood: number, upper: number) => mood < EPS ? 0 : mood > upper - EPS ? upper : mood
+type MainValue = Pick<ManufacturingCrewMainProfile, 'u' | 'score' | 'restHours' | 'mainSampleHours'>
+interface BackupValue { compatibleCycleKeys: string[]; scoreByCycleKey: Record<string, number> }
+type CrewJob =
+  | { role: 'main'; groupId: string; policy: Policy; exhaustMargin: number; maxPhases: number }
+  | { role: 'backup'; rates: number[]; choices: { cycleKey: string; phases: { role: 'main' | 'backup'; start: number; duration: number }[] }[] }
+type SnapshotRequest =
+  | { kind: 'tick'; count: number }
+  | { kind: 'rates'; moods: number[] }
+  | { kind: 'verify'; rates: number[]; samples: number[][] }
+  | { kind: 'scores'; samples: [workHours: number, moods: number[]][] }
+interface ValuationBatch<T> {
+  actions: SnapshotRequest[]
+  phases: ManufacturingCrewMainProfile['phases']
+  state: unknown
+  result: T | null
+  error: ManufacturingCrewValuationDiagnostic | null
+}
 const cellKey = (row: ManufacturingCrewColumn) => JSON.stringify([row.groupOrigin, row.roomId])
 // Only reused within a single column, with fixed seats, support, skills and policy.
 // Rates depend on activity, Ling/Dusk at 12 and full-morale Abyssal members.
@@ -90,24 +106,6 @@ function actorState(op: MowerOperatorState): Actor {
   return { id: op.name, lowerLimit: op.lowerLimit, upperLimit: op.upperLimit, customMoodLimit: op.customMoodLimit,
     exhaustRequire: op.exhaustRequire, restInFull: op.restInFull, workaholic: op.workaholic, restingPriority: op.restingPriority,
     independentRest: op.independentRest, multiGroup: op.multiGroup }
-}
-function exhaustDue(mood: number, lower: number, rate: number, margin: number): number {
-  return rate > 0 ? Math.max(0, (mood - lower - 2) / rate, (mood - lower) / rate - margin / 60) : Infinity
-}
-function normalThreshold(actor: Actor, threshold: number): number {
-  const target = actor.lowerLimit + (actor.upperLimit - actor.lowerLimit) * threshold
-  return actor.customMoodLimit ? target : Math.min(Math.floor(target), actor.upperLimit - 2)
-}
-function returnDuration(actors: Actor[], moods: Record<string, number>, rates: Record<string, number>, policy: Policy, groupId: string): number {
-  const times = actors.map(actor => Math.max(0, (actor.upperLimit - moods[actor.id]!) / rates[actor.id]!))
-  const high = actors.flatMap((actor, i) => actor.restingPriority === 'high' ? [times[i]!] : [])
-  const ordinary = Math.max(0, Math.min(...(high.length ? high : times)) - 8 / 60)
-  const gap = policy.groupRestInFullOnMoodGap && !policy.groupMoodGapExclusions?.includes(groupId)
-    && Math.max(...times) - Math.min(...times) > (policy.groupMoodGapThresholdMinutes ?? 60) / 60 + 1e-10
-  let gapDue = gap ? Math.max(...times) : undefined
-  if (gapDue !== undefined && (policy.groupMoodGapMaxExtraWaitHours ?? 0) > 0) gapDue = Math.min(gapDue, ordinary + policy.groupMoodGapMaxExtraWaitHours!)
-  const strict = [...actors.flatMap((actor, i) => actor.restInFull ? [times[i]!] : []), ...(gapDue === undefined ? [] : [gapDue])]
-  return strict.length ? Math.max(...strict) : ordinary
 }
 
 /**
@@ -287,9 +285,9 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       cache?.set(key, rates)
       return rates
     }
-    function pointScore(row: ManufacturingCrewColumn, actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, at: number, cache?: WorkProjections): number {
+    function pointScore(row: ManufacturingCrewColumn, actors: Actor[], moods: Record<string, number>, at: number, cache?: WorkProjections): number {
       tick(); result.stats.projections++
-      const moods = Object.fromEntries(actors.map(actor => [actor.id, clamp(initial[actor.id]! - rates[actor.id]! * at, actor.upperLimit)])), target = productionRoomId(row.roomId)
+      const target = productionRoomId(row.roomId)
       tick()
       // Keep every integration midpoint. Continuous curves require the exact
       // elapsed time until the last warmup threshold or cap has been reached.
@@ -301,23 +299,52 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
       cache?.scores.set(key, output.daily.score)
       return output.daily.score
     }
-    function cuts(actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, end: number, temporal: boolean): number[] {
-      const points = [0, end]
-      for (const actor of actors) {
-        tick(); if (rates[actor.id]! > 0) for (const level of MORALE_BOUNDARIES) { const at = (initial[actor.id]! - level) / rates[actor.id]!; if (at > EPS && at < end - EPS) points.push(at) }
-        if (temporal) for (const at of getTemporalSkillBoundaries(actor.id, { operatorRecords: records })) if (at > 0 && at < end) points.push(at)
+    // The opaque continuation contains the Rust clock and unfinished integral.
+    // Resolve static snapshots in request order, charging the same budget even
+    // when the skill or output cache satisfies a request.
+    function runCrew<T extends MainValue | BackupValue>(row: ManufacturingCrewColumn, actors: Actor[], recovery: Record<string, number>, job: CrewJob, phases?: ManufacturingCrewMainProfile['phases']): T {
+      const prepared = actors.map(actor => ({
+        ...actor, recovery: recovery[actor.id],
+        boundaries: job.role === 'main' ? getTemporalSkillBoundaries(actor.id, { operatorRecords: records }) : [],
+      }))
+      const input = { ...job, actors: prepared, window }
+      const projectionCache = job.role === 'main' ? { scores: new Map<string, number>(), lastBoundary: Math.max(0, ...prepared.flatMap(a => a.boundaries)) } : undefined
+      const rateCache = new Map<string, Record<string, number>>()
+      const moods = (sample: number[]): Record<string, number> => Object.fromEntries(actors.map((a, i) => [a.id, sample[i]!]))
+      let state: unknown, rates = job.role === 'backup' ? job.rates : [], scores: number[] = []
+      for (;;) {
+        const batch = runRustValuation<ValuationBatch<T>>({ ...input, state, rates, scores })
+        scores = []
+        for (const action of batch.actions) {
+          switch (action.kind) {
+            case 'tick':
+              for (let i = 0; i < action.count; i++) tick()
+              break
+            case 'rates': {
+              const observed = depletion(row, actors, moods(action.moods), rateCache)
+              rates = actors.map(a => observed[a.id]!)
+              break
+            }
+            case 'verify':
+              for (const sample of action.samples) {
+                const actual = depletion(row, actors, moods(sample), rateCache)
+                requireValue(actors.every((a, i) => sample[i]! <= EPS || Math.abs(actual[a.id]! - action.rates[i]!) < EPS), 'CREW_VARIABLE_DEPLETION', '主段内存在未支持的消耗率变化。')
+              }
+              break
+            case 'scores':
+              for (const [hours, sample] of action.samples) {
+                tick()
+                scores.push(pointScore(row, actors, moods(sample), hours, projectionCache))
+              }
+              break
+          }
+        }
+        if (batch.error) throw new Unsupported(batch.error.code, batch.error.message)
+        phases?.push(...batch.phases)
+        if (batch.result) return batch.result
+        requireValue(batch.state, 'CREW_VALUATION_ERROR', 'Rust 估值缺少后续批次状态。')
+        state = batch.state
       }
-      return [...new Set(points)].sort((a, b) => a - b)
-    }
-    function integrate(row: ManufacturingCrewColumn, actors: Actor[], initial: Record<string, number>, rates: Record<string, number>, start: number, end: number, cache: WorkProjections): number {
-      if (end <= start) return 0
-      const temporal = cache.lastBoundary > 0
-      const points = [start, ...cuts(actors, initial, rates, end, temporal).filter(at => at > start && at < end), end]; let value = 0
-      for (let i = 0; i < points.length - 1; i++) {
-        const a = points[i]!, b = points[i + 1]!, count = temporal ? Math.max(1, Math.ceil((b - a) / window.maxIntegrationStepHours)) : 1
-        for (let k = 0; k < count; k++) { tick(); const left = a + (b - a) * k / count, right = a + (b - a) * (k + 1) / count; value += pointScore(row, actors, initial, rates, (left + right) / 2, cache) * (right - left) }
-      }
-      return value
     }
     function validate(row: ManufacturingCrewColumn): void {
       tick(); const group = groupByOrigin.get(row.groupOrigin)
@@ -371,61 +398,26 @@ export function valueManufacturingCrewColumns(domain: ManufacturingCrewDomain, c
     function mainProfile(row: ManufacturingCrewColumn): ManufacturingCrewMainProfile {
       result.stats.mainEvaluations++
       const { actors, policy, exhaustMargin } = prepareActors(row)
-      const recovery = recoveryRates(row, actors), moods = Object.fromEntries(actors.map(actor => [actor.id, actor.upperLimit])), phases: (WorkPhase | RestPhase)[] = []
-      const end = window.warmupHours + window.sampleHours
-      const rateCache = new Map<string, Record<string, number>>()
-      const projections = { scores: new Map<string, number>(), lastBoundary: Math.max(0, ...actors.flatMap(actor => getTemporalSkillBoundaries(actor.id, { operatorRecords: records }))) }
-      let time = 0, integral = 0, active = 0
-      for (let index = 0; time < end - EPS; index++) {
-        tick(); requireValue(index < maxPhases, 'CREW_PHASE_LIMIT', '有限参考事件数超过上限；没有假定已经收敛。')
-        const initial = { ...moods }, rates = depletion(row, actors, moods, rateCache), mandatory = actors.filter(actor => actor.exhaustRequire), margin = exhaustMargin
-        const due = mandatory.length ? mandatory.map(actor => exhaustDue(moods[actor.id]!, actor.lowerLimit, rates[actor.id]!, margin)) : actors.map(actor => rates[actor.id]! > 0 ? Math.max(0, (moods[actor.id]! - normalThreshold(actor, policy.restingThreshold)) / rates[actor.id]!) : Infinity)
-        const duration = Math.min(Math.min(...due), end - time)
-        for (const at of cuts(actors, initial, rates, duration, false).slice(0, -1)) {
-          const t = Math.min(duration, at + 1e-7), sample = Object.fromEntries(actors.map(actor => [actor.id, clamp(initial[actor.id]! - rates[actor.id]! * t, actor.upperLimit)])), actual = depletion(row, actors, sample, rateCache)
-          requireValue(actors.every(actor => sample[actor.id]! <= EPS || Math.abs(actual[actor.id]! - rates[actor.id]!) < EPS), 'CREW_VARIABLE_DEPLETION', '主段内存在未支持的消耗率变化。')
-        }
-        const lo = Math.max(0, window.warmupHours - time)
-        if (duration > lo) { integral += integrate(row, actors, initial, rates, lo, duration, projections); active += duration - lo }
-        phases.push({ role: 'main', start: time, duration, initial, rates, mandatory: mandatory.map(actor => actor.id), marginMinutes: mandatory.length ? margin : null })
-        for (const actor of actors) moods[actor.id] = clamp(moods[actor.id]! - rates[actor.id]! * duration, actor.upperLimit)
-        time += duration; if (time >= end - EPS) break
-        const rest = Math.min(returnDuration(actors, moods, recovery, policy, row.groupId), end - time)
-        requireValue(Number.isFinite(rest) && rest >= 0 && duration + rest > EPS, 'CREW_STALLED_CYCLE', '孤立工作休息轨迹无法继续。')
-        phases.push({ role: 'backup', start: time, duration: rest })
-        for (const actor of actors) moods[actor.id] = clamp(moods[actor.id]! + recovery[actor.id]! * rest, actor.upperLimit)
-        time += rest
-      }
+      const recovery = recoveryRates(row, actors), phases: ManufacturingCrewMainProfile['phases'] = []
+      const value = runCrew<MainValue>(row, actors, recovery, { role: 'main', groupId: row.groupId, policy, exhaustMargin, maxPhases }, phases)
       // Exact signature interning avoids crypto and fuzzy merging. Keys are local
       // to this result; no persistence or cross-input cache identity is implied.
       const signature = JSON.stringify([row.groupOrigin, row.roomId, window, phases.map(phase => [phase.role, phase.start, phase.duration])])
       let cycleKey = cycleIds.get(signature); if (!cycleKey) { cycleKey = `cycle_${cycleIds.size + 1}`; cycleIds.set(signature, cycleKey) }
       result.stats.exactCycles = cycleIds.size
-      return { cycleKey, u: active / window.sampleHours, score: active ? integral / active : 0, restHours: Math.max(0, ...phases.filter(p => p.role === 'backup').map(p => p.duration)), mainSampleHours: active, actors, phases, recovery }
+      return { cycleKey, ...value, actors, phases, recovery }
     }
     function backupValue(row: ManufacturingCrewColumn, choices: ManufacturingCrewMainProfile[]): ValuedManufacturingCrewColumn {
       result.stats.backupEvaluations++; const ids = cohortIds(row); ensureLow(ids)
       const actors = ids.map(id => lowActors.get(id)!)
       requireValue(actors.every(actor => !actor.workaholic && actor.restingPriority !== 'standby'), 'CREW_UNSUPPORTED_BACKUP', '此有限替班模型不包含永久或待命干员。')
       const initial = Object.fromEntries(actors.map(actor => [actor.id, actor.upperLimit])), rates = depletion(row, actors, initial), recovery = recoveryRates(row, actors)
-      const maximum = Math.max(0, ...choices.flatMap(p => p.phases.filter(phase => phase.role === 'backup').map(phase => phase.duration))), points = cuts(actors, initial, rates, maximum, false)
-      const segments: { start: number; end: number; score: number }[] = []
-      for (let i = 0; i < points.length - 1; i++) { tick(); const start = points[i]!, end = points[i + 1]!; segments.push({ start, end, score: pointScore(row, actors, initial, rates, (start + end) / 2) }) }
-      const cumulative = (at: number) => segments.reduce((sum, segment) => sum + Math.max(0, Math.min(at, segment.end) - segment.start) * segment.score, 0)
-      const compatibleCycleKeys: string[] = [], scoreByCycleKey: Record<string, number> = {}
-      for (const profile of choices) {
-        const moods = { ...initial }; let compatible = true, integral = 0, active = 0
-        for (const phase of profile.phases) {
-          tick()
-          if (phase.role === 'main') { for (const actor of actors) moods[actor.id] = clamp(moods[actor.id]! + recovery[actor.id]! * phase.duration, actor.upperLimit); continue }
-          if (actors.some(actor => moods[actor.id]! < actor.upperLimit - EPS)) { compatible = false; break }
-          for (const actor of actors) { moods[actor.id]! -= rates[actor.id]! * phase.duration; if (moods[actor.id]! < -EPS) compatible = false }
-          if (!compatible) break
-          const lo = Math.max(0, window.warmupHours - phase.start)
-          if (phase.duration > lo) { integral += cumulative(phase.duration) - cumulative(lo); active += phase.duration - lo }
-        }
-        if (compatible) { compatibleCycleKeys.push(profile.cycleKey); scoreByCycleKey[profile.cycleKey] = active ? integral / active : 0 }
-      }
+      const { compatibleCycleKeys, scoreByCycleKey } = runCrew<BackupValue>(row, actors, recovery, {
+        role: 'backup', rates: actors.map(a => rates[a.id]!),
+        choices: choices.map(({ cycleKey, phases }) => ({
+          cycleKey, phases: phases.map(({ role, start, duration }) => ({ role, start, duration })),
+        })),
+      })
       return { ...row, role: 'backup', lower: 0, maximumCoverHours: null, compatibleCycleKeys, scoreByCycleKey }
     }
     function rememberError(row: ManufacturingCrewColumn, error: unknown): void {

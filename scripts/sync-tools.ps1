@@ -23,23 +23,30 @@ Assert-ToolsSyncNoReparse $targetDirectory
 Assert-ToolsSyncNoReparse $ReportDirectory
 if ($PublishDesktop -and $DesktopPublish) { throw 'Use either -PublishDesktop or -DesktopPublish, not both.' }
 
-function Assert-InstallationNotRunning {
-    foreach ($process in @(Get-Process 'R.I.I.C-Calculator', 'ArcIncCalc' -ErrorAction SilentlyContinue)) {
-        $processPath = $null
-        try { $processPath = $process.Path } catch { }
-        if (-not $processPath -or $processPath.StartsWith($targetDirectory + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw "The installed application is running (PID $($process.Id)). Close it normally, then run sync again; this tool does not force-close it."
-        }
-    }
-}
-
 function Invoke-CheckedCommand {
     param([string]$Executable, [string[]]$Arguments)
     & $Executable @Arguments
     if ($LASTEXITCODE -ne 0) { throw "Command failed with exit code $LASTEXITCODE`: $Executable $($Arguments -join ' ')" }
 }
 
-Assert-InstallationNotRunning
+Assert-ToolsSyncStopped $targetDirectory
+# A build preview never runs node, dotnet or cargo. Supply both candidate
+# directories to validate a complete native upgrade and record its hashes.
+if ($ValidateOnly -and (-not $SourceDist -or $PublishDesktop)) {
+    if ($SourceDist) { [void]@(New-ToolsSyncPayload $SourceDist) }
+    if ($DesktopPublish) { [void]@(Get-ToolsSyncNativePayload $DesktopPublish) }
+    [ordered]@{
+        Status = 'build-plan-only'
+        BuildFrontend = -not $SourceDist
+        PublishDesktop = [bool]$PublishDesktop
+        BuildSimulator = [bool]$PublishDesktop
+        TargetDirectory = $targetDirectory
+        ReportDirectory = $ReportDirectory
+        SimulatorPath = Join-Path $targetDirectory 'riic-simulator.exe'
+        Note = 'No builds or installation writes. For full validation supply -SourceDist and a prepared -DesktopPublish directory.'
+    } | ConvertTo-Json
+    return
+}
 [IO.Directory]::CreateDirectory($ReportDirectory) | Out-Null
 Push-Location -LiteralPath $repositoryRoot
 try {
@@ -73,6 +80,7 @@ try {
             '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
             '-p:EnableCompressionInSingleFile=true', '-o', $DesktopPublish
         )
+        Publish-ToolsSyncSimulator -DesktopPublish $DesktopPublish
         Copy-Item -LiteralPath (Join-Path $repositoryRoot 'desktop/README.txt') -Destination (Join-Path $DesktopPublish 'README.txt')
     }
     if ($DesktopPublish) { $DesktopPublish = Get-ToolsSyncAbsolutePath $DesktopPublish }
@@ -87,12 +95,12 @@ try {
     }
     Write-ToolsSyncJson $buildInfoPath $buildInfo
     $payload += [PSCustomObject]@{ Path = 'BUILD-INFO.json'; Source = $buildInfoPath; Size = (Get-Item -LiteralPath $buildInfoPath).Length; Sha256 = (Get-FileHash -LiteralPath $buildInfoPath -Algorithm SHA256).Hash.ToLowerInvariant() }
-    $plan = New-ToolsSyncPlan $payload $targetDirectory $ReportDirectory
+    $plan = New-ToolsSyncPlan $payload $targetDirectory $ReportDirectory -RequireDesktop
     Write-ToolsSyncJson (Join-Path $ReportDirectory 'sync-plan.json') $plan
     if ($ValidateOnly) {
         Write-Host "Validated $($payload.Count) managed files; no installation writes. Plan: $ReportDirectory\sync-plan.json"
     } else {
-        Assert-InstallationNotRunning
+        Assert-ToolsSyncStopped $targetDirectory
         $result = Invoke-ToolsSyncUpdate $plan $SourceCommit $package.version
         Write-Host "Verified $($result.ManagedFileCount) installed files; preserved $($result.PreservedFileCount) pre-existing unmanaged files. Backup/report: $ReportDirectory"
     }

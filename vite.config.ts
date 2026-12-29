@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { defineConfig, configDefaults } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 
@@ -14,6 +15,10 @@ const getBaseUrl = (): string => {
   }
   return '/'
 }
+
+// Shared by dev, production web/desktop builds and Vitest. Compile before
+// Vite resolves the module asset in both the main and nested worker graphs.
+execFileSync(process.execPath, ['scripts/rust-simulation/build-wasm.mjs'], { stdio: 'inherit', windowsHide: true })
 
 export default defineConfig({
   base: getBaseUrl(),

@@ -1,5 +1,7 @@
 //! Segments are immutable views over a shared set of typed columns.
 //! Physical rank, configuration order and morale insertion order differ.
+mod desktop;
+
 use crate::{
     EPS, Frame, Map, Set, Value, World,
     placement::{Ordered, Placement, UNREGISTERED},
@@ -357,7 +359,7 @@ pub(crate) struct Deferrals {
     pending: Vec<usize>,
 }
 impl Deferrals {
-    pub fn observe(&mut self, w: &mut World, from: usize) {
+    pub fn observe(&mut self, w: &World, from: usize) {
         if from < w.events.len() {
             self.pending.retain(|&i| {
                 let episode = &mut self.episodes[i];
@@ -412,7 +414,6 @@ impl Deferrals {
                     .push(json!({"key":key,"operatorIds":ids,"blockedAt":w.time}));
             }
         }
-        w.diagnostics.retain(|d| d["code"] != "group-blocked");
     }
     pub fn finish(self, r: &mut Report) {
         for (msg, key) in self.blocked {

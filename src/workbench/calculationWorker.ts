@@ -1,4 +1,8 @@
-import { runCalculationBridge, type CalculationBridgeOptions } from './calculationBridge'
+import type { CalculationBridgeOptions } from './calculationBridge'
+import { runDesktopCalculation, runSimulationCalculation } from './simulationCalculation'
+import { isDesktopSimulationHost } from './desktopSimulationClient'
+import { ensureRustSimulation } from './rustSimulation'
+import type { ScheduleSimulationProgress } from '../simulator/scheduleSimulation'
 import type { RosterWorkspace } from '../domain/roster'
 import { SegmentTimelineIndex } from '../simulator/segmentTimelineIndex'
 import { WorkerSegmentRecorder } from './workerSegmentRecorder'
@@ -16,7 +20,7 @@ export type CalculationWorkerMessage = RequestTag & (
   | { type: 'error'; error: string }
 )
 
-export type CalculationWorkerRequest = RequestTag & ({ workspace: RosterWorkspace; options: CalculationBridgeOptions } | CalculationResultAcknowledgement)
+export type CalculationWorkerRequest = RequestTag & ({ workspace: RosterWorkspace; options: CalculationBridgeOptions; desktopJob?: string } | CalculationResultAcknowledgement)
 
 const post = (message: CalculationWorkerMessage) => {
   if (message.type === 'result-chunk') {
@@ -53,8 +57,8 @@ self.onmessage = async (event: MessageEvent<CalculationWorkerRequest>) => {
   activeSender = sender
   try {
     send({ type: 'progress', progress: { label: '正在准备排班与干员数据…', fraction: 0 } })
-    const timeline = new SegmentTimelineIndex(recorder)
-    const result = runCalculationBridge(event.data.workspace, event.data.options, p => {
+    const { workspace, options, desktopJob } = event.data
+    const onProgress = (p: ScheduleSimulationProgress) => {
       const warmup = p.phase === 'warmup'
       const done = warmup ? p.elapsedHours : p.elapsedHours - p.warmupHours
       const total = warmup ? p.warmupHours : p.totalHours - p.warmupHours
@@ -63,7 +67,15 @@ self.onmessage = async (event: MessageEvent<CalculationWorkerRequest>) => {
         fraction: Math.min(.99, p.elapsedHours / p.totalHours),
         activity: p.activity,
       } })
-    }, timeline)
+    }
+    let result
+    if (isDesktopSimulationHost()) {
+      if (!desktopJob) throw new Error('桌面仿真缺少任务编号，请重新打开工作台')
+      result = await runDesktopCalculation(desktopJob, workspace, options, onProgress, recorder)
+    } else {
+      await ensureRustSimulation()
+      result = runSimulationCalculation(workspace, options, onProgress, new SegmentTimelineIndex(recorder))
+    }
     send({ type: 'progress', progress: { label: '正在汇总产出报告…', fraction: .99 } })
     const timelineData = result.simulationReport ? buildTimelineData(result.simulationReport, recorder.timeline(result.simulationReport)) : null
     await sender.sendResult({ result, timelineData })

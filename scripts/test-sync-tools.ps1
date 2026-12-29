@@ -85,6 +85,40 @@ Write-Fixture (Join-Path $firstDist 'assets/edited.js') 'original managed editab
 $native = Join-Path $fixtureRoot 'desktop-one'
 Write-Fixture (Join-Path $native 'R.I.I.C-Calculator.exe') 'fixture native wrapper'
 Write-Fixture (Join-Path $native 'README.txt') 'fixture instructions'
+Write-Fixture (Join-Path $native 'riic-simulator.exe') 'fixture simulator v1'
+
+Test-Case 'Only a complete desktop pair at the package root is admitted' {
+    $candidate = Join-Path $fixtureRoot 'partial-native'
+    Write-Fixture (Join-Path $candidate 'R.I.I.C-Calculator.exe') 'wrapper'
+    Write-Fixture (Join-Path $candidate 'runtimes/win-x64/native/riic-simulator.exe') 'wrong path'
+    Assert-Rejects { New-ToolsSyncPayload $firstDist $candidate } 'missing.*riic-simulator\.exe'
+    Write-Fixture (Join-Path $candidate 'riic-simulator.exe') ''
+    Assert-Rejects { New-ToolsSyncPayload $firstDist $candidate } 'missing.*riic-simulator\.exe'
+    Write-Fixture (Join-Path $candidate 'riic-simulator.exe') 'nonempty'
+    Assert-Rejects { New-ToolsSyncPayload $firstDist $candidate } 'Unrecognized native payload'
+    $payload = @(New-ToolsSyncPayload $firstDist $native)
+    $simulator = @($payload | Where-Object Path -eq 'riic-simulator.exe')
+    Assert-Equal $simulator.Count 1 'Missing simulator in managed file list'
+    Assert-Equal $simulator[0].Sha256 (Hash-Fixture (Join-Path $native 'riic-simulator.exe')) 'Wrong simulator hash'
+    $incomplete = @($payload | Where-Object Path -ne 'riic-simulator.exe')
+    Assert-Rejects { New-ToolsSyncPlan $incomplete (Join-Path $fixtureRoot 'partial-target') (Join-Path $fixtureRoot 'report-partial') } 'installed together'
+}
+
+Test-Case 'A running simulator only blocks replacement of its own installation' {
+    $module = Get-Module tools-sync-core
+    $blocked = & $module {
+        param($Directory)
+        $mockPath = Join-Path $Directory 'riic-simulator.exe'
+        function Get-Process {
+            [CmdletBinding()] param([string[]]$Name)
+            if ($Name -contains 'riic-simulator') { [PSCustomObject]@{ Id = 101; Path = $mockPath } }
+        }
+        Assert-ToolsSyncStopped ($Directory + '-other')
+        try { Assert-ToolsSyncStopped $Directory } catch { return $_.Exception.Message -match 'running.*101' }
+        return $false
+    } $native
+    Assert-Equal $blocked $true 'Running simulator was not detected'
+}
 
 Test-Case 'Frontend referenced files and native payload ownership are checked' {
     $broken = Join-Path $fixtureRoot 'broken'
@@ -104,6 +138,83 @@ Write-Fixture (Join-Path $target $rosterName) '{"operators":["real user roster"]
 Write-Fixture (Join-Path $target 'dist/assets/unknown.js') 'unknown user file'
 $original = @(Get-ToolsSyncInventory $target)
 $firstPayload = @(New-ToolsSyncPayload $firstDist $native)
+
+Test-Case 'Legacy upgrade requires a pair, rolls back new files, and preserves unknown files' {
+    $install = Join-Path $fixtureRoot 'legacy-upgrade'
+    Write-Fixture (Join-Path $install 'R.I.I.C-Calculator.exe') 'legacy wrapper'
+    Write-Fixture (Join-Path $install 'dist/index.html') 'legacy frontend'
+    Write-Fixture (Join-Path $install 'riic-simulator-local.exe') 'unmanaged local file'
+    $owned = @(Get-ToolsSyncInventory $install | Where-Object Path -ne 'riic-simulator-local.exe')
+    Write-ToolsSyncJson (Join-Path $install '.riic-install-manifest.json') @{ SchemaVersion = 1; Files = $owned }
+    $before = @(Get-ToolsSyncInventory $install)
+    $front = @(New-ToolsSyncPayload $firstDist)
+    Assert-Rejects { New-ToolsSyncPlan $front $install (Join-Path $fixtureRoot 'report-legacy-front') -RequireDesktop } 'riic-simulator\.exe.*PublishDesktop'
+    $plan = New-ToolsSyncPlan $firstPayload $install (Join-Path $fixtureRoot 'legacy-failed') -RequireDesktop
+    Assert-Rejects { Invoke-ToolsSyncInjectedFailure $plan { param($Root) } } 'Rollback: verified'
+    Assert-Equal (@(Get-ToolsSyncInventory $install) | ConvertTo-Json -Depth 5 -Compress) ($before | ConvertTo-Json -Depth 5 -Compress) 'Rollback did not recover the legacy installation'
+    $plan = New-ToolsSyncPlan $firstPayload $install (Join-Path $fixtureRoot 'legacy-upgraded') -RequireDesktop
+    $result = Invoke-ToolsSyncUpdate $plan
+    Assert-Equal $result.Status 'verified' 'Legacy upgrade failed'
+    Assert-Equal (Hash-Fixture (Join-Path $install 'riic-simulator.exe')) (Hash-Fixture (Join-Path $native 'riic-simulator.exe')) 'Simulator was not installed'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $install 'riic-simulator-local.exe'))) 'unmanaged local file' 'Unknown simulator variant lost'
+    Write-Fixture (Join-Path $install 'riic-simulator.exe') 'locally edited engine'
+    Assert-Rejects { New-ToolsSyncPlan $front $install (Join-Path $fixtureRoot 'report-edited-front') -RequireDesktop } 'unverified riic-simulator'
+    Assert-Rejects { New-ToolsSyncPlan $firstPayload $install (Join-Path $fixtureRoot 'report-edited-full') -RequireDesktop } 'locally modified'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $install 'riic-simulator.exe'))) 'locally edited engine' 'Modified simulator was replaced'
+}
+
+Test-Case 'The simulator must be the locked Cargo build artifact, even on a cache hit' {
+    $repo = Join-Path $fixtureRoot 'cargo-fixture'
+    $moduleFile = Join-Path $repo 'scripts/staging-fixture.psm1'
+    $core = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tools-sync-core.psm1'))
+    # The module copy lives under the temporary repository. It cannot invoke Cargo.
+    $core = $core.Replace('(Get-Command cargo.exe -CommandType Application -ErrorAction Stop).Source', "'Invoke-FixtureCargo'")
+    if ($core.Contains('cargo.exe') -or -not $core.Contains("'Invoke-FixtureCargo'")) { throw 'Cargo was not isolated.' }
+    Write-Fixture $moduleFile $core
+    $module = Import-Module $moduleFile -Scope Local -Prefix Fixture -PassThru -DisableNameChecking
+    $published = Join-Path $repo 'desktop'
+    $source = Join-Path $repo 'rust/simulator/target/release/riic-simulator.exe'
+    $destination = Join-Path $published 'riic-simulator.exe'
+    Write-Fixture (Join-Path $published 'R.I.I.C-Calculator.exe') 'fixture desktop'
+    Write-Fixture $source 'simulated Cargo cache hit'
+    $stage = {
+        param($Publish, $ReportedPath)
+        function Invoke-FixtureCargo {
+            if ('build' -notin $args -or '--locked' -notin $args -or '--release' -notin $args -or '--manifest-path' -notin $args) { throw 'Expected a locked Release build.' }
+            Set-Variable -Name LASTEXITCODE -Scope 1 -Value 0
+            @{ reason='compiler-artifact'; target=@{name='riic-simulator'}; executable=$ReportedPath; fresh=$true } | ConvertTo-Json -Compress
+            '{"reason":"build-finished","success":true}'
+        }
+        Publish-ToolsSyncSimulator -DesktopPublish $Publish
+    }
+    try {
+        Assert-Rejects { & $module $stage $published (Join-Path $repo 'stale.exe') } 'Cargo did not produce'
+        Assert-Equal (Test-Path -LiteralPath $destination) $false 'Stale cached simulator was staged'
+        & $module $stage $published $source
+        Assert-Equal (Hash-Fixture $destination) (Hash-Fixture $source) 'Reported simulator hash was not preserved'
+    } finally { Remove-Module -ModuleInfo $module -Force }
+}
+
+Test-Case 'Build previews use neither build tools nor installation writes' {
+    # Test a copy so the installation guard only inspects this disposable directory.
+    $previewRoot = Join-Path $fixtureRoot 'preview'
+    $previewScript = Join-Path $previewRoot 'scripts/sync-tools.ps1'
+    $dummyTarget = Join-Path $previewRoot 'install'
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'sync-tools.ps1'))
+    $source = $source.Replace('D:\Tools\R.I.I.C-Calculator', $dummyTarget.Replace("'", "''"))
+    if (-not $source.Contains($dummyTarget.Replace("'", "''")) -or $source.Contains('D:\Tools\')) { throw 'Preview target was not isolated.' }
+    # Keep the module already imported by this test harness.
+    $source = $source.Replace('Import-Module (Join-Path $PSScriptRoot ''tools-sync-core.psm1'') -Force -DisableNameChecking', '')
+    Write-Fixture $previewScript $source
+    $preview = (& $previewScript -ValidateOnly -PublishDesktop | Out-String) | ConvertFrom-Json
+    Assert-Equal $preview.Status 'build-plan-only' 'Preview ran a build'
+    Assert-Equal $preview.BuildSimulator $true 'Missing Rust build in preview'
+    Assert-Equal (Test-Path -LiteralPath $preview.ReportDirectory) $false 'Build preview wrote a staging directory'
+    Assert-Equal (Test-Path -LiteralPath $dummyTarget) $false 'Build preview wrote the installation'
+    $missing = Join-Path $previewRoot 'missing-simulator'
+    Write-Fixture (Join-Path $missing 'R.I.I.C-Calculator.exe') 'legacy wrapper'
+    Assert-Rejects { & $previewScript -ValidateOnly -DesktopPublish $missing } 'missing.*riic-simulator\.exe'
+}
 
 Test-Case 'Junctions cannot redirect source, target or backup file operations' {
     $junction = Assert-ToolsSyncWithinRoot (Join-Path $fixtureRoot 'linked-source') $fixtureRoot
@@ -139,7 +250,7 @@ Test-Case 'Only unchanged owned old frontend assets are removed on a later updat
     Write-Fixture (Join-Path $nextDist 'index.html') '<html><script src="/assets/new.js"></script></html>'
     Write-Fixture (Join-Path $nextDist 'assets/new.js') 'new managed asset'
     $script:secondPayload = @(New-ToolsSyncPayload $nextDist)
-    $plan = New-ToolsSyncPlan $secondPayload $target (Join-Path $fixtureRoot 'report-two')
+    $plan = New-ToolsSyncPlan $secondPayload $target (Join-Path $fixtureRoot 'report-two') -RequireDesktop
     Assert-Equal ($plan.Obsolete -join ',') 'dist/assets/old.js' 'Wrong obsolete assets'
     Assert-Equal ($plan.ModifiedObsolete -join ',') 'dist/assets/edited.js' 'Edited owned asset must be preserved'
     $exeHash = Hash-Fixture (Join-Path $target 'R.I.I.C-Calculator.exe')
@@ -148,6 +259,9 @@ Test-Case 'Only unchanged owned old frontend assets are removed on a later updat
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'dist/assets/edited.js'))) 'user edited this previously managed asset' 'Edited file changed'
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'dist/assets/unknown.js'))) 'unknown user file' 'Unknown file changed'
     Assert-Equal (Hash-Fixture (Join-Path $target 'R.I.I.C-Calculator.exe')) $exeHash 'Frontend update altered executable'
+    $simulator = @($result.ManagedFiles | Where-Object Path -eq 'riic-simulator.exe')
+    Assert-Equal $simulator.Count 1 'Frontend-only update forgot simulator ownership'
+    Assert-Equal $simulator[0].Sha256 (Hash-Fixture (Join-Path $native 'riic-simulator.exe')) 'Frontend-only update changed simulator'
     Assert-Equal $result.Status 'verified' 'Second install did not verify'
 }
 

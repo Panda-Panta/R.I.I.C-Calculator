@@ -17,6 +17,8 @@ if (values.help) {
   console.log(`node scripts/benchmark-simulation.mjs [--input <Mower.json>] [--source-root <tree>]
       [--hours 72] [--warmup 24] [--report]
 Default input is validation/mower-output-2026-09-27/roster.json.
+The selected source tree supplies its Rust WASM build or its historical TypeScript simulator.
+For a Rust tree, first run node scripts/rust-simulation/build-wasm.mjs in that tree.
 Both modes use seed 42, hourly warmup curves, a quarter-hour step cap and no drones.
 --report uses the worker's snapshot recorder when available, builds the timeline and
 checks a local structured-clone round trip. reportReadyMs ends at receipt and
@@ -34,6 +36,13 @@ const sha256 = data => createHash('sha256').update(data).digest('hex')
 const require = createRequire(import.meta.url)
 const { build } = require(require.resolve('esbuild', { paths: [require.resolve('vite')] }))
 const modules = ['compat/mowerJson', 'calculationBridge', 'calculationResultTransport', 'timeline/timelineModel']
+// Load the selected tree's binary explicitly. The normal Node loader resolves
+// from cwd, which may point at a different source revision during comparisons.
+const rust = existsSync(join(sourceRoot, 'src/workbench/rustSimulation.ts'))
+const wasmPath = join(sourceRoot, 'rust/simulator/target/wasm32-unknown-unknown/release/riic_simulator.wasm')
+if (rust && !existsSync(wasmPath)) throw new Error(`Missing ${wasmPath}. Run node scripts/rust-simulation/build-wasm.mjs in the selected source tree.`)
+const wasm = rust ? readFileSync(wasmPath) : undefined
+if (rust) modules.push('rustSimulation')
 // --source-root also accepts revisions predating the timeline index.
 if (values.report && existsSync(join(sourceRoot, 'src/simulator/segmentTimelineIndex.ts'))) modules.push('../simulator/segmentTimelineIndex')
 if (values.report && existsSync(join(sourceRoot, 'src/workbench/workerSegmentRecorder.ts'))) modules.push('workerSegmentRecorder')
@@ -47,6 +56,7 @@ let engine
 try {
   writeFileSync(bundle, outputFiles[0].contents)
   engine = await import(pathToFileURL(bundle).href)
+  if (wasm) engine.initRustSimulation(wasm)
 } finally {
   unlinkSync(bundle)
   rmdirSync(folder)
@@ -98,7 +108,8 @@ const rows = createHash('sha256')
 for (const row of report.segments) rows.update(JSON.stringify(row)).update('\n')
 const segmentHash = rows.digest('hex')
 console.log(JSON.stringify({
-  node: process.version, bundle: sha256(outputFiles[0].contents), input: sha256(input), simulationOptions,
+  node: process.version, sourceRoot, backend: rust ? 'rust-wasm' : 'typescript', wasmSha256: wasm ? sha256(wasm) : null,
+  bundle: sha256(outputFiles[0].contents), input: sha256(input), simulationOptions,
   observedHours: report.observedHours, events: report.events.length, segments: report.segments.length, timelineSegments: points?.length ?? timelineReport.segments.length, chunks,
   simulationMs: simulated - start, timelineMs: charted - simulated, localTransportMs: end - charted,
   ...(values.report && { reportReadyMs: ready - start, firstReadMs: end - ready }),
