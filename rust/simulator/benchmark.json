@@ -1088,5 +1088,101 @@
         ]
       ]
     }
+  },
+  "rosterOptimization": {
+    "before": "bf6f1e8768a64609543354b322bf5470a1a8460e",
+    "after": "45e557560e7ac8585a2e88c1da9f5b0e297df877",
+    "binarySHA256": "af77dab6b3ed147640a2e2ab75b3aed3cb30646b6a2894f539441c068990cd02",
+    "localRustSources": "abcc406adda6ff8be34003c3394457cd6b10aff5f0a3f36fa428e14e6ba2eb53",
+    "method": "Independent release servers, two warmup runs including first, seven timed runs, alternating order, same worker input. Milliseconds inside simulate, excluding JSON import and export.",
+    "tests": {
+      "unit": 362,
+      "integration": 5,
+      "fixed": 9,
+      "spec": 301,
+      "additionalBackup": 70
+    },
+    "cases": {
+      "30d-timeline": {
+        "inputSHA256": "650443642997e9ed5930b65870deebebb789630cb54a8cb921743a849fe6166e",
+        "reportSHA256": "b681ef89b9a6dfb695ce714fa187622f4600bd20d21bd05ed81049bac55c8b49",
+        "counts": {
+          "events": 2622,
+          "segments": 49640,
+          "productionEvents": 10218,
+          "operators": 75,
+          "rooms": 9
+        },
+        "before": {
+          "firstMs": 709.782,
+          "warmup2Ms": 710.651,
+          "samplesMs": [
+            692.33,
+            737.307,
+            718.086,
+            686.696,
+            673.161,
+            651.518,
+            655.123
+          ],
+          "medianMs": 686.696
+        },
+        "after": {
+          "firstMs": 637.705,
+          "warmup2Ms": 626.171,
+          "samplesMs": [
+            616.401,
+            635.242,
+            635.585,
+            613.588,
+            593.567,
+            581.83,
+            580.289
+          ],
+          "medianMs": 613.588
+        },
+        "latencyReductionPct": 10.65
+      },
+      "30d-summary": {
+        "inputSHA256": "50250f50cd9ccdaa07e0a813fe5419930e04abe83505d36db77dc73868a556f6",
+        "reportSHA256": "7ae9aad21dd153a91cc57596eebd4440747f57c2022207c9375f8ab6687485dc",
+        "counts": {
+          "events": 2622,
+          "segments": 0,
+          "productionEvents": 10218,
+          "operators": 75,
+          "rooms": 9
+        },
+        "before": {
+          "firstMs": 612.355,
+          "warmup2Ms": 608.474,
+          "samplesMs": [
+            587.966,
+            576.606,
+            592.815,
+            589.665,
+            665.032,
+            650.487,
+            615.1
+          ],
+          "medianMs": 592.815
+        },
+        "after": {
+          "firstMs": 571.647,
+          "warmup2Ms": 548.966,
+          "samplesMs": [
+            547.116,
+            531.997,
+            537.219,
+            536.802,
+            540.257,
+            586.825,
+            570.923
+          ],
+          "medianMs": 540.257
+        },
+        "latencyReductionPct": 8.87
+      }
+    }
   }
 }
