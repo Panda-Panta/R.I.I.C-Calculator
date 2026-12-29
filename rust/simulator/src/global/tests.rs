@@ -416,3 +416,152 @@ fn public_recovery_observes_edits_even_when_revisions_are_set() {
     frame.global.present_operators = ids(&["桑葚", "褐果"]);
     assert_eq!(present_wandering(&frame, false), 2);
 }
+
+#[test]
+fn compiled_providers_match_fresh_snapshots_through_work_and_bed_changes() {
+    let mut f = Frame {
+        revision: 1,
+        morale_layout_revision: 1,
+        control: ids(&["令", "夕", "重岳", "森蚺"]),
+        rooms: vec![
+            room("M1", "manufacture", &["迷迭香"]),
+            room("M2", "manufacture", &[]),
+            room("T1", "trading", &["绮良", "鸿雪", "黑键"]),
+            room("T2", "trading", &["乌有"]),
+            room("P1", "power", &["承曦格雷伊"]),
+            room("P2", "power", &["Lancet-2"]),
+        ],
+        dorms: vec![room("D1", "dormitory", &[]), room("D2", "dormitory", &[])],
+        resources: json!({"extraWorkplaceOperatorIds":ids(&["杜林"])}),
+        ..Default::default()
+    };
+    f.dorms[1].level = 5;
+    f.active.extend(f.control.clone());
+    for room in &f.rooms {
+        f.active.extend(room.operator_ids.clone());
+    }
+    f.levels.insert("recycle".into(), 1);
+    f.levels.insert("office".into(), 3);
+    f.facilities.insert("recycle".into(), ids(&["年"]));
+    f.active.insert(id("年").to_owned());
+    let normal = f.catalog.clone();
+    let early: Arc<Catalog> = Catalog::new(&json!({"operatorInventory":[
+        {"operator":"令","elitePhase":0,"level":1},
+        {"operator":"爱丽丝","elitePhase":0,"level":1},
+        {"operator":"鸿雪","elitePhase":0,"level":1},
+        {"operator":"绮良","elitePhase":0,"level":1},
+        {"operator":"森蚺","elitePhase":0,"level":1}
+    ]}))
+    .into();
+    let compare = |f: &Frame, g: &Global| {
+        let fresh = build(f);
+        assert_eq!(
+            serde_json::to_value(g).unwrap(),
+            serde_json::to_value(&fresh).unwrap(),
+            "revision {}",
+            f.revision
+        );
+        assert_eq!(g.worldly_fireworks, derive_worldly_fireworks(f, &f.active));
+        let active_here = |name: &str, kind: &str| {
+            includes(&g.assigned_operators, id(name))
+                && f.rooms
+                    .iter()
+                    .any(|r| r.kind == kind && includes(&r.operator_ids, id(name)))
+        };
+        assert_eq!(
+            g.thought_chain.derived,
+            if active_here("迷迭香", "manufacture") {
+                g.perception_information.derived
+            } else {
+                0.
+            }
+        );
+        let from_durins = if active_here("鸿雪", "trading")
+            && f.has(id("鸿雪"), "trade_ord_line_durin[010]")
+        {
+            g.present_operators
+                .iter()
+                .filter(|id| f.op(id).unwrap().tag("durin"))
+                .count()
+                .min(4) as f64
+        } else {
+            0.
+        };
+        assert_eq!(g.durin_gold_production_lines, from_durins);
+    };
+    let mut g = Global::default();
+    let beds = [
+        ids(&["爱丽丝", "塑心", "褐果"]),
+        ids(&["爱丽丝", "塑心", "煌"]),
+        ids(&["爱丽丝", "塑心", "unknown"]),
+        ids(&["塑心", "塑心", "迷迭香", "令"]),
+        ids(&["车尔尼", "森西"]),
+        ids(&["杜林", "年", "爱丽丝"]),
+        ids(&["桃金娘"]),
+        Vec::new(),
+    ];
+    for i in 0..32 {
+        f.catalog = if i % 7 < 3 {
+            early.clone()
+        } else {
+            normal.clone()
+        };
+        if i % 9 == 0 {
+            f.morale_layout_revision += 1;
+        }
+        f.morale
+            .insert(LING.into(), if i & 1 == 0 { 12. } else { 12.001 });
+        f.morale
+            .insert(DUSK.into(), if i & 2 == 0 { 12. } else { 12.001 });
+        f.rooms[0].product = if i & 4 == 0 { "gold" } else { "exp" }.into();
+        f.rooms[0].operator_ids = if i & 8 == 0 {
+            ids(&["迷迭香"])
+        } else {
+            ids(&["黑键"])
+        };
+        f.rooms[2].operator_ids = if i & 8 == 0 {
+            ids(&["绮良", "鸿雪", "黑键"])
+        } else {
+            ids(&["绮良", "鸿雪", "迷迭香"])
+        };
+        f.facilities
+            .insert("office".into(), ids(&[["深律", "絮雨", "桑葚"][i % 3]]));
+        let training = if i & 1 == 0 {
+            ids(&["煌"])
+        } else {
+            Vec::new()
+        };
+        f.resources["trainingOperatorIds"] = json!(&training);
+        f.facilities.insert("training".into(), training);
+        for (name, bit) in [
+            ("迷迭香", 1),
+            ("令", 2),
+            ("鸿雪", 4),
+            ("绮良", 8),
+            ("Lancet-2", 16),
+        ] {
+            if i & bit == 0 {
+                f.active.insert(id(name).to_owned());
+                f.zero.shift_remove(id(name));
+            } else {
+                f.active.shift_remove(id(name));
+                f.zero.insert(id(name).to_owned());
+            }
+        }
+        f.revision += 1;
+        g = rebuild_host(&f, g);
+        compare(&f, &g);
+        for (j, residents) in beds.iter().enumerate() {
+            f.dorms[0].operator_ids.clone_from(residents);
+            f.dorms[1].operator_ids = if (i + j) % 3 == 0 {
+                ids(&["车尔尼", "森西"])
+            } else {
+                Vec::new()
+            };
+            f.dormitory_occupant_count = f.dorms.iter().map(|d| d.operator_ids.len() as i32).sum();
+            f.revision += 1;
+            g = rebuild_dorms(&f, g);
+            compare(&f, &g);
+        }
+    }
+}

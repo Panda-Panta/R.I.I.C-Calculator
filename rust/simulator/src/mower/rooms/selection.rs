@@ -1,6 +1,6 @@
 //! Selection before and after the exact-match check. Based on Mower alpha
 //! ab0a4e5bec23f6f8d7c37b0648f05dda28f31866 (MIT, Copyright 2021 Nano).
-use super::{FIA, concrete, read::ensure_morale};
+use super::{FIA, concrete, physical::write_name, read::ensure_morale};
 use crate::{
     Host, Map, Plan, Set, Value, World, catalog,
     mower::{
@@ -129,7 +129,7 @@ pub(super) fn prepare(
             continue;
         };
         let dynamic = dynamic(data, room, i, &op.name, &transitions);
-        let limited = dynamic && op.rest_mood_limit && data.rest_mood_complete(&op.name);
+        let limited = dynamic && data.rest_mood_complete_for_op(op);
         let excluded = data.alpha && !preserve && dynamic && alpha_dorm_excluded(data, &op.name);
         let full = !data.alpha
             && !preserve
@@ -245,16 +245,20 @@ fn forbidden<'a>(
     excluded
 }
 
-fn registered_candidates(data: &Data, excluded: &FxHashSet<&str>, candidates: &mut Vec<usize>) {
+fn registered_candidates(
+    data: &Data,
+    mut excluded: impl FnMut(usize, &str) -> bool,
+    candidates: &mut Vec<usize>,
+) {
     data.current_residents_into("", candidates);
     let mut low_ordinary = false;
     candidates.retain(|&id| {
         let op = &data.operators[id];
         if op.workaholic
-            || excluded.contains(op.name.as_str())
+            || excluded(id, op.name.as_str())
             || data.is_free_blacklisted(&op.name)
             || op.is_high() && !data.is_standby(&op.name)
-            || data.rest_mood_complete(&op.name)
+            || data.rest_mood_complete_for_op(op)
         {
             return false;
         }
@@ -295,55 +299,111 @@ impl Card {
     }
 }
 
+/// The account list and configuration blacklist are constant while the
+/// worker keeps the same effective plan. Late registrations append to one
+/// or both ordinal tables and invalidate the mapping, never the mood values.
+#[derive(Default)]
+struct Sources {
+    stamp: Option<(u64, usize, usize)>,
+    morale: Vec<Option<usize>>,
+    blocked: Vec<bool>,
+    idle: Vec<(usize, Option<usize>)>,
+    idle_morale: Vec<usize>,
+}
+impl Sources {
+    fn refresh(&mut self, w: &World, data: &Data, managed: bool) {
+        let stamp = (w.config_revision, data.operators.len(), w.morale.len());
+        if managed && self.stamp == Some(stamp) {
+            return;
+        }
+        self.stamp = managed.then_some(stamp);
+        let blacklist = w.config["freeBlacklist"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        self.morale.clear();
+        self.blocked.clear();
+        for name in data.operators.keys() {
+            self.morale.push(w.morale.get_index_of(name));
+            self.blocked.push(blacklist.iter().any(|n| n == name));
+        }
+        self.idle.clear();
+        self.idle_morale.clear();
+        for (id, value) in idle_names(w).iter().enumerate() {
+            let Some(name) = value.as_str() else { continue };
+            if data.operators.contains_key(name) {
+                continue;
+            }
+            let morale = w.morale.get_index_of(name);
+            if let Some(index) = morale {
+                self.idle_morale.push(index);
+            }
+            if !blacklist.iter().any(|n| n == name) && catalog::all().contains_key(name) {
+                self.idle.push((id, morale));
+            }
+        }
+    }
+}
+
 /// Account order breaks physical mood ties, with registered cards first.
 /// Reuse the vectors but always re-read eligibility and physical morale.
 #[derive(Default)]
 struct Pool {
+    sources: Sources,
+    managed: bool,
+    blocked: Vec<bool>,
     registered: Vec<usize>,
     ready: Vec<(Card, f64)>,
     above: Vec<Card>,
     excluded_idle: Vec<String>,
+    excluded_count: usize,
     idle: usize,
 }
 
 impl Pool {
     fn prepare(&mut self, w: &World, data: &Data, task: &Task, names: &[String]) {
-        let excluded = forbidden(w, data, names, task);
-        registered_candidates(data, &excluded, &mut self.registered);
+        self.sources.refresh(w, data, self.managed);
+        self.blocked.clone_from(&self.sources.blocked);
+        self.excluded_count = 0;
+        // Mark the active plans in ordinal space. An unregistered account
+        // card can enter the roster during a pick, so retain those exclusions.
+        for n in names
+            .iter()
+            .chain(task.plan.values().flatten())
+            .chain(data.current_operator("train", 0).map(|op| &op.name))
+        {
+            if let Some(id) = data.operators.get_index_of(n) {
+                self.blocked[id] = true;
+            } else if !self.sources.idle.is_empty() && concrete(n) {
+                write_name(&mut self.excluded_idle, self.excluded_count, n);
+                self.excluded_count += 1;
+            }
+        }
+        registered_candidates(data, |id, _| self.blocked[id], &mut self.registered);
         self.ready.clear();
         self.above.clear();
-        self.excluded_idle.clear();
         self.idle = 0;
-        self.ready.extend(
-            self.registered
-                .iter()
-                .map(|&id| (Card::Registered(id), mood(w, &data.operators[id].name))),
-        );
-        let idle = idle_names(w);
-        if !idle.is_empty()
-            && w.morale.iter().any(|(name, &mood)| {
-                mood != 24. && !data.operators.contains_key(name) && idle.iter().any(|n| n == name)
-            })
+        self.ready.extend(self.registered.iter().map(|&id| {
+            let mood = self.sources.morale[id].map_or(24., |index| w.morale[index]);
+            (Card::Registered(id), mood)
+        }));
+        if self
+            .sources
+            .idle_morale
+            .iter()
+            .any(|&index| w.morale[index] != 24.)
         {
-            for (id, n) in idle.iter().enumerate() {
-                let Some(name) = n.as_str() else { continue };
-                if !data.operators.contains_key(name)
-                    && !excluded.contains(name)
-                    && catalog::all().contains_key(name)
+            for &(id, morale) in &self.sources.idle {
+                let card = Card::Idle(id);
+                let name = card.name(w, data);
+                if !self.excluded_idle[..self.excluded_count]
+                    .iter()
+                    .any(|n| n == name)
                 {
-                    self.ready.push((Card::Idle(id), mood(w, name)));
+                    self.ready
+                        .push((card, morale.map_or(24., |index| w.morale[index])));
                 }
             }
-            self.idle = idle.len();
-        } else if !idle.is_empty() {
-            // A later pick may register an idle. Preserve the exclusions
-            // from the initial row without copying registered operator names.
-            self.excluded_idle.extend(
-                excluded
-                    .into_iter()
-                    .filter(|n| concrete(n) && !data.operators.contains_key(*n))
-                    .map(str::to_owned),
-            );
+            self.idle = self.sources.idle.len();
         }
         self.ready.sort_by(|a, b| cmp(a.1, b.1));
         let split = self.ready.partition_point(|item| item.1 <= 24.);
@@ -380,16 +440,14 @@ impl Pool {
         {
             return Ok(self.ready.remove(i).0.name(w, data));
         }
-        let idle = idle_names(w);
-        while self.idle < idle.len() {
-            let id = self.idle;
+        while self.idle < self.sources.idle.len() {
+            let id = self.sources.idle[self.idle].0;
             self.idle += 1;
-            let Some(name) = idle[id].as_str() else {
-                continue;
-            };
+            let name = Card::Idle(id).name(w, data);
             if data.operators.contains_key(name)
-                || self.excluded_idle.iter().any(|n| n == name)
-                || !catalog::all().contains_key(name)
+                || self.excluded_idle[..self.excluded_count]
+                    .iter()
+                    .any(|n| n == name)
             {
                 continue;
             }
@@ -432,7 +490,8 @@ pub(super) fn resolve_workshop(
         }
         let workers = ordinary.get_or_insert_with(|| {
             let mut registered = Vec::new();
-            registered_candidates(data, &forbidden(w, data, names, task), &mut registered);
+            let excluded = forbidden(w, data, names, task);
+            registered_candidates(data, |_, name| excluded.contains(name), &mut registered);
             let mut pool: Vec<_> = registered
                 .iter()
                 .map(|&id| data.operators[id].name.clone())
@@ -490,9 +549,9 @@ impl PeerSnapshot {
             registered_dorm_peer_indices(data, &mut self.ids);
             self.ready = true;
         }
-        let known = data.operators.contains_key(name);
+        let known = data.operators.get_index_of(name);
         ensure_morale(w, host, name);
-        if !known {
+        if known.is_none() {
             data.sync_operator_registration(Op {
                 alpha: true,
                 name: name.to_owned(),
@@ -501,7 +560,12 @@ impl PeerSnapshot {
             });
             w.recovery_order.sync_op(data, name);
         }
-        let mut times = std::mem::take(&mut data.operators[name].dorm_mood_peers);
+        let registration = known.unwrap_or_else(|| {
+            data.operators
+                .get_index_of(name)
+                .expect("registered idle card")
+        });
+        let mut times = std::mem::take(&mut data.operators[registration].dorm_mood_peers);
         times.clear();
         times.reserve(self.ids.len());
         for &id in &self.ids {
@@ -514,7 +578,7 @@ impl PeerSnapshot {
                 times.insert(label, peer.time_stamp_micros);
             }
         }
-        let op = &mut data.operators[name];
+        let op = &mut data.operators[registration];
         room.clone_into(&mut op.dorm_mood_fallback);
         op.dorm_mood_peers = times;
         task.details
@@ -522,7 +586,7 @@ impl PeerSnapshot {
             .entry(room.to_owned())
             .or_default()
             .push(name.to_owned());
-        if !known {
+        if known.is_none() {
             self.ready = false;
         }
     }
@@ -535,6 +599,9 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    pub(super) fn set_managed(&mut self, managed: bool) {
+        self.pool.managed = managed;
+    }
     pub(super) fn peer_labels(&mut self) -> &mut Vec<String> {
         &mut self.peers.labels
     }

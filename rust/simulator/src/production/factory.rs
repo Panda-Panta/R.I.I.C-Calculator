@@ -1,5 +1,8 @@
 //! One paid unit at a time, including partial progress across roster changes.
-use super::ledger::{Details, Ledger};
+use super::{
+    clock::FactoryClock,
+    ledger::{Details, Ledger},
+};
 use crate::{EPS, Map, World};
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -78,9 +81,7 @@ pub(super) struct Factory {
     pub id: String,
     pub formula: Formula,
     pub pending_switch: Option<PendingSwitch>,
-    pub pct: f64,
     pub paid: bool,
-    pub remaining: f64,
     pub pending: i32,
     pub counts: Map<i32>,
     pub opening: Map<i32>,
@@ -98,9 +99,7 @@ impl Factory {
             id: id.into(),
             formula,
             pending_switch: None,
-            pct: 0.0,
             paid: false,
-            remaining: formula.duration(),
             pending: 0,
             counts: Map::default(),
             opening: Map::default(),
@@ -150,8 +149,8 @@ impl Factory {
         }
         self.blocked = self.capacity - self.stored + EPS < self.formula.weight();
         if !self.blocked {
+            // A new clock already holds one full unit after creation, completion or a switch.
             self.paid = true;
-            self.remaining = self.formula.duration();
         }
     }
 
@@ -164,17 +163,17 @@ impl Factory {
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, clock: &mut FactoryClock) {
         self.stored += self.formula.weight();
         self.pending += 1;
         self.completed += 1;
-        self.remaining = self.formula.duration();
+        clock.remaining = self.formula.duration();
         self.paid = false;
         self.blocked = false;
         self.count(1);
     }
 
-    pub fn advance(&mut self, hours: f64, percent: f64) -> Result<()> {
+    pub fn advance(&mut self, clock: &mut FactoryClock, hours: f64, percent: f64) -> Result<()> {
         if self.blocked {
             self.blocked_hours += hours;
         } else if !self.paid {
@@ -183,9 +182,9 @@ impl Factory {
             // Manufacture uses percent after the multiplication, unlike trade.
             let work = hours * 60.0 * percent / 100.0;
             ensure!(work.is_finite() && work >= 0.0, "Invalid baseMinutes");
-            self.remaining -= work;
-            if self.remaining <= EPS {
-                self.finish();
+            clock.remaining -= work;
+            if clock.remaining <= EPS {
+                self.finish(clock);
             }
         }
         Ok(())
@@ -193,13 +192,13 @@ impl Factory {
 
     // Return consumed and unused work separately. A new unit needs its own
     // storage check and payment even during a single drone action.
-    pub fn extra_work(&mut self, work: f64) -> (f64, f64) {
+    pub fn extra_work(&mut self, clock: &mut FactoryClock, work: f64) -> (f64, f64) {
         let mut used = 0.0;
         if self.running() {
-            used = work.min(self.remaining);
-            self.remaining -= used;
-            if self.remaining <= EPS {
-                self.finish();
+            used = work.min(clock.remaining);
+            clock.remaining -= used;
+            if clock.remaining <= EPS {
+                self.finish(clock);
                 return (used, work - used);
             }
         }
@@ -207,7 +206,7 @@ impl Factory {
         (used, work - used)
     }
 
-    pub fn max_drone_work(&self) -> f64 {
+    pub fn max_drone_work(&self, clock: &FactoryClock) -> f64 {
         if !self.running() {
             return 0.0;
         }
@@ -221,7 +220,7 @@ impl Factory {
         if batches == 0.0 {
             0.0
         } else {
-            self.remaining + (batches - 1.0) * self.formula.duration()
+            clock.remaining + (batches - 1.0) * self.formula.duration()
         }
     }
 
@@ -245,7 +244,14 @@ impl Factory {
         self.blocked = false;
     }
 
-    pub fn switch(&mut self, w: &mut World, ledger: &mut Ledger, target: Formula, direct: bool) {
+    pub fn switch(
+        &mut self,
+        clock: &mut FactoryClock,
+        w: &mut World,
+        ledger: &mut Ledger,
+        target: Formula,
+        direct: bool,
+    ) {
         let old = self.formula;
         if direct && self.paid {
             ledger.record(
@@ -253,7 +259,7 @@ impl Factory {
                 "product-switch-cancelled-work",
                 &self.id,
                 Details::Switch {
-                    amount: Some(old.duration() - self.remaining),
+                    amount: Some(old.duration() - clock.remaining),
                     from_product: old.id(),
                     to_product: target.id(),
                 },
@@ -261,7 +267,7 @@ impl Factory {
         }
         self.collect(w, ledger);
         self.formula = target;
-        self.remaining = target.duration();
+        clock.remaining = target.duration();
         self.paid = false;
         self.blocked = false;
         self.pending_switch = None;
@@ -277,7 +283,7 @@ impl Factory {
         );
     }
 
-    pub fn report(mut self) -> Report {
+    pub fn report(mut self, clock: FactoryClock) -> Report {
         for (key, count) in &mut self.counts {
             *count -= self.opening.get(key).copied().unwrap_or_default();
         }
@@ -288,7 +294,7 @@ impl Factory {
             sample_completed_items: self.counts.values().sum(),
             sample_completed_by_product: self.counts,
             pending_items: self.pending,
-            remaining_base_minutes: self.remaining,
+            remaining_base_minutes: clock.remaining,
             blocked_hours: self.blocked_hours,
             blocked_material_hours: self.unfunded_hours,
         }

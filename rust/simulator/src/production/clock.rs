@@ -5,6 +5,28 @@ use super::{Production, drones::Drones};
 use crate::{EPS, Evaluation, Frame, Map, World, stats};
 use anyhow::Result;
 
+/// Timers are the sole owners of remaining work, including during receipts,
+/// switches and drone actions. A trade factor is divided before use, whereas
+/// manufacturing has to divide the product to preserve rounding.
+#[derive(Clone, Copy)]
+pub(super) struct FactoryClock {
+    pub remaining: f64,
+    pub pct: f64,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct TradeClock {
+    pub remaining: f64,
+    pub factor: f64,
+}
+
+impl TradeClock {
+    pub fn extra_work(&mut self, work: f64) {
+        let remaining = self.remaining.max(0.0);
+        self.remaining = remaining - remaining.min(work);
+    }
+}
+
 /// Only a stable native frame can keep indexed rates. A branch with dynamic
 /// product selection always revalidates its targets during settlement.
 #[derive(Default, Clone, Copy)]
@@ -25,15 +47,14 @@ impl CachedFrame {
         self.revision != 0 && frame.revision == self.revision
     }
 
-    pub fn settled(&mut self, mutation: u64) {
-        self.minimum = 0.0;
-        self.mutation = mutation;
-        self.needs_settlement = false;
-    }
-
-    fn before_any_completion(&self, dt: f64) -> bool {
-        let minutes = dt * 60.0;
-        minutes * self.max_pct / 100.0 < self.minimum && minutes * self.max_factor < self.minimum
+    // Only populated for finite, nonnegative rates and all clocks running.
+    // Each maximum uses the same operations as that group of clocks. Since
+    // rounded multiplication, division by 100 and subtraction are monotone,
+    // this stays <= every actual residual, including across repeated steps.
+    // It can reject a shortcut, but is never used as a deadline.
+    #[inline]
+    fn lower_bound(&self, minutes: f64) -> f64 {
+        self.minimum - (minutes * self.max_pct / 100.0).max(minutes * self.max_factor)
     }
 }
 
@@ -49,25 +70,32 @@ struct Timer<'a> {
     room: &'a str,
     kind: Kind,
     distance: f64,
-    pct: f64,
+    rate: f64,
 }
 
 impl Timer<'_> {
-    fn work(self, h: f64, pct: f64) -> f64 {
+    fn rate_from_percent(self, pct: f64) -> f64 {
         match self.kind {
-            Kind::Factory => h * 60.0 * pct / 100.0,
-            Kind::Trade => h * 60.0 * (pct / 100.0),
-            Kind::Fixed => h * 60.0,
+            Kind::Factory => pct,
+            Kind::Trade => pct / 100.0,
+            Kind::Fixed => 1.0,
         }
     }
 
-    fn constant_deadline(self, dt: f64, pct: f64) -> f64 {
-        let rate = self.work(1.0, pct);
-        if rate <= 0.0 || self.work(dt, pct) < self.distance {
+    fn work(self, h: f64, rate: f64) -> f64 {
+        match self.kind {
+            Kind::Factory => h * 60.0 * rate / 100.0,
+            Kind::Trade | Kind::Fixed => h * 60.0 * rate,
+        }
+    }
+
+    fn constant_deadline(self, dt: f64, rate: f64) -> f64 {
+        let speed = self.work(1.0, rate);
+        if speed <= 0.0 || self.work(dt, rate) < self.distance {
             return dt;
         }
-        let mut exact = self.distance / rate;
-        if self.work(exact, pct) < self.distance {
+        let mut exact = self.distance / speed;
+        if self.work(exact, rate) < self.distance {
             exact = dt.min(exact * (1.0 + 2.0 * f64::EPSILON));
         }
         dt.min(exact)
@@ -136,20 +164,43 @@ impl Production {
             revision: f.revision,
             mutation: self.mutation,
             charge_rate: Drones::rate(f),
-            max_factor: 1.0, // Pepe always progresses at normal speed.
             ..Default::default()
         };
         if self.recycle.is_some() {
             cached.recycle_pct = stats::try_recycle_efficiency(f, false)?;
         }
-        for m in self.factories.values() {
-            cached.max_pct = cached.max_pct.max(m.pct);
-        }
-        for t in self.stations.values() {
-            cached.max_factor = cached.max_factor.max(t.pct / 100.0);
-        }
         self.cached = cached;
+        self.refresh_running_clocks();
         Ok(())
+    }
+
+    pub(super) fn refresh_running_clocks(&mut self) {
+        let cached = &mut self.cached;
+        cached.mutation = self.mutation;
+        cached.needs_settlement = false;
+        cached.minimum = 0.0;
+        let mut minimum = f64::INFINITY;
+        for (m, c) in self.factories.values().zip(&self.factory_clocks) {
+            if !m.running() || !c.pct.is_finite() || c.pct < 0.0 || !c.remaining.is_finite() {
+                return;
+            }
+            minimum = minimum.min(c.remaining);
+            cached.max_pct = cached.max_pct.max(c.pct);
+        }
+        for (t, c) in self.stations.values().zip(&self.trade_clocks) {
+            if !t.active.as_ref().is_some_and(|a| a.affected())
+                || !c.factor.is_finite()
+                || c.factor < 0.0
+                || !c.remaining.is_finite()
+            {
+                return;
+            }
+            minimum = minimum.min(c.remaining);
+            cached.max_factor = cached.max_factor.max(c.factor);
+        }
+        if minimum.is_finite() {
+            cached.minimum = minimum;
+        }
     }
 
     fn deadlines(&self, time: f64, maximum: f64, zero: &Frame) -> Result<f64> {
@@ -191,26 +242,27 @@ impl Production {
         let factories = self
             .factories
             .values()
-            .filter(|m| m.running())
-            .map(|m| Timer {
+            .zip(&self.factory_clocks)
+            .filter(|(m, _)| m.running())
+            .map(|(m, c)| Timer {
                 room: &m.id,
                 kind: Kind::Factory,
-                distance: m.remaining,
-                pct: m.pct,
+                distance: c.remaining,
+                rate: c.pct,
             });
-        let stations = self.stations.values().filter_map(|t| {
-            let active = t.active.as_ref()?;
-            Some(Timer {
-                room: &t.id,
-                kind: if active.affected() {
-                    Kind::Trade
-                } else {
-                    Kind::Fixed
-                },
-                distance: active.remaining.max(0.0),
-                pct: t.pct,
-            })
-        });
+        let stations = self
+            .stations
+            .values()
+            .zip(&self.trade_clocks)
+            .filter_map(|(t, c)| {
+                let affected = t.active.as_ref()?.affected();
+                Some(Timer {
+                    room: &t.id,
+                    kind: if affected { Kind::Trade } else { Kind::Fixed },
+                    distance: c.remaining.max(0.0),
+                    rate: if affected { c.factor } else { 1.0 },
+                })
+            });
         factories.chain(stations)
     }
 
@@ -231,7 +283,8 @@ impl Production {
         let indexed = !temporal && self.cached.matches(zero);
         if indexed
             && self.cached.mutation == self.mutation
-            && self.cached.before_any_completion(initial)
+            && initial.is_finite()
+            && self.cached.lower_bound(initial * 60.0) > EPS
         {
             return Ok(initial);
         }
@@ -240,19 +293,20 @@ impl Production {
         let evals = half.as_ref().unwrap_or(&zero.evaluations);
         let mut variable = Vec::new();
         for timer in self.timers() {
-            let pct = if indexed {
-                timer.pct
+            let rate = if indexed {
+                timer.rate
             } else {
-                evals[timer.room].efficiency_percent
+                timer.rate_from_percent(evals[timer.room].efficiency_percent)
             };
             let changes = half.is_some()
                 && !matches!(timer.kind, Kind::Fixed)
-                && (pct != zero.evaluations[timer.room].efficiency_percent
+                && (evals[timer.room].efficiency_percent
+                    != zero.evaluations[timer.room].efficiency_percent
                     || evals[timer.room].skill_bonus != zero.evaluations[timer.room].skill_bonus);
             if changes || timer.distance <= 0.0 {
                 variable.push(timer);
             } else {
-                dt = timer.constant_deadline(dt, pct);
+                dt = timer.constant_deadline(dt, rate);
             }
         }
         if variable.is_empty() {
@@ -271,9 +325,9 @@ impl Production {
         if !variable.is_empty() {
             let mut crosses = |h: f64| {
                 let rates = varied(h / 2.0);
-                variable
-                    .iter()
-                    .any(|t| t.work(h, rates[t.room].efficiency_percent) >= t.distance)
+                variable.iter().any(|t| {
+                    t.work(h, t.rate_from_percent(rates[t.room].efficiency_percent)) >= t.distance
+                })
             };
             if crosses(dt) {
                 let (mut lo, mut hi) = (0.0, dt);
@@ -303,45 +357,55 @@ impl Production {
             Drones::rate(frame)
         };
         self.drones.generate(w, &mut self.ledger, hours, charge)?;
+        let minutes = hours * 60.0;
+        if indexed && self.cached.mutation == self.mutation {
+            let lower = self.cached.lower_bound(minutes);
+            if lower > EPS {
+                for c in &mut self.factory_clocks {
+                    c.remaining -= minutes * c.pct / 100.0;
+                }
+                for c in &mut self.trade_clocks {
+                    c.remaining -= minutes * c.factor;
+                }
+                self.cached.minimum = lower;
+                return Ok(());
+            }
+        }
+
+        // Even near a tie, each facility commits exactly one rounded subtraction.
         let mut minimum = f64::INFINITY;
         let mut needs_settlement = false;
-        for m in self.factories.values_mut() {
+        for (m, c) in self.factories.values_mut().zip(&mut self.factory_clocks) {
             let pct = if indexed {
-                m.pct
+                c.pct
             } else if m.running() {
                 frame.evaluations[&m.id].efficiency_percent
             } else {
                 0.0
             };
-            m.advance(hours, pct)?;
-            if m.running() {
-                if m.remaining < minimum {
-                    minimum = m.remaining;
-                }
-            } else if m.needs_settlement() {
-                needs_settlement = true;
-            }
+            m.advance(c, hours, pct)?;
+            minimum = minimum.min(c.remaining);
+            needs_settlement |= m.needs_settlement();
         }
-        for t in self.stations.values_mut() {
-            let pct = if indexed {
-                t.pct
+        for (t, c) in self.stations.values_mut().zip(&mut self.trade_clocks) {
+            let factor = if indexed {
+                c.factor
             } else if t.active.is_some() {
-                frame.evaluations[&t.id].efficiency_percent
+                frame.evaluations[&t.id].efficiency_percent / 100.0
             } else {
                 0.0
             };
-            t.advance(hours, pct)?;
-            if let Some(a) = &t.active {
-                if a.remaining < minimum {
-                    minimum = a.remaining;
-                }
-                if a.remaining <= EPS {
-                    needs_settlement = true;
-                }
-            }
+            t.advance(c, hours, factor)?;
+            minimum = minimum.min(c.remaining);
+            needs_settlement |= t.due(c);
         }
         self.cached.needs_settlement = needs_settlement;
-        self.cached.minimum = minimum;
+        // An inactive or invalid clock disables the packed path until a new
+        // settlement checks the complete set. A completed unit also has to
+        // be paid for again before any time can be charged to the next one.
+        if self.cached.minimum > 0.0 {
+            self.cached.minimum = if needs_settlement { 0.0 } else { minimum };
+        }
         Ok(())
     }
 }

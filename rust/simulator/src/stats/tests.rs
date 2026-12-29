@@ -140,9 +140,9 @@ fn duty_is_per_operator_but_rooms_record_physical_slots() -> Result<()> {
 #[test]
 fn team_identity_is_sorted_and_retains_first_seen_order() {
     let mut room = RoomStats::new("manufacture");
-    let mut ops = Map::default();
+    let mut ops = Set::default();
     for name in ["b", "a"] {
-        ops.insert(name.into(), OperatorStats::default());
+        ops.insert(name.into());
     }
     for (ids, t) in [
         (&["b", "a"][..], 1.),
@@ -469,8 +469,8 @@ fn clues_use_midpoint_when_production_keeps_start_frame() -> Result<()> {
 #[test]
 fn team_survives_late_registration_and_extended_rosters() {
     let mut room = RoomStats::new("manufacture");
-    let mut ops = Map::default();
-    ops.insert("a".into(), OperatorStats::default());
+    let mut ops = Set::default();
+    ops.insert("a".into());
     for crew in [
         &["a", "b"][..],
         &["b", "a"],
@@ -483,7 +483,7 @@ fn team_survives_late_registration_and_extended_rosters() {
         room.refresh_team();
         room.sample(120., 1.);
         for name in ["b", "c", "d"] {
-            ops.entry(name.into()).or_default();
+            ops.insert(name.into());
         }
     }
     let report = room.report("test", 4., &ops);
@@ -573,14 +573,16 @@ fn native_sampling_matches_fresh_frames_across_independent_revisions() -> Result
     for name in ["塞雷娅", "老鲤", "乌有", "摆渡人", "莱欧斯"] {
         w.morale.insert(named(name), 24.);
     }
-    let mut rates = w.morale.clone();
-    rates.values_mut().for_each(|x| *x = -1.);
+    let mut rates: Map<f64> = w.morale.keys().map(|id| (id.clone(), -1.)).collect();
+    let mut placement = Placement::default();
     let mut native = Stats::new(&w);
     let mut fresh = Stats::new(&w);
     let mut physical = 0;
     for i in 0..256 {
         if i % 17 == 0 {
             physical += 1;
+            placement.touch("r1");
+            placement.touch("d1");
             w.occupants["r1"] = ["b", "c", "a", "c"][physical as usize % 4].into();
             if physical % 3 == 0 {
                 w.beds.insert("d1".into(), "a".into());
@@ -591,6 +593,7 @@ fn native_sampling_matches_fresh_frames_across_independent_revisions() -> Result
         match i {
             51 => {
                 w.occupants["r0"] = "new".into();
+                placement.touch("r0");
             }
             53 => {
                 w.morale.insert("new".into(), 2.);
@@ -599,6 +602,15 @@ fn native_sampling_matches_fresh_frames_across_independent_revisions() -> Result
             81 => {
                 w.config["positions"][0]["primary"] = "new".into();
                 w.refresh_config()?;
+            }
+            85 | 90 => {
+                physical += 1;
+                placement.touch("d1");
+                if i == 85 {
+                    w.beds.insert("d1".into(), "new".into());
+                } else {
+                    w.beds.clear();
+                }
             }
             104 => assigned(&mut f, "central", &["摆渡人"]),
             115 => f.global.present_operators.push(named("帕拉斯")),
@@ -615,10 +627,11 @@ fn native_sampling_matches_fresh_frames_across_independent_revisions() -> Result
         f.morale.clone_from(&w.morale);
         f.time = w.time;
         f.revision = i + 1;
+        placement.refresh(&w);
         f.evaluations["r"].efficiency_percent = 107.8 + (i % 7) as f64 * 0.125;
         for dt in [0.113, 0.011, 0.00035] {
             f.time = w.time;
-            native.advance_native(&w, &f, dt, &rates, physical)?;
+            native.advance_placed(&w, &f, dt, &rates, physical, &placement)?;
             let revision = std::mem::take(&mut f.revision);
             fresh.advance_indexed(&w, &f, dt, &rates, i)?;
             f.revision = revision;

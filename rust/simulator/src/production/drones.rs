@@ -2,9 +2,9 @@
 //! covers multiple manufacturing units. Unusable work cannot be refunded.
 use super::{
     Production,
+    clock::FactoryClock,
     factory::Factory,
     ledger::{Details, Ledger},
-    order::Station,
 };
 use crate::{EPS, Frame, World};
 use anyhow::{Result, ensure};
@@ -58,6 +58,12 @@ impl Drones {
         );
         let generated = minutes * rate;
         let old = self.stock;
+        if old == self.capacity && old > 0.0 {
+            // A full hangar still accumulates both totals on every physical step.
+            self.generated += generated;
+            self.overflow += generated;
+            return Ok(());
+        }
         let accepted = generated.min(self.capacity - old);
         self.stock = old + accepted;
         self.generated += generated;
@@ -93,13 +99,14 @@ fn apply_factory_work(
     w: &mut World,
     ledger: &mut Ledger,
     m: &mut Factory,
+    clock: &mut FactoryClock,
     mut work: f64,
     finite: bool,
     collect: bool,
 ) {
     while work > EPS {
         m.fund(w, ledger, finite);
-        let (used, unused) = m.extra_work(work);
+        let (used, unused) = m.extra_work(clock, work);
         work = unused;
         if collect {
             m.collect(w, ledger);
@@ -120,7 +127,7 @@ fn apply_factory_work(
 }
 
 impl Production {
-    pub(super) fn target_trade(&self) -> Option<&Station> {
+    pub(super) fn target_trade(&self) -> Option<usize> {
         let room = self
             .policy
             .drone_room
@@ -128,15 +135,17 @@ impl Production {
             .filter(|s| !s.is_empty())
             .or(self.policy.trade_room.as_deref().filter(|s| !s.is_empty()));
         if let Some(room) = room {
-            self.stations.get(room)
+            self.stations.get_index_of(room)
         } else {
-            self.stations.first().map(|(_, t)| t)
+            (!self.stations.is_empty()).then_some(0)
         }
     }
 
     pub(super) fn can_spend(&self) -> bool {
         if self.policy.target == "trading" {
-            return self.target_trade().is_some_and(|t| t.active.is_some());
+            return self
+                .target_trade()
+                .is_some_and(|i| self.stations[i].active.is_some());
         }
         self.factories
             .values()
@@ -154,30 +163,36 @@ impl Production {
             return Ok(());
         }
         if self.policy.target == "trading" {
-            let Some(id) = self.target_trade().map(|t| t.id.clone()) else {
+            let Some(index) = self.target_trade() else {
                 return Ok(());
             };
-            let Some(active) = &mut self.stations[&id].active else {
+            let station = &self.stations[index];
+            let clock = &mut self.trade_clocks[index];
+            let Some(active) = &station.active else {
                 return Ok(());
             };
             if active.pepe() {
                 return Ok(());
             }
-            while budget > 0.0 && active.remaining > EPS {
-                let n = budget.min(required(active.remaining));
+            while budget > 0.0 && clock.remaining > EPS {
+                let n = budget.min(required(clock.remaining));
                 if n <= 0.0 {
                     break;
                 }
-                active.extra_work(self.drones.spend(w, &mut self.ledger, n, "trade-drone")?);
+                clock.extra_work(self.drones.spend(w, &mut self.ledger, n, "trade-drone")?);
                 budget -= n;
-                self.ledger
-                    .record(w.time, "trade-drone", &id, Details::Amount { amount: n });
+                self.ledger.record(
+                    w.time,
+                    "trade-drone",
+                    &station.id,
+                    Details::Amount { amount: n },
+                );
             }
             return Ok(());
         }
         let finite = self.policy.pays_materials();
         let collect = self.policy.interval == 0.0;
-        for m in self.factories.values_mut() {
+        for (m, clock) in self.factories.values_mut().zip(&mut self.factory_clocks) {
             if !self.policy.targets(m) {
                 continue;
             }
@@ -186,8 +201,9 @@ impl Production {
                 if !m.running() {
                     break;
                 }
-                if m.remaining <= EPS {
-                    m.extra_work(m.remaining + EPS);
+                if clock.remaining <= EPS {
+                    let work = clock.remaining + EPS;
+                    m.extra_work(clock, work);
                     if collect {
                         m.collect(w, &mut self.ledger);
                     }
@@ -196,12 +212,12 @@ impl Production {
                         break;
                     }
                 }
-                let n = budget.min(required(m.remaining).max(1.0));
+                let n = budget.min(required(clock.remaining).max(1.0));
                 let work = self
                     .drones
                     .spend(w, &mut self.ledger, n, "manufacture-drone")?;
                 budget -= n;
-                apply_factory_work(w, &mut self.ledger, m, work, finite, collect);
+                apply_factory_work(w, &mut self.ledger, m, clock, work, finite, collect);
                 self.ledger.record(
                     w.time,
                     "manufacture-drone",
@@ -221,9 +237,9 @@ impl Production {
     }
 
     pub fn native_manufacture_drone_maximum(&self, room: &str) -> i32 {
-        self.factories.get(room).map_or(0, |m| {
+        self.factories.get_full(room).map_or(0, |(i, _, m)| {
             self.native_drone_count()
-                .min(required(m.max_drone_work()) as i32)
+                .min(required(m.max_drone_work(&self.factory_clocks[i])) as i32)
         })
     }
 
@@ -251,11 +267,12 @@ impl Production {
             count as f64,
             "native-manufacture-drone",
         )?;
-        let m = &mut self.factories[room];
+        let (i, _, m) = self.factories.get_full_mut(room).expect("checked factory");
         apply_factory_work(
             w,
             &mut self.ledger,
             m,
+            &mut self.factory_clocks[i],
             work,
             self.policy.pays_materials(),
             false,
@@ -279,10 +296,11 @@ impl Production {
 
     pub fn native_trade_required_drones(&self, room: &str) -> i32 {
         self.stations
-            .get(room)
-            .and_then(|t| t.active.as_ref())
-            .filter(|a| !a.pepe())
-            .map_or(0, |a| required(a.remaining) as i32)
+            .get_full(room)
+            .filter(|(_, _, t)| t.active.as_ref().is_some_and(|a| !a.pepe()))
+            .map_or(0, |(i, _, _)| {
+                required(self.trade_clocks[i].remaining) as i32
+            })
     }
 
     pub fn native_spend_trade_drones(
@@ -292,7 +310,11 @@ impl Production {
         count: i32,
         f: &Frame,
     ) -> Result<()> {
-        let Some(active) = self.stations.get_mut(room).and_then(|t| t.active.as_mut()) else {
+        let Some((i, active)) = self
+            .stations
+            .get_full(room)
+            .and_then(|(i, _, t)| t.active.as_ref().map(|a| (i, a)))
+        else {
             anyhow::bail!("Native drone request requires a current trade order: {room}")
         };
         ensure!(!active.pepe(), "Pepe drone interaction is unverified");
@@ -300,7 +322,7 @@ impl Production {
         let work = self
             .drones
             .spend(w, &mut self.ledger, count as f64, "native-trade-drone")?;
-        active.extra_work(work);
+        self.trade_clocks[i].extra_work(work);
         self.ledger.record(
             w.time,
             "native-trade-drone",

@@ -354,7 +354,7 @@ pub(super) fn park_empty(
     journal: &mut Journal,
     condition_names: &[String],
 ) -> bool {
-    let original = &journal.original;
+    let original = journal.original(&s.queue);
     let data = &s.data;
     if !task.plan.is_empty()
         || !matches!(

@@ -1,7 +1,7 @@
 pub use serde_json::Value;
 pub type Map<V> = indexmap::IndexMap<String, V, rustc_hash::FxBuildHasher>;
 pub type Set = indexmap::IndexSet<String, rustc_hash::FxBuildHasher>;
-pub use crate::plan::Plan;
+pub use crate::{moods::Morale, plan::Plan};
 pub const EPS: f64 = 1e-8;
 pub fn micros(hours: f64) -> i64 {
     (hours * 3_600_000_000.).round_ties_even() as i64
@@ -65,7 +65,7 @@ pub struct Frame {
     pub dormitory_occupant_count: i32,
     pub zero: Set,
     pub workaholic: Set,
-    pub morale: Map<f64>,
+    pub morale: Morale,
     pub active: Set,
     pub work_hours: Map<f64>,
     pub resources: Value,
@@ -144,7 +144,7 @@ pub struct World {
     pub config_revision: u64,
     pub occupants: Map<String>,
     pub beds: Map<String>,
-    pub morale: Map<f64>,
+    pub morale: Morale,
     pub initial_morale: Map<f64>,
     pub work_position_changes: Map<f64>,
     pub work_sessions: Map<f64>,
@@ -243,7 +243,7 @@ impl World {
             config_revision: 0,
             occupants: Map::default(),
             beds: Map::default(),
-            morale: Map::default(),
+            morale: Morale::default(),
             initial_morale: Map::default(),
             work_position_changes: Map::default(),
             work_sessions: Map::default(),
@@ -316,7 +316,7 @@ impl World {
             ensure!((0.0..=24.).contains(&m), "Invalid morale: {id}");
             w.morale.insert(id, m);
         }
-        w.initial_morale = w.morale.clone();
+        w.initial_morale = w.morale.iter().map(|(id, &m)| (id.clone(), m)).collect();
         Ok(w)
     }
 }

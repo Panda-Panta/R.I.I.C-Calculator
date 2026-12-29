@@ -179,7 +179,7 @@ pub(crate) fn evaluate_cached(
     f.global = if change == crate::layout::Change::Dorm {
         global::rebuild_dorms(f, previous)
     } else {
-        global::rebuild(f, previous)
+        global::rebuild_host(f, previous)
     };
     if change == crate::layout::Change::Dorm {
         efficiency::evaluate_dorms(f, cache);

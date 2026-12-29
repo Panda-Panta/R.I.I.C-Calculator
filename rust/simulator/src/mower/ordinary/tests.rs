@@ -467,3 +467,112 @@ fn indexed_capacity_respects_protected_and_takeover_beds() {
     data.reserved_product_beds.clear();
     compare_indexed_planning(&data, &mut cache, 2);
 }
+
+#[test]
+fn compiled_covers_follow_live_positions_reservations_and_request_order() {
+    let mut data = paired(2);
+    data.operators["A"].replacement = names(&["X"]);
+    data.plan["room_1_1"].pop();
+    data.plan.insert("room_1_2".into(), names(&["B"]));
+    let second = &mut data.operators["B"];
+    second.room = "room_1_2".into();
+    second.index = 0;
+    second.set_position("room_1_2", 0);
+
+    let members = names(&["A", "B"]);
+    let compiled = admission::FixedPosts::compile(&data, &members).unwrap();
+    let compare = |source: &Data, options: &RestingOptions| {
+        let run = |fixed| {
+            let mut data = source.clone();
+            let mut plan = Plan::default();
+            let mut covers = Vec::new();
+            let mut admissions = Map::default();
+            let ok = admission::alpha_plan(
+                &mut data,
+                &members,
+                &mut covers,
+                &mut plan,
+                Some("G"),
+                &mut admission::AdmissionContext {
+                    options,
+                    tasks: &options.tasks,
+                    admissions: &mut admissions,
+                    fixed,
+                },
+            );
+            let rows = plan.into_iter().collect::<Vec<_>>();
+            let beds = data
+                .dorms
+                .into_iter()
+                .map(|b| (b.name, b.time_micros))
+                .collect::<Vec<_>>();
+            (
+                ok,
+                covers,
+                rows,
+                admissions.into_iter().collect::<Vec<_>>(),
+                beds,
+            )
+        };
+        let actual = run(Some(&compiled));
+        assert_eq!(actual, run(None));
+        actual
+    };
+
+    let mut options = RestingOptions {
+        fia_targets: names(&["B"]),
+        ..Default::default()
+    };
+    let initial = compare(&data, &options);
+    assert!(initial.0);
+    assert_eq!(initial.1, ["Y", "X"]);
+    assert_eq!(initial.2[0].0, "room_1_2");
+    options.fia_targets.clear();
+    assert_eq!(compare(&data, &options).1, ["X", "Y"]);
+    data.operators["X"].set_position("dormitory_1", 0);
+    data.dorms[0].name = "X".into();
+    data.free_room_exclusions.push("X".into());
+    compare(&data, &options);
+    options.dorm_replacements = Some(Set::from_iter(["X".into()]));
+    assert!(!compare(&data, &options).0);
+    options.dorm_replacements = None;
+    options.reserved_names.insert("Y".into());
+    assert!(!compare(&data, &options).0);
+    options.reserved_names.clear();
+    options.mastery_busy.insert("X".into());
+    assert!(!compare(&data, &options).0);
+    options.mastery_busy.clear();
+    data.operators["X"].set_position("office", 0);
+    assert!(!compare(&data, &options).0);
+    data.operators["A"].set_position("", -1);
+    data.operators["X"].set_position("room_1_1", 0);
+    data.dorms[0].reset();
+    compare(&data, &options);
+    options.tasks.push(Task {
+        plan: Plan::from_iter([("dormitory_1".into(), names(&["B", "Current"]))]),
+        ..Task::new(Kind::ShiftOff, 1)
+    });
+    compare(&data, &options);
+}
+
+#[test]
+fn compiled_cover_mask_falls_back_for_conflicting_and_out_of_range_ids() {
+    let mut data = paired(2);
+    let members = names(&["A", "B"]);
+    assert!(admission::FixedPosts::compile(&data, &members).is_none());
+    data.operators["A"].replacement = names(&["Y"]);
+    assert!(admission::FixedPosts::compile(&data, &members).is_none());
+    data.operators["A"].replacement = names(&["B"]);
+    assert!(admission::FixedPosts::compile(&data, &members).is_none());
+    for i in data.operators.len()..=127 {
+        data.sync_operator_registration(worker(&format!("cover{i}"), "", -1, "", &[], 24.));
+    }
+    data.operators["A"].replacement = names(&["cover127"]);
+    assert!(admission::FixedPosts::compile(&data, &members).is_some());
+    let mut cache = ReplacementCache::default();
+    compare_indexed_planning(&data, &mut cache, 1);
+    data.sync_operator_registration(worker("cover128", "", -1, "", &[], 24.));
+    data.operators["A"].replacement = names(&["cover128"]);
+    assert!(admission::FixedPosts::compile(&data, &members).is_none());
+    compare_indexed_planning(&data, &mut cache, 2);
+}

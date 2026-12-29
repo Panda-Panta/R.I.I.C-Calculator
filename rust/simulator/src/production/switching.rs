@@ -54,12 +54,22 @@ impl Production {
                 };
                 let ready = *pending.ready_at.get_or_insert(w.time + wait);
                 if w.time >= ready - EPS {
-                    m.switch(w, &mut self.ledger, target, false);
+                    m.switch(
+                        &mut self.factory_clocks[index],
+                        w,
+                        &mut self.ledger,
+                        target,
+                        false,
+                    );
                     changed = true;
                     continue;
                 }
             } else if !pending.accelerated {
-                let (n, natural) = settings.plan(m.remaining * 60.0, m.formula.id(), target.id());
+                let (n, natural) = settings.plan(
+                    self.factory_clocks[index].remaining * 60.0,
+                    m.formula.id(),
+                    target.id(),
+                );
                 required += n;
                 plans.push((index, n, natural));
             }
@@ -68,12 +78,13 @@ impl Production {
         let insufficient = required > (self.drones.stock + EPS).floor();
         for (index, n, natural) in plans {
             let m = &mut self.factories[index];
+            let clock = &mut self.factory_clocks[index];
             let mut pending = m
                 .pending_switch
                 .expect("a planned factory has a switch target");
             if insufficient && !natural {
                 if settings.direct {
-                    m.switch(w, &mut self.ledger, pending.target, true);
+                    m.switch(clock, w, &mut self.ledger, pending.target, true);
                     changed = true;
                 }
                 continue;
@@ -83,7 +94,7 @@ impl Production {
                 let work = self
                     .drones
                     .spend(w, &mut self.ledger, n, "product-switch-drone")?;
-                let (_, lost) = m.extra_work(work);
+                let (_, lost) = m.extra_work(clock, work);
                 self.ledger.record(
                     w.time,
                     "product-switch-drone",
@@ -102,7 +113,7 @@ impl Production {
             if !m.paid {
                 let ready = w.time + if settings.grandet { settings.wait } else { 0.0 };
                 if w.time >= ready - EPS {
-                    m.switch(w, &mut self.ledger, pending.target, false);
+                    m.switch(clock, w, &mut self.ledger, pending.target, false);
                     changed = true;
                     continue;
                 }

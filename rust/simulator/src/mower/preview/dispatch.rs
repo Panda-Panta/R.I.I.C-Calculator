@@ -247,8 +247,7 @@ pub fn preview_shift_task(
         let unfinished = meta::unfinished_return_members(&mut s.data, task, &s.scheduling);
         meta::split_recovery_task(&s.data, task, &mut independent, &unfinished);
     }
-    s.update_task(task);
-    let mut journal = Journal::new(&s.data, task, host.backup.noop);
+    let mut journal = Journal::new(&s.data, task, &mut s.queue, host.backup.noop);
     let mut model = Model::new(w, host);
     let mut options = ordinary::build_solver_options(s, w, host);
     let result = preview(s, task, &mut journal, host, &mut model, &mut options);

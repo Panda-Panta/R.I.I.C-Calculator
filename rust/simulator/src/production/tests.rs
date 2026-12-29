@@ -195,6 +195,84 @@ fn typed_report_freezes_the_order_log_and_closes_compact_drone_credits() {
 }
 
 #[test]
+fn packed_clocks_preserve_rounded_work_and_native_observations() {
+    let other = "room_1_2";
+    let mut s = Rig::new(
+        &[(M, "gold"), (T, "lmd"), (other, "exp")],
+        json!({"production":{"seed":2,"initialResources":{"drone":250}}}),
+    );
+    s.frame.hourly = true;
+    s.frame.revision = 1;
+    s.frame.evaluations[M].efficiency_percent = 217.3;
+    s.frame.evaluations[other].efficiency_percent = 254.1;
+    s.frame.evaluations[T].efficiency_percent = 243.6;
+    // Neither input table has to keep the original station order.
+    s.frame.rooms.swap(0, 2);
+    s.frame.evaluations.swap_indices(0, 1);
+    s.settle();
+    let (mut gold, mut exp, mut trade) = (72.0_f64, 180.0_f64, 144.0_f64);
+    for i in 0..2400 {
+        let dt = if i % 2 == 0 {
+            0.5 / 3600.0
+        } else {
+            1e-6 / 3600.0
+        };
+        assert_eq!(s.step(dt), dt);
+        gold -= dt * 60.0 * 217.3 / 100.0;
+        exp -= dt * 60.0 * 254.1 / 100.0;
+        trade -= dt * 60.0 * (243.6 / 100.0);
+    }
+    let remaining = s.production.native_remaining_seconds(T, &s.frame).unwrap();
+    assert_eq!(
+        remaining.to_bits(),
+        (trade / (243.6 / 100.0) * 60.0).to_bits()
+    );
+    let r = s.report();
+    assert_eq!(r["manufacturing"][0]["remainingBaseMinutes"], gold);
+    assert_eq!(r["manufacturing"][1]["remainingBaseMinutes"], exp);
+    assert_eq!(r["trading"][0]["remainingBaseMinutes"], trade);
+    assert_eq!(r["drones"]["generated"], r["drones"]["overflow"]);
+    assert_eq!(r["ledger"]["entries"].as_array().unwrap().len(), 0);
+    let n = s.production.native_trade_required_drones(T);
+    s.production
+        .native_spend_trade_drones(&mut s.world, T, n - 1, &s.frame)
+        .unwrap();
+    trade -= f64::from(n - 1) * 3.0;
+    let next = s.step(1.0);
+    assert!(next < 0.05);
+    assert!(next * 60.0 * (243.6 / 100.0) >= trade);
+    assert_eq!(s.production.native_pending_trade_orders(Some(T)), 1);
+}
+
+#[test]
+fn packed_clocks_recheck_epsilon_finishes_and_invalid_rates() {
+    for (left, expected) in [(EPS / 2.0, 1), (EPS * 2.0, 0)] {
+        let mut s = Rig::new(&[(M, "gold")], json!({"production":{}}));
+        s.frame.revision = 1;
+        s.settle();
+        let dt = (72.0 - left) / 60.0;
+        assert_eq!(s.step(dt), dt);
+        assert_eq!(s.production.native_pending_manufacturing_items(), expected);
+    }
+    for (room, kind, rate, message) in [
+        (M, "gold", f64::MAX, "Invalid baseMinutes"),
+        (M, "gold", f64::NAN, "Invalid baseMinutes"),
+        (T, "lmd", f64::INFINITY, "Invalid order progress"),
+        (T, "lmd", -11.0, "Invalid order progress"),
+    ] {
+        let mut s = Rig::new(&[(room, kind)], json!({"production":{}}));
+        s.frame.revision = 1;
+        s.frame.evaluations[room].efficiency_percent = rate;
+        s.settle();
+        let err = s
+            .production
+            .advance(&mut s.world, 0.5, &s.frame)
+            .unwrap_err();
+        assert_eq!(err.to_string(), message);
+    }
+}
+
+#[test]
 fn stable_frames_preserve_deadlines_and_receipts_across_revisions() {
     let make = || {
         Rig::new(
@@ -317,9 +395,13 @@ fn simultaneous_orders_precede_new_batches_and_failed_payment_is_atomic() {
         ],
         json!({"production":{"inventoryMode":"finite","initialResources":{"orirock":8,"lmd":4800}}}),
     );
-    for t in s.production.stations.values() {
-        s.frame.evaluations[&t.id].efficiency_percent =
-            t.active.as_ref().unwrap().remaining / 60. * 100.;
+    for (t, c) in s
+        .production
+        .stations
+        .values()
+        .zip(&s.production.trade_clocks)
+    {
+        s.frame.evaluations[&t.id].efficiency_percent = c.remaining / 60. * 100.;
     }
     assert_eq!(s.step(1.), 1.);
     s.step(0.25);

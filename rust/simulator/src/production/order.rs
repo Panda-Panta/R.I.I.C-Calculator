@@ -1,6 +1,9 @@
 //! Acquisition fixes the workload and random draw. Only a regular gold order
 //! may be converted by a completion-time skill. Collection is a later payment.
-use super::ledger::{Details, Ledger};
+use super::{
+    clock::TradeClock,
+    ledger::{Details, Ledger},
+};
 use crate::{EPS, Frame, Room, Value, World};
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
@@ -117,19 +120,6 @@ struct Capture {
 }
 
 impl Capture {
-    fn from_room(f: &Frame, room: &Room) -> Self {
-        let mut result = Self::default();
-        for id in room
-            .operator_ids
-            .iter()
-            .filter(|id| f.active.contains(id.as_str()))
-        {
-            result.delivery(f, id, room.level == 3);
-            result.acquisition(f, id);
-        }
-        result
-    }
-
     fn delivery(&mut self, f: &Frame, id: &str, level3: bool) {
         self.proviso = self
             .proviso
@@ -167,7 +157,6 @@ pub(super) struct Active {
     id: String,
     started_at: f64,
     base: Base,
-    pub remaining: f64,
 }
 
 impl Active {
@@ -176,10 +165,6 @@ impl Active {
     }
     pub fn pepe(&self) -> bool {
         self.base.mode == "pepe"
-    }
-    pub fn extra_work(&mut self, work: f64) {
-        let remaining = self.remaining.max(0.0);
-        self.remaining = remaining - remaining.min(work);
     }
 }
 
@@ -200,7 +185,6 @@ pub(super) struct Snapshot {
 pub(super) struct Station {
     pub id: String,
     pub product: &'static str,
-    pub pct: f64,
     pub active: Option<Active>,
     pub limit: Option<f64>,
     pub disabled: bool,
@@ -225,7 +209,6 @@ impl Station {
             } else {
                 "lmd"
             },
-            pct: 0.0,
             active: None,
             limit: Some(0.0),
             disabled: false,
@@ -254,9 +237,16 @@ impl Station {
         room: &Room,
         ledger: &mut Ledger,
         trade_drones: bool,
-    ) -> Result<()> {
-        let mut capture = Capture::from_room(f, room);
+    ) -> Result<f64> {
+        let mut capture = Capture::default();
         if self.product != "orundum" {
+            for id in room
+                .operator_ids
+                .iter()
+                .filter(|id| f.active.contains(id.as_str()))
+            {
+                capture.acquisition(f, id);
+            }
             for id in runners(w, &self.id) {
                 capture.acquisition(f, id);
             }
@@ -287,10 +277,9 @@ impl Station {
         self.active = Some(Active {
             id,
             started_at: w.time,
-            remaining: base.base_minutes as f64,
             base,
         });
-        Ok(())
+        Ok(base.base_minutes as f64)
     }
 
     pub fn finish(
@@ -307,8 +296,15 @@ impl Station {
             w.time >= active.started_at,
             "Invalid completion time: before acquisition start"
         );
-        let mut capture = Capture::from_room(f, room);
+        let mut capture = Capture::default();
         if active.base.mode == "gold" {
+            for id in room
+                .operator_ids
+                .iter()
+                .filter(|id| f.active.contains(id.as_str()))
+            {
+                capture.delivery(f, id, room.level == 3);
+            }
             let mut chosen = Vec::new();
             for id in runners(w, &self.id) {
                 let name = f.op(id).map(|o| o.name.as_str()).unwrap_or_default();
@@ -351,8 +347,8 @@ impl Station {
         Ok(active.base.lmd_reward as f64)
     }
 
-    pub fn due(&self) -> bool {
-        self.active.as_ref().is_some_and(|a| a.remaining <= EPS)
+    pub fn due(&self, clock: &TradeClock) -> bool {
+        self.active.is_some() && clock.remaining <= EPS
     }
 
     pub fn collect(&mut self, w: &mut World, ledger: &mut Ledger, finite: bool, limit: usize) {
@@ -385,28 +381,27 @@ impl Station {
         }
     }
 
-    pub fn advance(&mut self, hours: f64, pct: f64) -> Result<()> {
-        if let Some(active) = &mut self.active {
-            let factor = pct / 100.0;
+    pub fn advance(&mut self, clock: &mut TradeClock, hours: f64, factor: f64) -> Result<()> {
+        if let Some(active) = &self.active {
             ensure!(
                 factor.is_finite() && factor >= 0.0,
                 "Invalid order progress"
             );
             let work = hours * 60.0 * if active.affected() { factor } else { 1.0 };
-            active.remaining = (active.remaining - work).max(0.0);
+            clock.remaining = (clock.remaining - work).max(0.0);
         } else if !self.disabled {
             self.blocked_hours += hours;
         }
         Ok(())
     }
 
-    pub fn report(self) -> Report {
+    pub fn report(self, clock: TradeClock) -> Report {
         Report {
             room_id: self.id,
             completed_orders: self.completed,
             collected_orders: self.collected,
             pending_orders: self.pending,
-            remaining_base_minutes: self.active.map(|a| a.remaining),
+            remaining_base_minutes: self.active.map(|_| clock.remaining),
             blocked_hours: self.blocked_hours,
         }
     }

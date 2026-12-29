@@ -56,15 +56,19 @@ pub fn dorm_candidate_mood_in_dorm(data: &Data, op: &Op) -> Option<f64> {
 
 impl Data {
     pub fn rest_mood_complete(&self, name: &str) -> bool {
-        self.operators.get(name).is_some_and(|op| {
-            op.rest_mood_limit
-                && dorm_candidate_mood_for_op(self, op).is_some_and(|mood| {
-                    mood >= op.upper_limit
-                        || self.alpha
-                            && op.current_room.is_empty()
-                            && op.rest_mood_release_limit == Some(op.upper_limit)
-                })
-        })
+        self.operators
+            .get(name)
+            .is_some_and(|op| self.rest_mood_complete_for_op(op))
+    }
+
+    pub(crate) fn rest_mood_complete_for_op(&self, op: &Op) -> bool {
+        op.rest_mood_limit
+            && dorm_candidate_mood_for_op(self, op).is_some_and(|mood| {
+                mood >= op.upper_limit
+                    || self.alpha
+                        && op.current_room.is_empty()
+                        && op.rest_mood_release_limit == Some(op.upper_limit)
+            })
     }
 
     pub fn free_room_excluded(&self, name: &str) -> bool {

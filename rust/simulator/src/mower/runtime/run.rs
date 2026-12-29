@@ -317,10 +317,13 @@ impl Scheduler {
         // A device continuation owns its interval even when backup conditions
         // are enabled. Only a parked, failed, or coordinating task could alter
         // its queue before the device resumes. Check again on every yield.
-        if let Some(wake) = self.running_wake()
-            && self.isolated_wait()
-        {
-            let clock = Clock::read(w)?;
+        let isolated = self
+            .worker
+            .as_mut()
+            .and_then(|worker| worker.device_wake.take())
+            .or_else(|| self.running_wake().filter(|_| self.isolated_wait()));
+        if let Some(wake) = isolated {
+            let clock = self.run_clock(w)?;
             let due = wake <= self.data.now_micros;
             if !due || !self.execution.as_ref().is_some_and(|e| e.arranging()) {
                 self.sync_pending_group_transitions();
@@ -353,7 +356,7 @@ impl Scheduler {
         if self.admit_planning_wake() {
             checks_clean = false;
         }
-        let clock = Clock::read(w)?;
+        let clock = self.run_clock(w)?;
         let now = self.data.now_micros;
         if self.in_flight() {
             if self.run_return.is_some() {
@@ -422,12 +425,42 @@ impl Scheduler {
         self.room_buffers.managed = false;
         result?;
         rooms::project_public_schedule(self, w);
+        if let Some(wake) = self.running_wake()
+            && self.isolated_wait()
+            && let Some(worker) = &mut self.worker
+        {
+            worker.device_wake = Some(wake);
+        }
         Ok(())
     }
 
     pub fn settle(&mut self, w: &mut World, host: &mut Host) -> Result<()> {
+        self.worker = None;
         self.settle_inner(w, host)?;
         rooms::project_public_state(self, w);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mower::queue::Task;
+
+    #[test]
+    fn failed_or_coordinating_tasks_keep_the_live_retry_path() {
+        let mut s = Scheduler::default();
+        let mut task = Task::new(Kind::ShiftOff, 0);
+        task.execution_failure = Some(Default::default());
+        s.queue.tasks.push(task);
+        assert!(!s.isolated_wait());
+        s.queue.tasks[0].execution_failure = None;
+        s.queue.tasks[0].exhaust_support = true;
+        assert!(!s.isolated_wait());
+        s.queue.tasks[0].exhaust_support = false;
+        s.data.waiting_recovery_names.insert("worker".into());
+        assert!(!s.isolated_wait());
+        s.data.waiting_recovery_names.clear();
+        assert!(s.isolated_wait());
     }
 }

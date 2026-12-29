@@ -50,7 +50,7 @@ pub fn simulate(input: &Value) -> Result<Report> {
         report.diagnostic("MOWER_CLUE_OBSERVATION_MODEL","调度观察中的线索交流固定关闭，Party Time 为空，不执行线索待办及交流任务；独立线索产量按固定开启交流计算。");
         report.diagnostic("MOWER_ORDER_OBSERVATION_MODEL","理想跑单在新单开始时锁定佩佩/可露希尔模式，在普通订单完成时转换但书/龙舌兰收益；保留 Mower 订单读取、任务排序与唤醒，不执行临时换人；常规换班、收取及无人机任务仍按 Mower 时间线执行。");
     }
-    let roster = Scheduler::new(&mut w, &mut host)?;
+    let roster = Scheduler::new_internal(&mut w, &mut host)?;
     host.invalidate();
     let mut sim = Simulation {
         world: w,
@@ -112,10 +112,7 @@ impl Simulation {
     }
     fn next_action(&mut self) -> Result<f64> {
         self.roster
-            .planning_index
-            .observe_layout(self.roster.physical_revision);
-        self.roster
-            .next_action_hours(&mut self.world, &mut self.host)
+            .next_action_internal(&mut self.world, &mut self.host)
     }
     fn run(&mut self) -> Result<()> {
         let limits = self.limits;
@@ -169,20 +166,22 @@ impl Simulation {
                 .varying(w)
                 .then(|| projection::at_offset(w, &h.zero, &h.motion.slopes, dt / 2.));
             let frame = mid.as_ref().unwrap_or(&h.zero);
-            self.stats.advance_native(
+            self.stats.advance_placed(
                 w,
                 frame,
                 dt,
                 &h.motion.slopes,
                 self.roster.physical_revision,
+                &h.placement,
             )?;
             if limits.record_segments && w.time >= limits.warmup - EPS {
                 self.timeline.record(
-                    &mut self.report,
                     w,
                     frame,
                     dt,
                     self.roster.physical_revision,
+                    &h.placement,
+                    &self.stats,
                 );
             }
             if let Some(ref mut prod) = h.production {
@@ -235,6 +234,7 @@ impl Simulation {
         r.fields["events"] = Value::Array(std::mem::take(&mut w.events));
         r.merge(&w.diagnostics);
         self.deferrals.finish(r);
+        self.timeline.finish(r);
         self.report
     }
 }

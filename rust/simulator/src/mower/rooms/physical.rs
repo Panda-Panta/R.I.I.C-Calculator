@@ -1,4 +1,4 @@
-use super::{Buffers, concrete};
+use super::concrete;
 use crate::mower::{queue::Kind, runtime::Scheduler};
 use crate::{Host, Plan, World};
 use std::fmt::Write;
@@ -26,16 +26,15 @@ pub(super) fn write_name(row: &mut Vec<String>, index: usize, name: &str) {
     }
 }
 
-impl Buffers {
-    pub(super) fn read_physical(&mut self, w: &World, room: &str, length: usize) -> Vec<String> {
-        let mut names = std::mem::take(&mut self.names);
-        if self.managed && self.physical.read(w, room, length, &mut names) {
-            return names;
-        }
-        for (i, key) in slot_keys(&mut self.slots, room, length).iter().enumerate() {
-            write_name(&mut names, i, occupant(w, key));
-        }
-        names
+pub(super) fn read_physical(
+    slots: &mut Plan,
+    names: &mut Vec<String>,
+    w: &World,
+    room: &str,
+    length: usize,
+) {
+    for (i, key) in slot_keys(slots, room, length).iter().enumerate() {
+        write_name(names, i, occupant(w, key));
     }
 }
 

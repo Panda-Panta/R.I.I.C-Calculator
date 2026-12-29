@@ -2,7 +2,7 @@
 //! the same worker. Only storage is reused. Every value, including registration
 //! order and observations from a different effective plan, is overwritten.
 use super::{BackupGroupTask, Data, Dorm, GroupBinding, MoodPolicy, Op, RecoveryManager};
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 // A backup transition may need the original preview, seed, effective plan
 // and one more projected arrangement at the same time.
@@ -10,6 +10,9 @@ const MAX_SPARES: usize = 4;
 
 thread_local! {
     static FINISHED_PREVIEWS: RefCell<Vec<Data>> = const { RefCell::new(Vec::new()) };
+    // Only the worker's private shift cycle returns here. Generic projections
+    // may change any field, including candidates and unregistered names.
+    static FIXED_PREVIEW: RefCell<Option<Data>> = const { RefCell::new(None) };
 }
 
 impl Data {
@@ -29,6 +32,45 @@ impl Data {
                 spares.push(self);
             }
         });
+    }
+
+    /// The worker has ruled out backup switches and shared bindings for this
+    /// cycle. The retained Arc ties the scratch roster to the exact compiled
+    /// configuration and registration order, even across equal-sized plans.
+    pub(crate) fn clone_for_fixed_projection(&self) -> Self {
+        if !self.has_fixed_roster() {
+            return self.clone_for_projection();
+        }
+        let index = self.live_rooms.roster.as_ref().unwrap();
+        if let Some(mut spare) = FIXED_PREVIEW.take()
+            && spare
+                .live_rooms
+                .roster
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(index, old))
+        {
+            spare.refresh_projection(self);
+            for (to, from) in spare.operators.values_mut().zip(self.operators.values()) {
+                to.refresh_projection(from);
+                to.prepare_projection(self.alpha);
+            }
+            spare.reset_projection();
+            spare
+        } else {
+            let mut fresh = self.clone_for_projection();
+            fresh.live_rooms.roster = Some(Arc::clone(index));
+            fresh
+        }
+    }
+
+    /// Consume only an isolated fixed shift cycle. Neither the live scheduler
+    /// nor callers of copy_for_projection share this slot.
+    pub(crate) fn release_fixed_projection(self) {
+        if self.has_fixed_roster() {
+            FIXED_PREVIEW.set(Some(self));
+        } else {
+            self.release_projection();
+        }
     }
 }
 
@@ -102,99 +144,131 @@ reuse_buffers!(MoodPolicy {
     alpha,
 });
 
-reuse_buffers!(Op {
-    membership,
-    name,
-    native_name,
-    alpha,
-    room,
-    index,
-    group,
-    replacement,
-    group_bindings,
-    shift_group,
-    current_room,
-    current_index,
-    operator_type,
-    resting_priority,
-    temporary_dorm_fill,
-    dorm_mood_fallback,
-    dorm_mood_peers,
-    rest_mood_release_limit,
-    mood_is_prediction,
-    custom_mood_limit,
-    dorm_recovery_observation => copy_observation,
-    mood,
-    dorm_position_version,
-    position_generation,
-    dorm_recovery_room,
-    dorm_recovery_index,
-    dorm_recovery_fixed => copy_managers,
-    single_recovery_manager,
-    resting_from_train,
-    idle_rest_check,
-    time_stamp_micros,
-    depletion_rate,
-    exhaust_time_micros,
-    refresh_order_rooms,
-    lower_limit,
-    upper_limit,
-    workaholic,
-    exhaust_require,
-    rest_in_full,
-    rest_mood_limit,
-    standby_low_priority,
-    workshop,
+// The same exhaustive field list defines both a full clone and a
+// same-registration refresh. Only the latter skips immutable configuration
+// and the fields handled by prepare_projection and reset_projection.
+macro_rules! projection_record {
+    ($record:ident {
+        config { $($fixed:ident),+ $(,)? }
+        reset { $($reset:ident),+ $(,)? }
+        refresh { $($field:ident $(=> $copy:ident)?),+ $(,)? }
+    }) => {
+        reuse_buffers!($record {
+            $($fixed,)+ $($reset,)+ $($field $(=> $copy)?,)+
+        });
+        impl $record {
+            fn refresh_projection(&mut self, other: &Self) {
+                $(reuse_buffers!(@copy &mut self.$field, &other.$field $(, $copy)?);)+
+            }
+        }
+    };
+}
+
+projection_record!(Op {
+    config {
+        name,
+        native_name,
+        room,
+        index,
+        group,
+        replacement,
+        group_bindings,
+        shift_group,
+        operator_type,
+        resting_priority,
+        custom_mood_limit,
+        single_recovery_manager,
+        lower_limit,
+        upper_limit,
+        workaholic,
+        exhaust_require,
+        rest_in_full,
+        rest_mood_limit,
+        standby_low_priority,
+        workshop,
+    }
+    reset {
+        membership,
+        alpha,
+        position_generation,
+        refresh_order_rooms,
+    }
+    refresh {
+        current_room,
+        current_index,
+        temporary_dorm_fill,
+        dorm_mood_fallback,
+        dorm_mood_peers,
+        rest_mood_release_limit,
+        mood_is_prediction,
+        dorm_recovery_observation => copy_observation,
+        mood,
+        dorm_position_version,
+        dorm_recovery_room,
+        dorm_recovery_index,
+        dorm_recovery_fixed => copy_managers,
+        resting_from_train,
+        idle_rest_check,
+        time_stamp_micros,
+        depletion_rate,
+        exhaust_time_micros,
+    }
 });
 
-reuse_buffers!(Data {
-    live_rooms,
-    alpha_meta_cache,
-    backup_group_tasks,
-    backup_explicit_tasks,
-    adjust_for_run_orders,
-    dorm_isolation,
-    alpha,
-    priority_replacement,
-    free_room_exclusions,
-    dorm_order,
-    standby_names,
-    plan,
-    operators,
-    dorms,
-    now_micros,
-    party_time,
-    run_order_rooms,
-    recovery_order_version,
-    pos_mutation_epoch,
-    idle_dorm_refresh_epoch,
-    policy,
-    free_room,
-    power_plant_count,
-    plan_conditions,
-    backup_group,
-    urgent_recovery_supporters,
-    group_recovery_full_members,
-    group_recovery_return_micros,
-    group_dorms,
-    pending_group_transitions,
-    group_shift_state,
-    group_mood_gap_threshold_minutes,
-    group_rest_in_full_on_mood_gap,
-    group_mood_gap_max_extra_wait_hours,
-    group_mood_gap_exclusions,
-    merge_interval_minutes,
-    waiting_recovery_names,
-    busy_resting_names,
-    excluded_candidates,
-    resting_priority_names,
-    free_blacklist,
-    recent_shift_on_by_rest_unit,
-    unregistered_idle_names,
-    dorm_mood_estimates,
-    idle_dorm_search_exhausted,
-    idle_dorm_search_stopped_at_micros,
-    reserved_product_replacements,
-    reserved_product_beds,
-    emergency_dorm_agents,
+projection_record!(Data {
+    config {
+        backup_group_tasks,
+        backup_explicit_tasks,
+        adjust_for_run_orders,
+        dorm_isolation,
+        alpha,
+        priority_replacement,
+        free_room_exclusions,
+        dorm_order,
+        standby_names,
+        plan,
+        run_order_rooms,
+        policy,
+        free_room,
+        power_plant_count,
+        group_mood_gap_threshold_minutes,
+        group_rest_in_full_on_mood_gap,
+        group_mood_gap_max_extra_wait_hours,
+        group_mood_gap_exclusions,
+        merge_interval_minutes,
+        excluded_candidates,
+        resting_priority_names,
+        free_blacklist,
+        unregistered_idle_names,
+    }
+    reset {
+        live_rooms,
+        operators,
+        recovery_order_version,
+        pos_mutation_epoch,
+        idle_dorm_refresh_epoch,
+        pending_group_transitions,
+    }
+    refresh {
+        alpha_meta_cache,
+        dorms,
+        now_micros,
+        party_time,
+        plan_conditions,
+        backup_group,
+        urgent_recovery_supporters,
+        group_recovery_full_members,
+        group_recovery_return_micros,
+        group_dorms,
+        group_shift_state,
+        waiting_recovery_names,
+        busy_resting_names,
+        recent_shift_on_by_rest_unit,
+        dorm_mood_estimates,
+        idle_dorm_search_exhausted,
+        idle_dorm_search_stopped_at_micros,
+        reserved_product_replacements,
+        reserved_product_beds,
+        emergency_dorm_agents,
+    }
 });

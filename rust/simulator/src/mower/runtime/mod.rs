@@ -139,6 +139,9 @@ pub struct Scheduler {
     /// Incremented by physical room commits, including short-lived substitutions.
     pub physical_revision: u64,
     pub(crate) room_buffers: crate::mower::rooms::Buffers,
+    /// Only the simulation worker owns the queue and configuration between
+    /// calls. A public scheduler must observe independent edits on every call.
+    worker: Option<clock::Worker>,
     /// Only one arrangement can be in flight. Preserve the registry and
     /// string capacities between snapshots, never the previous locations.
     arrangement_positions: Map<(String, i32)>,
@@ -150,6 +153,13 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    pub(crate) fn new_internal(w: &mut World, host: &mut Host) -> Result<Self> {
+        let mut scheduler = Self::new(w, host)?;
+        scheduler.data.index_roster();
+        scheduler.worker = Some(clock::Worker::default());
+        Ok(scheduler)
+    }
+
     pub fn new(w: &mut World, host: &mut Host) -> Result<Self> {
         if host.production.is_some() && w.ui_scene.is_empty() {
             "INFRA_MAIN".clone_into(&mut w.ui_scene);
@@ -208,6 +218,9 @@ impl Scheduler {
         self.data = next;
         self.scheduling = SchedulingOptions::from_world(w);
         self.config_revision = w.config_revision;
+        if let Some(worker) = &mut self.worker {
+            *worker = clock::Worker::default();
+        }
         self.observation_revision += 1;
         self.empty_correction = None;
         self.replacement_cache = Default::default();

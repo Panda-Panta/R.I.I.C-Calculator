@@ -1286,3 +1286,185 @@ fn overlapping_free_and_group_beds_use_first_regular_and_refresh_after_move() ->
     );
     Ok(())
 }
+
+#[test]
+fn indexed_observations_match_live_rooms_during_late_registration_and_transfers() -> Result<()> {
+    let mut fast = fixture()?;
+    let mut live = fixture()?;
+    let idle = "char_123_fang";
+    let cards = ["A", "R", "Q", idle, "X"];
+    for (s, w, _) in [&mut fast, &mut live] {
+        w.config["availableIdleOperators"] = json!([idle]);
+        s.data.plan.insert("work".into(), names(&["A", "R", "Q"]));
+        s.data
+            .plan
+            .insert(DORM.into(), names(&["Free", "Free", "Free"]));
+        s.data.dorms = (0..3).map(|i| Dorm::new(DORM, i)).collect();
+        for name in ["A", "R", "Q", "X", "outgoing"] {
+            // Two names start at the same stale position, a third has no slot.
+            s.data.sync_operator_registration(Op {
+                current_room: DORM.into(),
+                current_index: if name == "outgoing" { -1 } else { 0 },
+                mood: 24.,
+                time_stamp_micros: Some(0),
+                ..Op::new(name)
+            });
+            w.morale.insert(name.into(), 24.);
+        }
+        w.recovery_order.sync(&s.data);
+    }
+    fast.0.room_buffers.managed = true;
+    fast.0.data.index_roster();
+    for step in 0..96 {
+        let room = if step % 3 == 1 { "work" } else { DORM };
+        let len = if step % 5 == 1 { 1 } else { 3 };
+        let row: Vec<String> = (0..len)
+            .map(|i| cards[(step + i + 1) % cards.len()].to_owned())
+            .collect();
+        for (s, w, host) in [&mut fast, &mut live] {
+            if step % 17 == 0 {
+                w.config_revision += 1;
+            }
+            s.data.now_micros = micros(step as f64 / 7.);
+            w.time = step as f64 / 7.;
+            for (i, n) in ["A", "R", "Q"].into_iter().enumerate() {
+                w.morale.insert(n.into(), ((step + 3 * i) % 25) as f64);
+            }
+            let mut task = Task::new(Kind::ShiftOn, s.data.now_micros);
+            task.plan.insert(room.to_owned(), row.clone());
+            confirm_physical_room(s, w, host, room, &row);
+            observe_room(s, w, host, room, Some(&mut task), &[])?;
+            if step % 4 == 0 {
+                observe_room(s, w, host, room, Some(&mut task), &[])?;
+            }
+        }
+        let a = &fast.0.data;
+        let b = &live.0.data;
+        assert!(a.operators.keys().eq(b.operators.keys()));
+        assert!(a.operators.contains_key(idle));
+        for (id, op) in a.operators.values().enumerate() {
+            let other = &b.operators[id];
+            assert_eq!(
+                (
+                    &op.current_room,
+                    op.current_index,
+                    op.dorm_position_version,
+                    op.mood.to_bits(),
+                    op.depletion_rate.to_bits(),
+                    op.time_stamp_micros,
+                    op.mood_is_prediction,
+                    &op.dorm_recovery_observation,
+                    op.resting_from_train,
+                    op.temporary_dorm_fill
+                ),
+                (
+                    &other.current_room,
+                    other.current_index,
+                    other.dorm_position_version,
+                    other.mood.to_bits(),
+                    other.depletion_rate.to_bits(),
+                    other.time_stamp_micros,
+                    other.mood_is_prediction,
+                    &other.dorm_recovery_observation,
+                    other.resting_from_train,
+                    other.temporary_dorm_fill
+                ),
+                "step {step}, {}",
+                op.name
+            );
+        }
+        for (x, y) in a.all_dorms().zip(b.all_dorms()) {
+            assert_eq!(
+                (&x.name, x.time_micros),
+                (&y.name, y.time_micros),
+                "step {step}"
+            );
+        }
+        assert_eq!(fast.0.observation_revision, live.0.observation_revision);
+        assert_eq!(fast.0.physical_revision, live.0.physical_revision);
+        assert!(
+            fast.0
+                .room_buffers
+                .physical
+                .view(&fast.1, room, 3)
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_picker_rereads_morale_and_refreshes_account_after_each_registration() -> Result<()> {
+    let ids = [
+        "char_123_fang",
+        "char_237_gravel",
+        "char_103_angel",
+        "char_102_texas",
+    ];
+    let mut fast = fixture()?;
+    let mut live = fixture()?;
+    let mut cached = selection::Picker::default();
+    cached.set_managed(true);
+    for (s, w, _) in [&mut fast, &mut live] {
+        s.data.plan.insert(DORM.into(), names(&["Free", "Free"]));
+        w.config["availableIdleOperators"] = json!(ids);
+        w.config["freeBlacklist"] = json!([ids[1]]);
+        for n in ["A", "B"] {
+            s.data.sync_operator_registration(Op::new(n));
+            w.morale.insert(n.into(), 24.);
+        }
+        w.morale.insert(ids[2].into(), 12.);
+    }
+    for step in 0..48 {
+        let mut rows = vec![];
+        let mut rebuilt = selection::Picker::default();
+        for ((s, w, host), picker) in [(&mut fast, &mut cached), (&mut live, &mut rebuilt)] {
+            if step == 2 {
+                // No size change. Ranking must still follow live physical mood.
+                w.morale.insert(ids[2].into(), 24.);
+                w.morale.insert("B".into(), 4.);
+            }
+            if step == 4 {
+                w.config_revision += 1;
+                w.config["freeBlacklist"] = json!(["A", ids[2]]);
+                w.config["availableIdleOperators"] = json!([ids[3], ids[2], ids[1], ids[0]]);
+            }
+            if step > 4 {
+                w.morale
+                    .insert("B".into(), if step % 3 == 0 { 25. } else { 24. });
+                w.morale.insert(ids[1].into(), ((step * 7) % 25) as f64);
+            }
+            let mut row = names(&["Free", "Free"]);
+            let mut task = Task::new(Kind::FillDorm, 0);
+            if step % 2 == 1 {
+                task.plan.insert("work".into(), names(&["B"]));
+            }
+            picker.pick_cards(w, host, &mut s.data, DORM, &mut row, &mut task, true)?;
+            rows.push(row);
+        }
+        assert_eq!(rows[0], rows[1], "step {step}");
+        if step == 0 {
+            assert_eq!(rows[0], names(&[ids[2], "A"]));
+        }
+        if step == 2 {
+            assert_eq!(rows[0], names(&["B", "A"]));
+        }
+        assert!(
+            fast.0
+                .data
+                .operators
+                .keys()
+                .eq(live.0.data.operators.keys())
+        );
+        for (a, b) in fast
+            .0
+            .data
+            .operators
+            .values()
+            .zip(live.0.data.operators.values())
+        {
+            assert!(a.dorm_mood_peers.iter().eq(b.dorm_mood_peers.iter()));
+        }
+    }
+    Ok(())
+}

@@ -352,8 +352,7 @@ impl Kinematics {
     fn compile(&mut self, w: &World, rates: &Rates, f: &Frame) {
         let clock = Clock::new(w, rates, f, f64::INFINITY);
         self.screening = f.fast_screening;
-        self.slopes = w.morale.clone();
-        self.slopes.values_mut().for_each(|r| *r = 0.);
+        self.slopes = w.morale.keys().map(|id| (id.clone(), 0.)).collect();
         self.clocks.clear();
         self.bands = crate::projection::BAND_IDS.map(|id| w.morale.get_index_of(id));
         let fia = w.config["fiammetta"]["operatorId"].as_str();

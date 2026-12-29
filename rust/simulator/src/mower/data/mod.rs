@@ -269,6 +269,7 @@ impl Default for MoodPolicy {
     }
 }
 
+mod index;
 mod positions;
 pub use positions::{LiveRooms, Membership};
 mod operator;

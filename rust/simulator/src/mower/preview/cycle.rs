@@ -214,6 +214,7 @@ fn state_key<'a>(
     conditions: &[bool],
     explicit: &Set,
     vacancies: &Vacancies,
+    affected: Option<&projection::Affected>,
 ) -> StateKey<'a> {
     fn sorted(set: &Set) -> Vec<String> {
         let mut v: Vec<_> = set.iter().cloned().collect();
@@ -222,31 +223,27 @@ fn state_key<'a>(
     }
     // A private replay cannot change the layout. Borrow its identifiers from
     // the live roster while the projected positions keep changing each pass.
-    let positions = sim
-        .operators
-        .values()
-        .filter_map(|op| {
-            let original = base.and_then(|d| d.operators.get_key_value(&op.name));
-            if original.is_some_and(|(_, old)| {
-                old.current_room == op.current_room && old.current_index == op.current_index
-            }) {
-                return None;
-            }
-            let name = match original {
-                Some((key, _)) => Cow::Borrowed(key.as_str()),
-                None => Cow::Owned(op.name.clone()),
-            };
-            let room = if op.current_room.is_empty() {
-                Cow::Borrowed("")
-            } else if let Some((key, _)) = base.and_then(|d| d.plan.get_key_value(&op.current_room))
-            {
-                Cow::Borrowed(key.as_str())
-            } else {
-                Cow::Owned(op.current_room.clone())
-            };
-            Some((name, room, op.current_index))
-        })
-        .collect();
+    let mut positions = Vec::new();
+    projection::Affected::visit(affected, sim, |op| {
+        let original = base.and_then(|d| d.operators.get_key_value(&op.name));
+        if original.is_some_and(|(_, old)| {
+            old.current_room == op.current_room && old.current_index == op.current_index
+        }) {
+            return;
+        }
+        let name = match original {
+            Some((key, _)) => Cow::Borrowed(key.as_str()),
+            None => Cow::Owned(op.name.clone()),
+        };
+        let room = if op.current_room.is_empty() {
+            Cow::Borrowed("")
+        } else if let Some((key, _)) = base.and_then(|d| d.plan.get_key_value(&op.current_room)) {
+            Cow::Borrowed(key.as_str())
+        } else {
+            Cow::Owned(op.current_room.clone())
+        };
+        positions.push((name, room, op.current_index));
+    });
     StateKey {
         conditions: conditions.to_vec(),
         explicit: sorted(explicit),
@@ -419,7 +416,8 @@ pub(super) fn prepare_cycle(
     } else {
         Default::default()
     };
-    let mut sim = projection::Projection::new(data, &[]);
+    let mut sim = projection::Projection::for_cycle(data, private);
+    let mut affected = projection::Affected::new(data, simple);
     let mut requests = coordination_requests(data, task, &coalesced);
     let mut step = step_for(
         task.kind,
@@ -533,23 +531,43 @@ pub(super) fn prepare_cycle(
             simple.then_some(transitions),
         );
         initial = false;
-        projection::apply_step(&mut sim, &step, &transitions, private);
+        if let Some(selected) = &mut affected {
+            selected.observe(data, &step.plan);
+        }
+        let fresh = if pass == 0 { affected.as_ref() } else { None };
+        projection::apply_step(&mut sim, &step, &transitions, private, fresh);
         vacancies.observe(&step);
         let base = simple.then_some(&*data);
-        if pass > 0 && !seen.insert(state_key(&sim, base, &conditions, &explicit, &vacancies)) {
+        if pass > 0
+            && !seen.insert(state_key(
+                &sim,
+                base,
+                &conditions,
+                &explicit,
+                &vacancies,
+                affected.as_ref(),
+            ))
+        {
             return Err(veto("完整换班预演出现循环，保留原任务，暂不执行换人"));
         }
         if let Some(next) = continuation(
             &mut sim, &pending, &explicit, options, proofs, simple, &vacancies,
         )? {
             if pass == 0 {
-                seen.insert(state_key(&sim, base, &conditions, &explicit, &vacancies));
+                seen.insert(state_key(
+                    &sim,
+                    base,
+                    &conditions,
+                    &explicit,
+                    &vacancies,
+                    affected.as_ref(),
+                ));
             }
             requests.extend(next.coordination_request_names.iter().cloned());
             step = next;
             continue;
         }
-        let plan = projection::delta(data, &sim, &vacancies.unresolved);
+        let plan = projection::delta(data, &sim, &vacancies.unresolved, affected.as_ref());
         let intent = saved_intent.as_ref().unwrap_or(&task.plan);
         if projection::cancelled_shift(data, &sim, task, intent, &conditions, &coalesced, &plan) {
             return Err(veto(

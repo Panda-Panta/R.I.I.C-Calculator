@@ -10,6 +10,9 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+mod sources;
+use sources::Sources;
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resource {
@@ -76,12 +79,17 @@ pub fn build(frame: &Frame) -> Global {
 /// Reuse the previous frame's ID buffers across staff changes. No previous
 /// activity, contribution or resource value is carried across frames.
 pub fn rebuild(frame: &Frame, previous: Global) -> Global {
-    resolve(frame, Some(&frame.active), previous)
+    resolve(frame, Some(&frame.active), previous, false)
+}
+
+/// The host reprojects a fresh frame when its schedule configuration changes.
+pub(crate) fn rebuild_host(frame: &Frame, previous: Global) -> Global {
+    resolve(frame, Some(&frame.active), previous, true)
 }
 
 /// Several recovery projections omit the active set and use the frame's zero list alone.
 pub fn build_without_active(frame: &Frame) -> Global {
-    resolve(frame, None, Global::default())
+    resolve(frame, None, Global::default(), false)
 }
 
 pub fn is_support_operator_working(frame: &Frame, id: &str, active: Option<&Set>) -> bool {
@@ -112,9 +120,33 @@ fn includes(ids: &[String], id: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Placement {
     Support,
+    Office,
     Dynamic,
+    Manufacture,
+    Trading,
+    Control,
     Recycle,
     Dorm,
+}
+
+impl Placement {
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+const IRIS: u8 = 1;
+const CZERNY: u8 = 2;
+const SENSHI: u8 = 4;
+const VIRTUOSA: u8 = 8;
+
+// Only four dorm providers change global resources. Virtuosa also needs
+// the distinct catalog residents of her own room.
+#[derive(Default, Clone, Copy, PartialEq)]
+struct DormSources {
+    providers: u8,
+    level: i32,
+    residents: i32,
 }
 
 // These memberships are independent of promotions and apply even at zero morale.
@@ -123,6 +155,7 @@ struct Tags {
     durin: bool,
     wandering: bool,
     platform: bool,
+    dorm: u8,
 }
 
 static TAGS: LazyLock<Vec<Tags>> = LazyLock::new(|| {
@@ -132,6 +165,13 @@ static TAGS: LazyLock<Vec<Tags>> = LazyLock::new(|| {
             durin: op.tag("durin"),
             wandering: crate::dorm::wandering_medic(&op.char_id),
             platform: op.tag("workPlatform"),
+            dorm: match op.char_id.as_str() {
+                "char_338_iris" => IRIS,
+                "char_4047_pianst" => CZERNY,
+                "char_4143_sensi" => SENSHI,
+                "char_245_cello" => VIRTUOSA,
+                _ => 0,
+            },
         })
         .collect()
 });
@@ -143,6 +183,9 @@ struct Occupant {
     op: &'static Operator,
     index: usize,
     placement: Placement,
+    // All locations survive a duplicate, including a working provider
+    // whose activity was ultimately determined by the dorm.
+    facilities: u8,
     active: bool,
     sui_work_slots: usize,
 }
@@ -180,6 +223,9 @@ struct Roster {
     prefix_counts: Counts,
     support: Vec<Occupant>,
     support_counts: Counts,
+    dorms: Vec<DormSources>,
+    dorm_sources_changed: bool,
+    physical_gold: f64,
 }
 
 impl Roster {
@@ -189,25 +235,39 @@ impl Roster {
         self.positions.fill(usize::MAX);
         self.overlap = false;
         self.counts = Counts::default();
+        self.physical_gold = 0.;
         for room in &frame.rooms {
-            self.facility(frame, active, &room.operator_ids, Placement::Dynamic);
+            let placement = match room.kind.as_str() {
+                "manufacture" => {
+                    if room.product == "gold" {
+                        self.physical_gold += 1.;
+                    }
+                    Placement::Manufacture
+                }
+                "trading" => Placement::Trading,
+                _ => Placement::Dynamic,
+            };
+            self.facility(frame, active, &room.operator_ids, placement);
         }
         self.control_start = self.filled;
-        self.facility(frame, active, &frame.control, Placement::Dynamic);
+        self.facility(frame, active, &frame.control, Placement::Control);
         self.prefix = self.filled;
         self.assigned_prefix = self.slots[..self.prefix]
             .iter()
             .filter(|slot| slot.active)
             .count();
         self.prefix_counts = self.counts;
-        for dorm in &frame.dorms {
-            self.facility(frame, active, &dorm.operator_ids, Placement::Dorm);
-        }
+        self.visit_dorms(frame, active);
 
         let before_support = std::mem::take(&mut self.counts);
         let support_start = self.filled;
         for kind in ["reception", "workshop", "office", "training"] {
-            self.facility(frame, active, frame.facility(kind), Placement::Support);
+            let placement = if kind == "office" {
+                Placement::Office
+            } else {
+                Placement::Support
+            };
+            self.facility(frame, active, frame.facility(kind), placement);
         }
         self.facility(
             frame,
@@ -244,14 +304,7 @@ impl Roster {
         }
         self.filled = self.prefix;
         self.counts = self.prefix_counts;
-        for dorm in &frame.dorms {
-            self.facility(
-                frame,
-                Some(&frame.active),
-                &dorm.operator_ids,
-                Placement::Dorm,
-            );
-        }
+        self.visit_dorms(frame, Some(&frame.active));
         self.slots.truncate(self.filled);
         for (offset, slot) in self.support.iter().enumerate() {
             let pos = &mut self.positions[slot.index];
@@ -264,6 +317,34 @@ impl Roster {
         self.slots.extend_from_slice(&self.support);
         self.filled = self.slots.len();
         self.counts.include(self.support_counts);
+    }
+
+    fn visit_dorms(&mut self, frame: &Frame, active: Option<&Set>) {
+        self.dorm_sources_changed = self.dorms.len() != frame.dorms.len();
+        self.dorms.resize(frame.dorms.len(), DormSources::default());
+        for (i, dorm) in frame.dorms.iter().enumerate() {
+            let first = self.filled;
+            let ids = &dorm.operator_ids;
+            let providers = self.facility(frame, active, ids, Placement::Dorm);
+            let residents = if providers & VIRTUOSA == 0 {
+                0
+            } else if !self.overlap {
+                (self.filled - first) as i32
+            } else {
+                // A duplicate may refer to another room or to a prior bed here.
+                ids.iter()
+                    .enumerate()
+                    .filter(|(j, id)| !ids[..*j].contains(id) && frame.op(id).is_some())
+                    .count() as i32
+            };
+            let current = DormSources {
+                providers,
+                level: dorm.level,
+                residents,
+            };
+            self.dorm_sources_changed |= self.dorms[i] != current;
+            self.dorms[i] = current;
+        }
     }
 
     #[inline]
@@ -285,6 +366,7 @@ impl Roster {
                 op,
                 index,
                 placement,
+                facilities: placement.bit(),
                 active,
                 sui_work_slots: 0,
             };
@@ -297,6 +379,7 @@ impl Roster {
         } else {
             self.overlap = true;
             let slot = &mut self.slots[*position];
+            slot.facilities |= placement.bit();
             if placement >= slot.placement {
                 slot.placement = placement;
                 slot.active = active;
@@ -312,7 +395,8 @@ impl Roster {
         active: Option<&Set>,
         ids: &[String],
         placement: Placement,
-    ) {
+    ) -> u8 {
+        let mut dorm = 0;
         let mut sui = false;
         let mut elite = false;
         let catalog = catalog::all();
@@ -331,9 +415,19 @@ impl Roster {
                 continue;
             };
             let working = match placement {
-                Placement::Dorm => true,
+                Placement::Dorm => {
+                    dorm |= TAGS[index].dorm;
+                    true
+                }
                 Placement::Recycle => is_support_operator_working(frame, id, active),
-                Placement::Dynamic if let Some(awake) = active => awake.contains(id),
+                Placement::Dynamic
+                | Placement::Manufacture
+                | Placement::Trading
+                | Placement::Control
+                    if let Some(awake) = active =>
+                {
+                    awake.contains(id)
+                }
                 _ => !frame.zero.contains(id),
             };
             let occupant = self.visit(index, op, placement, working);
@@ -345,6 +439,7 @@ impl Roster {
         }
         self.counts.sui += usize::from(sui);
         self.counts.elite += usize::from(elite);
+        dorm
     }
 
     fn get(&self, id: &str) -> Option<&Occupant> {
@@ -354,22 +449,6 @@ impl Roster {
 
     fn active(&self, id: &str) -> bool {
         self.get(id).is_some_and(|slot| slot.active)
-    }
-
-    fn in_room(&self, frame: &Frame, kind: &str, id: &str) -> bool {
-        self.active(id)
-            && frame
-                .rooms
-                .iter()
-                .any(|room| room.kind == kind && includes(&room.operator_ids, id))
-    }
-
-    fn in_control(&self, frame: &Frame, id: &str) -> bool {
-        self.active(id) && includes(&frame.control, id)
-    }
-
-    fn in_office(&self, frame: &Frame, id: &str, skill: &str) -> bool {
-        self.active(id) && includes(frame.facility("office"), id) && frame.has(id, skill)
     }
 
     fn publish(&self, global: &mut Global, start_at_dorms: bool, spare_ids: &mut Vec<String>) {
@@ -418,14 +497,6 @@ fn write_id(ids: &mut Vec<String>, i: usize, id: &str) {
 const LING: &str = "char_2023_ling";
 const DUSK: &str = "char_2015_dusk";
 
-fn ling_provides(frame: &Frame, roster: &Roster) -> bool {
-    roster.in_control(frame, LING) && frame.has(LING, "control_costToBD[000]")
-}
-
-fn extra_recruit_slots(frame: &Frame) -> f64 {
-    (frame.level("office") - 1).max(0) as f64
-}
-
 /// Morale evaluation may supply a different active set than production does.
 pub fn derive_worldly_fireworks(frame: &Frame, active: &Set) -> f64 {
     let configured = frame.resource("worldlyFireworks");
@@ -434,40 +505,7 @@ pub fn derive_worldly_fireworks(frame: &Frame, active: &Set) -> f64 {
     }
     let mut roster = Roster::default();
     roster.refresh(frame, Some(active));
-    base_fireworks(frame, &roster)
-        + if mr_nothing(frame, &roster) {
-            frame.dormitory_occupant_count as f64
-        } else {
-            0.
-        }
-}
-
-fn mr_nothing(frame: &Frame, roster: &Roster) -> bool {
-    roster.in_room(frame, "trading", "char_455_nothin")
-        && frame.has("char_455_nothin", "trade_ord_spd_bd_n2[000]")
-}
-fn base_fireworks(frame: &Frame, roster: &Roster) -> f64 {
-    let mut value = 0.;
-    if ling_provides(frame, roster) && frame.mood(LING) > 12. {
-        value += 15.;
-    }
-    if roster.in_control(frame, DUSK) && frame.mood(DUSK) <= 12. {
-        value += 15.;
-    }
-    if roster.in_control(frame, "char_2024_chyue") {
-        // This is a count of working slots, unlike the once-per-room global Sui count.
-        let count = roster
-            .slots
-            .iter()
-            .filter(|slot| slot.active)
-            .map(|slot| slot.sui_work_slots)
-            .sum::<usize>();
-        value += count.min(5) as f64 * 5.;
-    }
-    if roster.in_office(frame, "char_473_mberry", "hire_spd_bd_n1_n1[200]") {
-        value += extra_recruit_slots(frame) * 10.;
-    }
-    value
+    sources::morale_fireworks(frame, &roster)
 }
 
 pub fn work_platform(id: &str) -> bool {
@@ -486,7 +524,12 @@ pub fn work_platform(id: &str) -> bool {
 
 /// Count power rooms, bonus rooms and active robot slots separately.
 /// Lancet-2's presence matters for Eunectes even when Lancet-2 is exhausted.
-fn power_stations(frame: &Frame, roster: &Roster) -> (EffectivePowerStations, usize) {
+fn power_stations(
+    frame: &Frame,
+    roster: &Roster,
+    greyy: bool,
+    eunectes: bool,
+) -> (EffectivePowerStations, usize) {
     let power_rooms = frame.rooms.iter().filter(|room| room.kind == "power");
     let grey_room = power_rooms
         .clone()
@@ -514,17 +557,10 @@ fn power_stations(frame: &Frame, roster: &Roster) -> (EffectivePowerStations, us
             }
         }
     }
-    if grey_room.is_some()
-        && !other_platform
-        && roster.active("char_1027_greyy2")
-        && frame.has("char_1027_greyy2", "power_count[000]")
-    {
+    if grey_room.is_some() && !other_platform && roster.active("char_1027_greyy2") && greyy {
         stations.grey_bonus = 1.;
     }
-    if lancet
-        && roster.in_control(frame, "char_416_zumama")
-        && frame.has("char_416_zumama", "control_pow_bot[000]")
-    {
+    if lancet && eunectes {
         stations.eunectes_bonus = 2.;
     }
     stations.count = stations.physical + stations.grey_bonus + stations.eunectes_bonus;
@@ -671,8 +707,10 @@ impl ControlSnapshot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct WorkLinks {
+    kirara_divisor: f64,
+    eunectes: bool,
     rosmontis: bool,
     ebenholz: bool,
     whisperain: bool,
@@ -690,28 +728,11 @@ struct WorkLinks {
 }
 
 impl WorkLinks {
-    fn read(frame: &Frame, roster: &Roster) -> Self {
-        let configured = frame.resource("worldlyFireworks");
-        Self {
-            rosmontis: roster.in_room(frame, "manufacture", "char_391_rosmon"),
-            ebenholz: roster.in_room(frame, "trading", "char_4046_ebnhlz"),
-            whisperain: roster.in_office(frame, "char_436_whispr", "hire_spd_bd_n1[000]"),
-            bassline: roster.in_office(frame, "char_4109_baslin", "hire_spd_bd_n1_n1[300]"),
-            dusk: roster.in_control(frame, DUSK) && frame.mood(DUSK) > 12.,
-            ling: ling_provides(frame, roster) && frame.mood(LING) <= 12.,
-            pozemka: roster.in_room(frame, "trading", "char_4055_bgsnow")
-                && frame.has("char_4055_bgsnow", "trade_ord_line_durin[010]"),
-            extra_recruit_slots: extra_recruit_slots(frame) as i32,
-            base_fireworks: if configured > 0. {
-                configured
-            } else {
-                base_fireworks(frame, roster)
-            },
-            fireworks_per_resident: configured <= 0. && mr_nothing(frame, roster),
-            sui: frame.resource("suiFacilities"),
-            monster_cuisine: frame.resource("monsterCuisine"),
-            thought_chain: frame.resource("manufacturePerceptionInformation"),
-            resonance: frame.resource("tradingPerceptionInformation"),
+    fn fireworks(&self, residents: i32) -> f64 {
+        if self.fireworks_per_resident {
+            self.base_fireworks + residents as f64
+        } else {
+            self.base_fireworks
         }
     }
 }
@@ -762,46 +783,38 @@ fn number_detail(details: &mut Vec<String>, idx: usize, prefix: &str, value: i32
     write!(text, "{value}").unwrap();
 }
 
-fn dorm_resources(frame: &Frame, links: &WorkLinks, global: &mut Global) {
+fn dorm_resources(
+    residents: i32,
+    dorms: &[DormSources],
+    sources: &Sources,
+    links: &WorkLinks,
+    global: &mut Global,
+) {
     let mut perception = Contributions::new(&mut global.perception_information, None);
     let mut cuisine = 0.;
     let mut dream_layers = 0.;
-    let mut virtuosa = false;
     if links.rosmontis {
-        perception.add("迷迭香 +", frame.dormitory_occupant_count);
+        perception.add("迷迭香 +", residents);
     }
     if links.ebenholz {
-        perception.add("黑键 +", frame.dormitory_occupant_count);
+        perception.add("黑键 +", residents);
     }
     if links.whisperain {
         perception.add("絮雨 +", links.extra_recruit_slots * 10);
     }
 
-    for dorm in &frame.dorms {
-        let ids = &dorm.operator_ids;
-        let mut iris = false;
-        let mut czerny = false;
-        let mut senshi = false;
-        for id in ids {
-            match id.as_str() {
-                "char_338_iris" => iris = true,
-                "char_4047_pianst" => czerny = true,
-                "char_245_cello" => virtuosa = true,
-                "char_4143_sensi" => senshi = true,
-                _ => {}
-            }
-        }
+    for dorm in dorms {
         let level = dorm.level;
-        if iris && frame.has("char_338_iris", "dorm_rec_bd_n1_n2[000]") {
+        if dorm.providers & IRIS != 0 && sources.iris {
             dream_layers += level as f64;
-            if frame.has("char_338_iris", "dorm_rec_bd_n1[000]") {
+            if sources.iris_perception {
                 perception.add("爱丽丝 +", level);
             }
         }
-        if czerny && frame.has("char_4047_pianst", "dorm_rec_bd_n1[100]") {
+        if dorm.providers & CZERNY != 0 && sources.czerny {
             perception.add("车尔尼 +", level);
         }
-        if senshi && frame.has("char_4143_sensi", "dorm_rec_bd_dungeon[000]") {
+        if dorm.providers & SENSHI != 0 && sources.senshi {
             cuisine += level as f64;
         }
     }
@@ -828,17 +841,9 @@ fn dorm_resources(frame: &Frame, links: &WorkLinks, global: &mut Global) {
 
     let mut resonance =
         Contributions::new(&mut global.silent_resonance, links.ebenholz.then_some(info));
-    if virtuosa {
-        for dorm in &frame.dorms {
-            let ids = &dorm.operator_ids;
-            if includes(ids, "char_245_cello") {
-                let count = ids
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, id)| !ids[..*i].contains(id) && frame.op(id).is_some())
-                    .count();
-                resonance.add("塑心 +", count as i32);
-            }
+    for dorm in dorms {
+        if dorm.providers & VIRTUOSA != 0 {
+            resonance.add("塑心 +", dorm.residents);
         }
     }
     if links.bassline {
@@ -847,24 +852,19 @@ fn dorm_resources(frame: &Frame, links: &WorkLinks, global: &mut Global) {
     resonance.finish(links.resonance);
 }
 
-fn gold_lines(frame: &Frame, roster: &Roster, links: &WorkLinks, global: &mut Global) {
-    let physical = global.physical_gold_production_lines;
-    let durin = if links.pozemka {
-        roster.counts.durin.min(4) as f64
+fn gold_lines(
+    physical: f64,
+    durin: f64,
+    kirara_divisor: f64,
+    configured: f64,
+    global: &mut Global,
+) {
+    let kirara = if kirara_divisor > 0. {
+        (physical / kirara_divisor).floor() * 2.
     } else {
         0.
     };
-    let kirara = if roster.in_room(frame, "trading", "char_478_kirara") {
-        let divisor = if frame.has("char_478_kirara", "trade_ord_line_gold[010]") {
-            2.
-        } else {
-            4.
-        };
-        (physical / divisor).floor() * 2.
-    } else {
-        0.
-    };
-    let configured = frame.resource("additionalGoldProductionLines");
+    global.physical_gold_production_lines = physical;
     global.durin_gold_production_lines = durin;
     let gold = &mut global.gold_production_lines;
     gold.set(
@@ -899,6 +899,9 @@ fn gold_lines(frame: &Frame, roster: &Roster, links: &WorkLinks, global: &mut Gl
 struct Projection {
     layout: u64,
     catalog: Option<Arc<catalog::Catalog>>,
+    host: bool,
+    sources: Sources,
+    residents: i32,
     control: ControlSnapshot,
     roster: Roster,
     links: WorkLinks,
@@ -915,21 +918,53 @@ impl Projection {
                 .is_some_and(|catalog| Arc::ptr_eq(catalog, &frame.catalog))
     }
 
-    fn finish(&mut self, frame: &Frame, global: &mut Global, dorm_only: bool) {
+    fn finish(
+        &mut self,
+        frame: &Frame,
+        global: &mut Global,
+        links: WorkLinks,
+        dorm_only: bool,
+        reuse: bool,
+    ) {
         self.roster.publish(global, dorm_only, &mut self.spare_ids);
-        global.sui_facilities = if self.links.sui > 0. {
-            self.links.sui
+        global.sui_facilities = if links.sui > 0. {
+            links.sui
         } else {
             self.roster.counts.sui as f64
         };
-        global.worldly_fireworks = self.links.base_fireworks;
-        if self.links.fireworks_per_resident {
-            global.worldly_fireworks += frame.dormitory_occupant_count as f64;
+        let residents = frame.dormitory_occupant_count;
+        global.worldly_fireworks = links.fireworks(residents);
+
+        // Ordinary bed swaps cannot affect dorm resources except through
+        // Rosmontis and Ebenholz. Virtuosa's own room count is in DormSources.
+        if !reuse
+            || self.roster.dorm_sources_changed
+            || self.links != links
+            || (self.residents != residents && (links.rosmontis || links.ebenholz))
+        {
+            dorm_resources(residents, &self.roster.dorms, &self.sources, &links, global);
         }
-        dorm_resources(frame, &self.links, global);
-        if !dorm_only || self.links.pozemka {
-            gold_lines(frame, &self.roster, &self.links, global);
+        let physical = self.roster.physical_gold;
+        let durin = if links.pozemka {
+            self.roster.counts.durin.min(4) as f64
+        } else {
+            0.
+        };
+        if !reuse
+            || physical != global.physical_gold_production_lines
+            || durin != global.durin_gold_production_lines
+            || self.links.kirara_divisor != links.kirara_divisor
+        {
+            gold_lines(
+                physical,
+                durin,
+                links.kirara_divisor,
+                self.sources.extra_gold,
+                global,
+            );
         }
+        self.links = links;
+        self.residents = residents;
     }
 }
 
@@ -995,19 +1030,25 @@ pub fn rebuild_dorms(frame: &Frame, mut previous: Global) -> Global {
         if !cache.roster.overlap && cache.same_layout(frame) {
             cache.roster.refresh_dorms(frame);
             if !cache.roster.overlap {
-                cache.finish(frame, &mut previous, true);
+                cache.finish(frame, &mut previous, cache.links, true, cache.host);
                 previous.cache.0 = Some(cache);
                 return previous;
             }
         }
         previous.cache.0 = Some(cache);
     }
-    rebuild(frame, previous)
+    let host = previous.cache.0.as_ref().is_some_and(|cache| cache.host);
+    resolve(frame, Some(&frame.active), previous, host)
 }
 
-fn resolve(frame: &Frame, active: Option<&Set>, mut global: Global) -> Global {
+fn resolve(frame: &Frame, active: Option<&Set>, mut global: Global, host: bool) -> Global {
     let mut cache = global.cache.0.take().unwrap_or_default();
     let same_layout = cache.same_layout(frame);
+    let reuse = host && cache.host && same_layout;
+    if !reuse {
+        cache.sources = Sources::compile(frame);
+    }
+    cache.host = host;
     if !same_layout {
         cache.layout = frame.morale_layout_revision;
         cache.catalog = (cache.layout != 0).then(|| frame.catalog.clone());
@@ -1015,12 +1056,13 @@ fn resolve(frame: &Frame, active: Option<&Set>, mut global: Global) -> Global {
     let roster = &mut cache.roster;
     let reuse_control = same_layout && !roster.overlap;
     roster.refresh(frame, active);
-    cache.links = WorkLinks::read(frame, roster);
-    let (stations, robots) = power_stations(frame, roster);
+    let sources = &cache.sources;
+    let links = sources.links(frame, roster);
+    let (stations, robots) = power_stations(frame, roster, sources.greyy, links.eunectes);
     global.effective_power_stations = stations;
-    global.drone_capacity = frame.resource("droneCapacity");
-    global.trade_station_count = 0.;
-    global.physical_gold_production_lines = 0.;
+    global.drone_capacity = sources.drone_capacity;
+    global.trade_station_count = sources.trade_stations;
+    global.engineering_robots = sources.engineering_robots;
     global.unquantified_control_skills.clear();
     let training = frame.facility("training").iter().map(String::as_str).chain(
         frame.resources["trainingOperatorIds"]
@@ -1035,35 +1077,18 @@ fn resolve(frame: &Frame, active: Option<&Set>, mut global: Global) -> Global {
         count += 1;
     }
     global.training_operator_ids.truncate(count);
-    let mut levels = frame.levels.get("central").copied().unwrap_or(5);
-    let mut manufacture_count = 0.;
-    for room in &frame.rooms {
-        levels += room.level;
-        match room.kind.as_str() {
-            "manufacture" => {
-                manufacture_count += 1.;
-                if room.product == "gold" {
-                    global.physical_gold_production_lines += 1.;
-                }
-            }
-            "trading" => global.trade_station_count += 1.,
-            _ => {}
-        }
-    }
-    for kind in ["reception", "office", "training", "workshop", "recycle"] {
-        levels += frame.level(kind);
-    }
-    levels += frame.dorms.iter().map(|dorm| dorm.level).sum::<i32>();
-    global.engineering_robots = levels.min(64) as f64;
     cache.control.update(
         frame,
         roster,
         reuse_control,
         robots >= 2,
-        manufacture_count > global.trade_station_count + global.effective_power_stations.physical,
+        sources.manufacture_stations
+            > global.trade_station_count + global.effective_power_stations.physical,
     );
     cache.control.publish(&mut global);
-    cache.finish(frame, &mut global, false);
+    // A tentative dorm refresh may already have observed a duplicate before
+    // falling back here. Recompute contributions if that scan changed its inputs.
+    cache.finish(frame, &mut global, links, false, reuse && reuse_control);
     if active.is_some() {
         global.cache.0 = Some(cache);
     }

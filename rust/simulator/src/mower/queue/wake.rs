@@ -148,7 +148,7 @@ pub fn refresh_planning_wake(
             .operators
             .get_index(candidate.operator)
             .expect("candidate has a current roster ordinal");
-        let Some(&mood) = lookup(&w.morale, name, &mut candidate.mood) else {
+        let Some(&mood) = w.morale.cached(name, &mut candidate.mood) else {
             continue;
         };
         if mood <= candidate.threshold

@@ -15,6 +15,7 @@ mod tests;
 
 use crate::{EPS, Frame, Map, Room, Value, World, efficiency};
 use anyhow::{Context, Result, ensure};
+use clock::{FactoryClock, TradeClock};
 use drones::Drones;
 use factory::{Factory, Formula};
 use ledger::Ledger;
@@ -63,8 +64,12 @@ pub struct Production {
     ledger: Ledger,
     cached: clock::CachedFrame,
     drones: Drones,
+    // Each map is append-only. Its position is the index into the matching
+    // clock table, shared by settlement, native actions and reporting.
     factories: Map<Factory>,
     stations: Map<Station>,
+    factory_clocks: Vec<FactoryClock>,
+    trade_clocks: Vec<TradeClock>,
     products: Map<String>,
     recycle: Option<Recycle>,
     valid: bool,
@@ -82,6 +87,16 @@ fn room<'a>(frame: &'a Frame, id: &str) -> Result<&'a Room> {
         .iter()
         .find(|r| r.id == id)
         .with_context(|| format!("Production room unavailable: {id}"))
+}
+
+// Stable projections preserve the order of each kind of facility. A changed
+// layout can still resolve an existing site by name without moving its clock.
+fn site_index<T>(map: &Map<T>, position: usize, id: &str) -> Option<usize> {
+    if map.get_index(position).is_some_and(|(key, _)| key == id) {
+        Some(position)
+    } else {
+        map.get_index_of(id)
+    }
 }
 
 fn initial_formula(w: &World, room: &Room) -> Result<Formula> {
@@ -136,6 +151,8 @@ impl Production {
             order_lmd: 0.0,
             factories: Map::default(),
             stations: Map::default(),
+            factory_clocks: Vec::new(),
+            trade_clocks: Vec::new(),
             products: Map::default(),
             recycle: None,
             valid: true,
@@ -175,18 +192,32 @@ impl Production {
         if w.facility_types.len() != f.rooms.len() {
             w.facility_types.clear();
         }
-        for r in &f.rooms {
+        let (mut factory_index, mut trade_index) = (0, 0);
+        for (index, r) in f.rooms.iter().enumerate() {
             let kind = if r.kind == "trading" {
                 "trade"
             } else {
                 r.kind.as_str()
             };
-            if w.facility_types.get(&r.id).is_none_or(|v| v != kind) {
+            if !w
+                .facility_types
+                .get_index(index)
+                .is_some_and(|(id, v)| *id == r.id && v == kind)
+            {
                 w.facility_types.insert(r.id.clone(), kind.to_owned());
             }
+            // Projections normally enumerate both maps in the same order.
+            // Ad-hoc frames and replacement plans may reorder either table.
+            let evaluation = || match f.evaluations.get_index(index) {
+                Some((id, value)) if id == &r.id => value,
+                _ => &f.evaluations[&r.id],
+            };
             match r.kind.as_str() {
                 "manufacture" => {
-                    if !self.factories.contains_key(&r.id) {
+                    let slot = if let Some(slot) = site_index(&self.factories, factory_index, &r.id)
+                    {
+                        slot
+                    } else {
                         let formula = initial_formula(w, r)?;
                         if r.level < formula.level() {
                             self.valid = false;
@@ -196,33 +227,45 @@ impl Production {
                             );
                             continue;
                         }
+                        let slot = self.factories.len();
                         self.factories
                             .insert(r.id.clone(), Factory::new(&r.id, formula));
+                        self.factory_clocks.push(FactoryClock {
+                            remaining: formula.duration(),
+                            pct: 0.0,
+                        });
                         added = true;
-                    }
+                        slot
+                    };
+                    factory_index += 1;
                     let base = match r.level {
                         1 => 24.0,
                         2 => 36.0,
                         3 => 54.0,
                         _ => anyhow::bail!("Invalid manufacturing level"),
                     };
-                    let evaluation = &f.evaluations[&r.id];
+                    let evaluation = evaluation();
                     let bonus = evaluation
                         .manufacturing_capacity
                         .unwrap_or_else(|| efficiency::manufacturing_capacity(f, r));
-                    let factory = &mut self.factories[&r.id];
-                    factory.pct = evaluation.efficiency_percent;
-                    factory.set_capacity((base + bonus).max(0.0));
+                    self.factory_clocks[slot].pct = evaluation.efficiency_percent;
+                    self.factories[slot].set_capacity((base + bonus).max(0.0));
                 }
                 "trading" => {
-                    if !self.stations.contains_key(&r.id) {
+                    let slot = if let Some(slot) = site_index(&self.stations, trade_index, &r.id) {
+                        slot
+                    } else {
+                        let slot = self.stations.len();
                         self.stations
                             .insert(r.id.clone(), Station::new(r, self.policy.seed));
+                        self.trade_clocks.push(TradeClock::default());
                         added = true;
-                    }
-                    let station = &mut self.stations[&r.id];
-                    let evaluation = &f.evaluations[&r.id];
-                    station.pct = evaluation.efficiency_percent;
+                        slot
+                    };
+                    trade_index += 1;
+                    let station = &mut self.stations[slot];
+                    let evaluation = evaluation();
+                    self.trade_clocks[slot].factor = evaluation.efficiency_percent / 100.0;
                     station.limit = match evaluation
                         .trade_order_capacity
                         .unwrap_or_else(|| efficiency::trade_order_capacity(f, r))
@@ -248,8 +291,10 @@ impl Production {
     }
 
     fn finish(&mut self, w: &World, f: &Frame) -> Result<()> {
-        for t in self.stations.values_mut().filter(|t| t.due()) {
-            self.order_lmd += t.finish(w, f, room(f, &t.id)?, &mut self.ledger)?;
+        for (t, clock) in self.stations.values_mut().zip(&self.trade_clocks) {
+            if t.due(clock) {
+                self.order_lmd += t.finish(w, f, room(f, &t.id)?, &mut self.ledger)?;
+            }
         }
         Ok(())
     }
@@ -258,15 +303,21 @@ impl Production {
         for m in self.factories.values_mut() {
             m.fund(w, &mut self.ledger, self.policy.pays_materials());
         }
-        for t in self.stations.values_mut().filter(|t| t.ready_to_open()) {
+        for (t, clock) in self.stations.values_mut().zip(&mut self.trade_clocks) {
+            if !t.ready_to_open() {
+                continue;
+            }
             let r = room(f, &t.id)?;
-            if let Err(e) = t.open(w, f, r, &mut self.ledger, self.policy.target == "trading") {
-                t.disabled = true;
-                self.valid = false;
-                w.diagnostic(
-                    "ORDER_DISTRIBUTION_UNSUPPORTED",
-                    &format!("{}：Error: {e}", t.id),
-                );
+            match t.open(w, f, r, &mut self.ledger, self.policy.target == "trading") {
+                Ok(minutes) => clock.remaining = minutes,
+                Err(e) => {
+                    t.disabled = true;
+                    self.valid = false;
+                    w.diagnostic(
+                        "ORDER_DISTRIBUTION_UNSUPPORTED",
+                        &format!("{}：Error: {e}", t.id),
+                    );
+                }
             }
         }
         Ok(())
@@ -327,7 +378,7 @@ impl Production {
                 }
                 self.finish(w, f)?;
                 self.open_work(w, f)?;
-                self.cached.settled(self.mutation);
+                self.refresh_running_clocks();
             }
             self.mark_observation(w.time);
             return Ok(false);
@@ -397,8 +448,18 @@ impl Production {
             drones: self.drones,
             resources: self.ledger.finish(completed),
             recycle: self.recycle.map(Recycle::report),
-            manufacturing: self.factories.into_values().map(Factory::report).collect(),
-            trading: self.stations.into_values().map(Station::report).collect(),
+            manufacturing: self
+                .factories
+                .into_values()
+                .zip(self.factory_clocks)
+                .map(|(m, c)| m.report(c))
+                .collect(),
+            trading: self
+                .stations
+                .into_values()
+                .zip(self.trade_clocks)
+                .map(|(t, c)| t.report(c))
+                .collect(),
         }
     }
 

@@ -11,8 +11,59 @@ struct Slot {
     key: String,
     work: bool,
     fixed_bed: bool,
+    regular: Option<usize>,
     bed: bool,
     actor: Option<usize>,
+}
+
+// The live scheduler appends registrations and morale entries between
+// configuration changes. Missing ordinals remain eligible for late registration.
+struct Actor {
+    slot: Option<usize>,
+    operator: Option<usize>,
+    morale: Option<usize>,
+}
+impl Actor {
+    fn new(data: &Data, w: &World, name: &str, slot: Option<usize>) -> Self {
+        Self {
+            slot,
+            operator: data.operators.get_index_of(name),
+            morale: w.morale.get_index_of(name),
+        }
+    }
+}
+
+/// A short-lived view of the physical occupants. It borrows only the index,
+/// so updating the independent observed roster never copies the room row.
+pub(super) struct View<'a> {
+    slots: &'a [Slot],
+    actors: &'a Map<Actor>,
+}
+pub(super) struct Occupant<'a> {
+    pub name: &'a String,
+    pub operator: Option<usize>,
+    pub morale: Option<usize>,
+    pub regular: Option<usize>,
+}
+
+impl<'a> View<'a> {
+    pub(super) fn occupant(&self, index: usize) -> Option<Occupant<'a>> {
+        let slot = self.slots.get(index)?;
+        let (name, actor) = self.actors.get_index(slot.actor?)?;
+        Some(Occupant {
+            name,
+            operator: actor.operator,
+            morale: actor.morale,
+            regular: slot.regular,
+        })
+    }
+
+    pub(super) fn copy_names(&self, names: &mut Vec<String>) {
+        for i in 0..self.slots.len() {
+            let name = self.occupant(i).map_or("", |v| v.name.as_str());
+            write_name(names, i, name);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +105,7 @@ pub(super) struct Index {
     unsupported: Option<Stamp>,
     rooms: Map<Range<usize>>,
     slots: Vec<Slot>,
-    actors: Map<Option<usize>>,
+    actors: Map<Actor>,
     arrivals: Vec<Incoming>,
     departures: Vec<Departure>,
     vacancies: Vec<(String, String)>,
@@ -85,10 +136,17 @@ impl Index {
             let check_beds =
                 room.starts_with("dorm") || w.bed_slots.iter().any(|b| b.room_id == *room);
             let start = index.slots.len();
-            for i in 0..row.len() {
+            for (i, native) in row.iter().enumerate() {
                 let key = format!("{room}_{i}");
                 let work = w.positions.iter().any(|p| p.id == key && !p.dormitory);
                 let fixed_bed = w.bed_slots.iter().any(|b| b.id == key);
+                let regular = if check_beds && room.starts_with("dorm") && native == "Free" {
+                    data.dorms
+                        .iter()
+                        .position(|b| b.position.1 == i && b.position.0 == *room)
+                } else {
+                    None
+                };
                 let resident = w.beds.get(&key);
                 if !check_beds && (fixed_bed || resident.is_some()) {
                     return None;
@@ -98,7 +156,10 @@ impl Index {
                         return None;
                     }
                     let id = index.actors.len();
-                    index.actors.insert(name.clone(), Some(index.slots.len()));
+                    index.actors.insert(
+                        name.clone(),
+                        Actor::new(data, w, name, Some(index.slots.len())),
+                    );
                     Some(id)
                 } else {
                     None
@@ -107,6 +168,7 @@ impl Index {
                     key,
                     work,
                     fixed_bed,
+                    regular,
                     bed: resident.is_some(),
                     actor,
                 });
@@ -121,6 +183,18 @@ impl Index {
         Some(index)
     }
 
+    pub(super) fn view(&self, w: &World, room: &str, length: usize) -> Option<View<'_>> {
+        if self.stamp != Some(Stamp::new(w)) {
+            return None;
+        }
+        let range = self.rooms.get(room).filter(|r| r.len() == length)?;
+        Some(View {
+            slots: &self.slots[range.clone()],
+            actors: &self.actors,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         w: &World,
@@ -128,18 +202,10 @@ impl Index {
         length: usize,
         names: &mut Vec<String>,
     ) -> bool {
-        if self.stamp != Some(Stamp::new(w)) {
-            return false;
-        }
-        let Some(range) = self.rooms.get(room).filter(|r| r.len() == length) else {
+        let Some(view) = self.view(w, room, length) else {
             return false;
         };
-        for (i, slot) in self.slots[range.clone()].iter().enumerate() {
-            let name = slot
-                .actor
-                .map_or("", |id| self.actors.get_index(id).unwrap().0.as_str());
-            write_name(names, i, name);
-        }
+        view.copy_names(names);
         true
     }
 
@@ -194,18 +260,30 @@ impl Index {
             if !concrete(name) {
                 return None;
             }
-            let actor = self.actors.get_index_of(name).unwrap_or_else(|| {
-                let id = self.actors.len();
-                self.actors.insert(name.clone(), None);
-                id
-            });
+            let slot = &self.slots[range.start + i];
+            // Most confirmed rows keep several cards in the same slots.
+            // Resolve only moved cards through the name table.
+            let actor = slot
+                .actor
+                .filter(|&id| {
+                    self.actors
+                        .get_index(id)
+                        .is_some_and(|(old, _)| old == name)
+                })
+                .or_else(|| self.actors.get_index_of(name))
+                .unwrap_or_else(|| {
+                    let id = self.actors.len();
+                    self.actors
+                        .insert(name.clone(), Actor::new(data, w, name, None));
+                    id
+                });
             if self.arrivals.iter().any(|other| other.actor == actor) {
                 return None;
             }
-            let bed = self.slots[range.start + i].fixed_bed
-                || dynamic && data.dynamic_dorm_position(room, i, "");
+            let bed = slot.fixed_bed
+                || dynamic && (slot.regular.is_some() || data.dynamic_dorm_position(room, i, ""));
             self.arrivals.push(Incoming { actor, bed });
-            if let Some(from) = self.actors[actor]
+            if let Some(from) = self.actors[actor].slot
                 && !range.contains(&from)
             {
                 self.leaving(w, from, false)?;
@@ -229,7 +307,7 @@ impl Index {
             let slot = &mut self.slots[d.slot];
             host.slot_changed(&slot.key);
             let actor = slot.actor.take().unwrap();
-            self.actors[actor] = None;
+            self.actors[actor].slot = None;
             if !d.bed && slot.work {
                 let name = self.actors.get_index(actor).unwrap().0;
                 if let Some(changes) = w.work_position_changes.get_mut(name) {
@@ -266,7 +344,7 @@ impl Index {
             }
             slot.actor = Some(n.actor);
             slot.bed = n.bed;
-            self.actors[n.actor] = Some(id);
+            self.actors[n.actor].slot = Some(id);
             changed = true;
         }
         self.stamp = Some(Stamp::new(w));

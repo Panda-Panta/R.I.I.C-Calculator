@@ -189,7 +189,7 @@ fn rollback_restores_queue_order_first_fallback_and_optional_fields() {
     };
     let ids = |q: &Queue| q.iter().map(|t| t.id).collect::<Vec<_>>();
     let expected = ids(&queue);
-    let mut journal = Journal::new(&data, &task, true);
+    let mut journal = Journal::new(&data, &mut task, &mut queue, true);
     let removed = [queue[0].clone(), queue[2].clone()];
     journal.consume(&mut queue, &removed);
     task.plan.clear();
@@ -216,9 +216,10 @@ fn projection_clears_vacated_unmentioned_slots_and_preserves_only_unmoved_timers
         &work(Kind::ReOrder, &[("central", &["B"])]),
         &Map::default(),
         false,
+        None,
     );
     assert_eq!(data.dorms[0].time_micros, Some(DUE));
-    let changes = projection::delta(&before, &data, &Set::default());
+    let changes = projection::delta(&before, &data, &Set::default(), None);
     assert_eq!(
         changes,
         plan(&[("central", &["B"]), ("meeting", &["Free"])])
@@ -228,6 +229,7 @@ fn projection_clears_vacated_unmentioned_slots_and_preserves_only_unmoved_timers
         &work(Kind::ShiftOn, &[("central", &["A"])]),
         &Map::default(),
         false,
+        None,
     );
     assert_eq!(data.dorms[0].time_micros, None);
     assert_eq!(data.dorms[0].name, "");
@@ -238,10 +240,10 @@ fn projection_clears_vacated_unmentioned_slots_and_preserves_only_unmoved_timers
 fn admission_classifies_idle_fill_and_subsequent_required_resident() {
     let mut data = fixture();
     let mut step = work(Kind::FillDorm, &[(DORM, &["Current", "R"])]);
-    projection::apply_step(&mut data, &step, &Map::default(), false);
+    projection::apply_step(&mut data, &step, &Map::default(), false, None);
     assert!(data.operators["R"].temporary_dorm_fill);
     step.kind = Kind::ShiftOff;
-    projection::apply_step(&mut data, &step, &Map::default(), false);
+    projection::apply_step(&mut data, &step, &Map::default(), false, None);
     assert!(!data.operators["R"].temporary_dorm_fill);
 }
 
@@ -250,7 +252,7 @@ fn predictions_and_elapsed_time_do_not_release_parked_return() {
     let mut task = work(Kind::ShiftOn, &[("central", &["A"])]);
     task.time_micros = -123;
     let mut s = scheduler(resting(), &task);
-    let mut journal = Journal::new(&s.data, &task, false);
+    let mut journal = Journal::new(&s.data, &mut task, &mut s.queue, false);
     task.plan.clear();
     task.details.backup_refresh_rules = Some(Map::default());
     assert!(wait::park_empty(&mut s, &mut task, &mut journal, &[]));
@@ -276,7 +278,7 @@ fn veto_tracks_only_relevant_condition_and_measured_operator() {
     let mut s = scheduler(resting(), &task);
     s.data.plan_conditions = vec![false, false];
     s.data.operators["A"].mood = 24.;
-    let mut journal = Journal::new(&s.data, &task, false);
+    let mut journal = Journal::new(&s.data, &mut task, &mut s.queue, false);
     task.plan.clear();
     task.details.preview_return_veto = Some(queue::PreviewReturnVeto {
         conditions: vec![0],
@@ -688,7 +690,7 @@ fn delta_respects_changed_layout_and_first_registered_occupants() {
     after.operators["S"].set_projected_position("meeting", 8);
     after.operators["A"].set_projected_position(DORM, 1);
     let vacant = Set::from_iter([alpha::alpha_position("meeting", 1)]);
-    let delta = projection::delta(&before, &after, &vacant);
+    let delta = projection::delta(&before, &after, &vacant, None);
     let expected = plan(&[
         ("meeting", &["Current", "Free"]),
         (DORM, &["Current", "A"]),
@@ -829,13 +831,18 @@ fn private_replay_matches_full_group_processing() -> Result<()> {
                         data::arrangement_group_transitions(&data, &original.plan);
                     let run = |private: bool| {
                         let mut projected = data.clone();
+                        if private {
+                            projected.index_roster();
+                            assert!(projected.has_fixed_roster());
+                        }
                         let mut queue = Queue::default();
                         let mut task = original.clone();
                         queue.push(task.clone());
                         if coalesce {
                             queue.push(other.clone());
                         }
-                        let mut journal = Journal::new(&projected, &task, host.backup.noop);
+                        let mut journal =
+                            Journal::new(&projected, &mut task, &mut queue, host.backup.noop);
                         assert!(journal.simple);
                         journal.simple = private;
                         let result = cycle::prepare_cycle(
@@ -877,4 +884,133 @@ fn private_replay_matches_full_group_processing() -> Result<()> {
     }
     assert!(success > 0);
     Ok(())
+}
+
+#[test]
+fn checkpoint_tracks_split_order_and_peer_removals() {
+    let mut task = work(Kind::ShiftOn, &[("central", &["A"]), ("meeting", &["B"])]);
+    let mut s = scheduler(resting(), &task);
+    let first = Task::default();
+    let last = Task::default();
+    s.queue.insert(0, first.clone());
+    s.queue.push(last.clone());
+    // The detached task can change before checkpointing, even if all the
+    // individual destinations compare equal to the existing queue entry.
+    task.plan = plan(&[("meeting", &["B"]), ("central", &["A"])]);
+    task.metadata = "after split".into();
+    let expected = task.clone();
+    let mut journal = Journal::new(&s.data, &mut task, &mut s.queue, true);
+    journal.consume(&mut s.queue, &[first.clone(), last.clone()]);
+    assert_eq!(s.queue.len(), 1);
+    assert!(
+        journal
+            .original(&s.queue)
+            .plan
+            .iter()
+            .eq(expected.plan.iter())
+    );
+    journal.restore_pending(&mut s.queue);
+    assert_eq!(journal.original(&s.queue).metadata, "after split");
+    journal.consume(&mut s.queue, &[first.clone(), last.clone()]);
+    task.plan.clear();
+    task.metadata.clear();
+    journal.rollback(&mut s.data, &mut task, &mut s.queue);
+    assert!(task.plan.iter().eq(expected.plan.iter()));
+    assert_eq!(task.metadata, expected.metadata);
+    assert_eq!(
+        s.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [first.id, task.id, last.id]
+    );
+
+    s.queue.consume(task.id);
+    let journal = Journal::new(&s.data, &mut task, &mut s.queue, true);
+    task.plan.clear();
+    journal.rollback(&mut s.data, &mut task, &mut s.queue);
+    assert!(task.plan.iter().eq(expected.plan.iter()));
+    assert_eq!(s.queue.len(), 2);
+}
+
+#[test]
+fn selective_preview_matches_full_scan_across_collisions_transfers_and_nested_projections() {
+    let mut before = fixture();
+    // B initially hides R. Moving B exposes R in a room omitted from the plan.
+    before.operators["R"].set_position("meeting", 0);
+    before.operators["K"].dorm_mood_fallback = "dormitory_2".into();
+    before.operators["K"].rest_mood_release_limit = Some(4.);
+    before.operators["S"].temporary_dorm_fill = true;
+    for id in 0..65 {
+        before.sync_operator_registration(Op::new(format!("visitor{id}")));
+    }
+    before.index_roster();
+    let mut selected = projection::Affected::new(&before, true).unwrap();
+    let mut indexed = projection::Projection::for_cycle(&before, true);
+    let mut full = projection::Projection::new(&before, &[]);
+    let steps = [
+        work(Kind::ReOrder, &[("central", &["B"])]),
+        work(Kind::FillDorm, &[(DORM, &["Current", "visitor64"])]),
+        work(Kind::ShiftOn, &[("meeting", &["B"]), ("central", &["A"])]),
+        work(Kind::ReOrder, &[(DORM, &["Current", "Free"])]),
+    ];
+    let mut vacant = Set::default();
+    for (pass, step) in steps.iter().enumerate() {
+        selected.observe(&before, &step.plan);
+        let fresh = (pass == 0).then_some(&selected);
+        projection::apply_step(&mut indexed, step, &Map::default(), true, fresh);
+        projection::apply_step(&mut full, step, &Map::default(), false, None);
+        if pass == 3 {
+            vacant.insert(alpha::alpha_position(DORM, 1));
+        }
+        let delta = projection::delta(&before, &indexed, &vacant, Some(&selected));
+        let reference = projection::delta(&before, &full, &vacant, None);
+        assert!(delta.iter().eq(reference.iter()), "pass {pass}");
+        if pass == 0 {
+            assert_eq!(delta["meeting"], ["R"]);
+            let mut nested = projection::Projection::for_cycle(&before, true);
+            assert_eq!(nested.operators["B"].current_room, "meeting");
+            nested.operators["B"].set_position(DORM, 1);
+            assert_eq!(indexed.operators["B"].current_room, "central");
+        }
+        for (a, b) in indexed.operators.values().zip(full.operators.values()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.current_room, b.current_room);
+            assert_eq!(a.current_index, b.current_index);
+            assert_eq!(a.position_generation, b.position_generation);
+            assert_eq!(a.temporary_dorm_fill, b.temporary_dorm_fill);
+            assert_eq!(a.dorm_mood_fallback, b.dorm_mood_fallback);
+            assert_eq!(a.rest_mood_release_limit, b.rest_mood_release_limit);
+        }
+        assert_eq!(indexed.dorms[0].name, full.dorms[0].name);
+        assert_eq!(indexed.dorms[0].time_micros, full.dorms[0].time_micros);
+        assert_eq!(indexed.recovery_order_version, full.recovery_order_version);
+    }
+    assert_eq!(before.operators["K"].rest_mood_release_limit, Some(4.));
+    assert_eq!(before.operators["B"].current_room, "meeting");
+}
+
+#[test]
+fn oversized_layout_and_roster_use_full_width_fallbacks() {
+    let mut before = fixture();
+    before
+        .plan
+        .insert("extended".into(), vec!["Free".into(); 100]);
+    let mut last = Op::new("last");
+    last.set_position("extended", 99);
+    before.sync_operator_registration(last);
+    before.index_roster();
+    let step = work(Kind::ReOrder, &[("central", &["last"])]);
+    let mut selected = projection::Affected::new(&before, true).unwrap();
+    selected.observe(&before, &step.plan);
+    let mut sim = projection::Projection::for_cycle(&before, true);
+    projection::apply_step(&mut sim, &step, &Map::default(), true, Some(&selected));
+    let delta = projection::delta(&before, &sim, &Set::default(), Some(&selected));
+    let reference = projection::delta(&before, &sim, &Set::default(), None);
+    assert!(delta.iter().eq(reference.iter()));
+    assert_eq!(delta["extended"][99], "Free");
+    assert_eq!(delta["central"], ["last"]);
+    let mut larger = fixture();
+    for id in 0..513 {
+        larger.sync_operator_registration(Op::new(format!("extra{id}")));
+    }
+    larger.index_roster();
+    assert!(projection::Affected::new(&larger, true).is_none());
 }

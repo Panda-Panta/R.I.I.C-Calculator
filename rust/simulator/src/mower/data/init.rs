@@ -428,6 +428,9 @@ pub fn make_scheduling_data(w: &mut World, previous: Option<&Data>) -> Data {
         if data.alpha {
             commit_group_shifts(&mut data, &Map::default());
         }
+        if previous.live_rooms.roster.is_some() {
+            data.index_roster();
+        }
     }
     data
 }

@@ -364,6 +364,7 @@ pub fn arrange_room_steps(
     restoration: &mut Plan,
     retry: &mut Option<usize>,
 ) -> Result<bool> {
+    s.room_buffers.picker.set_managed(s.room_buffers.managed);
     let deferred = s.data.alpha && task.details.arrangement_retry_room.as_deref() == Some(room);
     let attempt = retry.unwrap_or(usize::from(deferred));
     let mut rows = std::mem::take(&mut s.room_buffers.arrangement);

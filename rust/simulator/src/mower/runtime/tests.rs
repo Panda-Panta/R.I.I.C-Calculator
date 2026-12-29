@@ -5,6 +5,12 @@ use crate::{hours, mower::backup::Backup, request};
 use serde_json::json;
 
 pub(super) fn fixture() -> (World, Host, Scheduler) {
+    fixture_with(Scheduler::new)
+}
+
+fn fixture_with(
+    new: fn(&mut World, &mut Host) -> anyhow::Result<Scheduler>,
+) -> (World, Host, Scheduler) {
     let input = json!({
         "workspace":{
             "default":"plan1",
@@ -25,7 +31,7 @@ pub(super) fn fixture() -> (World, Host, Scheduler) {
     let backup = Backup::new(&mut w).unwrap();
     let mut host = Host::new(&mut w, backup).unwrap();
     host.settle_facilities(&mut w).unwrap();
-    let scheduler = Scheduler::new(&mut w, &mut host).unwrap();
+    let scheduler = new(&mut w, &mut host).unwrap();
     (w, host, scheduler)
 }
 
@@ -117,12 +123,16 @@ fn room_resume_keeps_the_same_task_and_emits_one_confirmed_departure() {
 #[test]
 fn clock_only_projection_matches_public_deadlines_and_physical_effects() {
     let (mut w, mut h, mut public) = fixture();
-    let (mut sim, mut sim_host, mut internal) = fixture();
+    let (mut sim, mut sim_host, mut internal) = fixture_with(Scheduler::new_internal);
     for now in [0, 1, 2, 499_999, 500_002, 1_500_002, 9_001_500_002] {
         let wake = settle_at(&mut w, &mut h, &mut public, now);
         sim.time = hours(now);
         internal.settle_internal(&mut sim, &mut sim_host).unwrap();
-        let actual_wake = micros(internal.next_action_hours(&mut sim, &mut sim_host).unwrap());
+        let actual_wake = micros(
+            internal
+                .next_action_internal(&mut sim, &mut sim_host)
+                .unwrap(),
+        );
         assert_eq!(wake, actual_wake);
         assert_eq!(w.next_planning_time, sim.next_planning_time);
         assert_eq!(w.next_fiammetta_check_time, sim.next_fiammetta_check_time);
@@ -138,6 +148,59 @@ fn clock_only_projection_matches_public_deadlines_and_physical_effects() {
     assert_eq!(w.completed_rest, sim.completed_rest);
     assert_eq!(w.standby_workaholics, sim.standby_workaholics);
     assert_eq!(w.pending_rest, sim.pending_rest);
+}
+
+fn worker_room_wait() -> (World, Host, Scheduler) {
+    let (mut w, mut host, mut s) = fixture_with(Scheduler::new_internal);
+    for now in [0, 1, 2] {
+        w.time = hours(now);
+        s.settle_internal(&mut w, &mut host).unwrap();
+        s.next_action_internal(&mut w, &mut host).unwrap();
+    }
+    assert_eq!(s.worker.as_ref().unwrap().device_wake, Some(500_002));
+    (w, host, s)
+}
+
+#[test]
+fn device_delay_rechecks_the_rounded_clock_after_each_partial_step() {
+    let (mut w, mut host, mut s) = worker_room_wait();
+    let active = s.active_task;
+    assert!(active.is_some());
+    for (raw, rounded) in [
+        (170_000.25, 170_000),
+        (500_000.5, 500_000),
+        (500_001.5, 500_002),
+    ] {
+        w.time = raw / 3_600_000_000.;
+        let before = w.time.to_bits();
+        let remaining = s.next_action_internal(&mut w, &mut host).unwrap();
+        assert_eq!(remaining.to_bits(), hours(500_002 - rounded).to_bits());
+        assert_eq!(s.data.now_micros, rounded);
+        assert_eq!(w.time.to_bits(), before);
+        assert_eq!(s.active_task, active);
+    }
+    s.settle_internal(&mut w, &mut host).unwrap();
+    assert!(s.active_task.is_none());
+    assert_eq!(s.worker.as_ref().unwrap().device_wake, Some(1_500_002));
+}
+
+#[test]
+fn configuration_replacement_discards_both_device_and_clock_caches() {
+    let (mut w, mut host, mut s) = worker_room_wait();
+    assert_eq!(s.run_clock(&w).unwrap().unwrap().minimum_step, 1);
+    assert_eq!(s.room_delay(&w).unwrap(), 500_000);
+    w.config["mowerRunLoopClock"]["minimumClockStepMicros"] = json!(37);
+    w.config["mowerDeviceTiming"]["roomReturnMicros"] = json!(41);
+    w.refresh_config().unwrap();
+    s.refresh_after_config(&mut w).unwrap();
+    assert!(s.worker.as_ref().unwrap().device_wake.is_none());
+    assert_eq!(s.run_clock(&w).unwrap().unwrap().minimum_step, 37);
+    assert_eq!(s.room_delay(&w).unwrap(), 41);
+    // Revising timings cannot move the observation the device already owns.
+    assert_eq!(
+        s.next_action_internal(&mut w, &mut host).unwrap(),
+        hours(500_000)
+    );
 }
 
 #[test]

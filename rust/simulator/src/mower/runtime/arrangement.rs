@@ -1,9 +1,9 @@
 //! Sequential physical arrangements. Rooms already acknowledged disappear from
 //! the pending plan. Keep the original intent and initial positions for group
 //! transitions and the final observed shift events.
-use super::{BackupContext, Scheduler, assert_group_predecessors, clock::Clock};
+use super::{BackupContext, Scheduler, assert_group_predecessors};
 use crate::mower::{
-    data::{self, Data},
+    data::{self, Data, Op},
     io::Job,
     meta,
     queue::{self, Kind, Task},
@@ -127,6 +127,27 @@ fn record_dorm_groups(data: &Data, task: &mut Task, intent: &Plan) {
     }
     groups.retain(|_, members| members.len() >= 2);
     task.details.idle_dorm_shift_groups = Some(groups);
+}
+
+/// Idle operators may be registered during the next read. Refresh the
+/// existing rows only while the selected registrations match in order.
+fn capture_positions<'a>(
+    positions: &mut Map<(String, i32)>,
+    operators: impl ExactSizeIterator<Item = &'a Op> + Clone,
+) {
+    if positions.len() != operators.len()
+        || !positions.keys().eq(operators.clone().map(|op| &op.name))
+    {
+        positions.clear();
+        positions.extend(
+            operators.map(|op| (op.name.clone(), (op.current_room.clone(), op.current_index))),
+        );
+    } else {
+        for ((room, index), op) in positions.values_mut().zip(operators) {
+            room.clone_from(&op.current_room);
+            *index = op.current_index;
+        }
+    }
 }
 
 impl Scheduler {
@@ -339,9 +360,9 @@ impl Scheduler {
         let mut off = Vec::new();
         let mut on = Vec::new();
         if self.data.alpha {
-            for (i, op) in self.data.operators.values().enumerate() {
+            let mut observe = |i: usize, op: &Op| {
                 if !op.is_high() || op.room.starts_with("dorm") {
-                    continue;
+                    return;
                 }
                 let Some((room, index)) = self
                     .arrangement_positions
@@ -350,7 +371,7 @@ impl Scheduler {
                     .map(|(_, position)| position)
                     .or_else(|| self.arrangement_positions.get(&op.name))
                 else {
-                    continue;
+                    return;
                 };
                 if !room.is_empty() && !room.starts_with("dorm") && op.is_resting() {
                     off.push(op.name.clone());
@@ -360,6 +381,15 @@ impl Scheduler {
                     && op.current_index == op.index
                 {
                     on.push(op.name.clone());
+                }
+            };
+            if let Some(ids) = self.data.primary_ids() {
+                for &i in ids {
+                    observe(i, &self.data.operators[i]);
+                }
+            } else {
+                for (i, op) in self.data.operators.values().enumerate() {
+                    observe(i, op);
                 }
             }
         } else if task.kind == Kind::ShiftOff {
@@ -433,25 +463,23 @@ impl Scheduler {
         // A predecessor check can refresh group targets. Keep this exact
         // intent even if later room reads adjust the pending plan.
         let intent = task.plan.clone();
+        // A fixed roster needs only home positions for shift events. A
+        // backup may promote an idle operator, and urgent support records
+        // the previous cover at every vacated slot. Keep all rows for both.
+        if self.data.alpha
+            && host.backup.noop
+            && !task.exhaust_support
+            && let Some(ids) = self.data.primary_ids()
         {
-            let positions = &mut self.arrangement_positions;
-            if positions.len() != self.data.operators.len()
-                || !positions.keys().eq(self.data.operators.keys())
-            {
-                positions.clear();
-                positions.extend(
-                    self.data
-                        .operators
-                        .values()
-                        .map(|op| (op.name.clone(), (op.current_room.clone(), op.current_index))),
-                );
-            } else {
-                for ((room, index), op) in positions.values_mut().zip(self.data.operators.values())
-                {
-                    room.clone_from(&op.current_room);
-                    *index = op.current_index;
-                }
-            }
+            capture_positions(
+                &mut self.arrangement_positions,
+                ids.iter().map(|&i| &self.data.operators[i]),
+            );
+        } else {
+            capture_positions(
+                &mut self.arrangement_positions,
+                self.data.operators.values(),
+            );
         }
         // A roster without shared bindings resolves the same original rows
         // identically across room confirmations. Active task overrides remain
@@ -627,7 +655,7 @@ impl Scheduler {
             }
             state.back = true;
             self.record_support(task);
-            let delay = Clock::room_delay(w)?;
+            let delay = self.room_delay(w)?;
             if delay > 0 {
                 // The dispatcher moves the live task into the queue on suspension.
                 return Ok(Outcome::Wait(delay));

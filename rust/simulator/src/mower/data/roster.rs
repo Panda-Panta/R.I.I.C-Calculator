@@ -128,14 +128,18 @@ impl Data {
         for op in copy.operators.values_mut() {
             op.prepare_projection(self.alpha);
         }
-        for bed in &mut copy.group_dorms {
+        copy.reset_projection();
+        copy
+    }
+
+    pub(super) fn reset_projection(&mut self) {
+        for bed in &mut self.group_dorms {
             bed.auto_free = false;
         }
-        copy.recovery_order_version = 0;
-        copy.pos_mutation_epoch = 0;
-        copy.idle_dorm_refresh_epoch = 0;
-        copy.pending_group_transitions.clear();
-        copy
+        self.recovery_order_version = 0;
+        self.pos_mutation_epoch = 0;
+        self.idle_dorm_refresh_epoch = 0;
+        self.pending_group_transitions.clear();
     }
 
     pub fn is_free_blacklisted(&self, name: &str) -> bool {
@@ -155,6 +159,9 @@ impl Data {
     }
 
     pub fn has_referenced_replacement(&self, name: &str) -> bool {
+        if let Some(fixed) = self.fixed_roster() {
+            return fixed.referenced.contains(name);
+        }
         self.operators.values().any(|op| {
             op.native_name != "菲亚梅塔"
                 && (contains(&op.replacement, name)
@@ -276,7 +283,10 @@ impl Data {
     }
 
     pub fn is_run_order_replacement(&self, name: &str) -> bool {
-        let op = self.operators.get(name);
+        self.runner_for(name, self.operators.get(name))
+    }
+
+    fn runner_for(&self, name: &str, op: Option<&Op>) -> bool {
         let native = op.map_or(name, |op| op.native_name.as_str());
         runner(native, true)
             && (op.is_none() || self.excluded_candidates.contains(name) || runner(native, false))
@@ -294,6 +304,21 @@ impl Data {
             let groups = resting_binding_groups(self, owner, &Map::default());
             let shared = shared_replacements(owner, &groups);
             sole(self, &shared).map(|n| Cow::Owned(n.to_owned()))
+        } else if self.has_fixed_roster()
+            && owner.replacement.len() > 1
+            && let Some((id, _, original)) = self.operators.get_full(&owner.name)
+            // Temporary owners may carry a different replacement list.
+            && std::ptr::eq(original, owner)
+            && let Some(ids) = self.candidate_ids(id)
+        {
+            let mut ordinary = ids
+                .iter()
+                .map(|&id| &self.operators[id])
+                .filter(|op| !self.runner_for(&op.name, Some(op)));
+            let first = ordinary.next()?;
+            ordinary
+                .all(|op| op.name == first.name)
+                .then_some(Cow::Borrowed(&first.name))
         } else {
             sole(self, &owner.replacement).map(Cow::Borrowed)
         }

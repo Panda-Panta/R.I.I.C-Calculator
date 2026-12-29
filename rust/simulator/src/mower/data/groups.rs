@@ -218,6 +218,12 @@ impl Data {
                 missing.insert(name.to_owned());
             }
         };
+        if let Some(fixed) = self.fixed_roster() {
+            for name in fixed.groups.keys() {
+                add(name);
+            }
+            return missing;
+        }
         for op in self.operators.values() {
             if op.multi_group() {
                 for binding in &op.group_bindings {
@@ -231,6 +237,12 @@ impl Data {
     }
 
     pub fn group(&self, group: &str) -> Vec<String> {
+        if let Some(ids) = self.fixed_group_ids(group) {
+            return ids
+                .iter()
+                .map(|&id| self.operators[id].name.clone())
+                .collect();
+        }
         self.operators
             .values()
             .filter(|op| op.group == group)
@@ -238,6 +250,14 @@ impl Data {
             .collect()
     }
     pub fn group_keys(&self) -> Vec<String> {
+        if let Some(fixed) = self.fixed_roster() {
+            return fixed
+                .groups
+                .keys()
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect();
+        }
         self.operators
             .values()
             .filter(|op| !op.group.is_empty())
@@ -247,7 +267,11 @@ impl Data {
             .collect()
     }
     pub fn has_multi_group(&self) -> bool {
-        self.operators.values().any(Op::multi_group)
+        if self.roster_index().is_some() {
+            !self.has_fixed_roster()
+        } else {
+            self.operators.values().any(Op::multi_group)
+        }
     }
 
     pub fn is_group_shift_anchor(&self, op: &Op) -> bool {
@@ -259,6 +283,9 @@ impl Data {
     }
 
     pub fn shift_group_members(&self, group: &str) -> Vec<String> {
+        if self.has_fixed_roster() {
+            return self.group(group);
+        }
         self.operators
             .values()
             .filter(|op| op.bound_to(group))
@@ -271,6 +298,12 @@ impl Data {
             .get(group)
             .copied()
             .unwrap_or_else(|| {
+                if let Some(ids) = self.fixed_group_ids(group) {
+                    return ids.iter().any(|&id| {
+                        let op = &self.operators[id];
+                        self.is_group_shift_anchor(op) && op.is_resting()
+                    });
+                }
                 self.operators.values().any(|op| {
                     op.group == group && self.is_group_shift_anchor(op) && op.is_resting()
                 })
@@ -300,6 +333,9 @@ pub fn commit_group_shifts(data: &mut Data, transitions: &Map<bool>) {
         data.group_shift_state.insert(group, resting);
     }
     commit_fixed_group_shifts(data, transitions);
+    if data.has_fixed_roster() {
+        return;
+    }
     let states = &data.group_shift_state;
     for op in data.operators.values_mut().filter(|op| op.multi_group()) {
         if op.independent_rest() {
@@ -404,6 +440,11 @@ pub fn normalize_shared_arrangement(
     transitions: &Map<bool>,
     explicit_slots: &Set,
 ) -> bool {
+    // shift_group is assigned only to multi-group primaries. A fixed roster
+    // cannot contain either a borrowing owner or a follower to normalize.
+    if data.has_fixed_roster() {
+        return true;
+    }
     let shifting: Set = transitions
         .iter()
         .filter(|(_, rest)| **rest)

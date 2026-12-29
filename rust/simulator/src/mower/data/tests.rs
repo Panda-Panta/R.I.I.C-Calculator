@@ -575,6 +575,14 @@ fn live_room_membership_matches_registration_scan_during_moves_and_collisions() 
     replacement.set_position("meeting", 0);
     data.sync_operator_registration(replacement);
     check(&data);
+    data.operators[64].set_position("", -1);
+    check(&data);
+    let mut back = Op::new("extra64");
+    back.set_position("outside", 2);
+    data.sync_operator_registration(back);
+    check(&data);
+    data.sync_operator_registration(Op::new("extra64"));
+    check(&data);
     let mut detached = data.operators[0].clone();
     detached.set_position("meeting", 1);
     let mut preview = data.clone_for_projection();
@@ -620,4 +628,197 @@ fn projected_dorm_mood_drops_work_rate_but_keeps_fresh_estimate() {
     data.dorm_mood_estimates
         .insert(op.name.clone(), (11., micros(0.5)));
     assert_eq!(dorm_candidate_mood_in_dorm(&data, &op), Some(11.));
+}
+
+#[test]
+fn fixed_roster_keeps_plan_group_and_candidate_orders_distinct() {
+    let mut data = Data::default();
+    data.plan
+        .insert("last".into(), vec!["C".into(), "A".into()]);
+    data.plan.insert("empty".into(), vec![]);
+    data.plan.insert("first".into(), vec!["B".into()]);
+    for (name, group, room) in [
+        ("A", "z", "last"),
+        ("cover", "", ""),
+        ("B", "a", "first"),
+        ("C", "z", "last"),
+        ("但书", "", ""),
+        ("菲亚梅塔", "", ""),
+    ] {
+        let mut op = Op::new(name);
+        op.group = group.into();
+        op.room = room.into();
+        match name {
+            "A" => {
+                op.operator_type = "high".into();
+                op.replacement = vec!["cover".into(), "但书".into(), "cover".into()];
+                op.group_bindings.push(GroupBinding {
+                    group: "z".into(),
+                    replacement: vec!["other-column".into()],
+                });
+                op.set_position("dormitory_1", 1);
+            }
+            "B" => op.replacement = vec!["Free".into()],
+            "C" => op.replacement = vec!["late".into()],
+            "菲亚梅塔" => op.replacement = vec!["charge-target".into()],
+            "cover" => {
+                op.mood = 0.;
+                op.time_stamp_micros = Some(0);
+            }
+            _ => {}
+        }
+        data.sync_operator_registration(op);
+    }
+    let mut original = data.clone();
+    assert!(data.primary_ids().is_none());
+    data.index_roster();
+    assert!(data.has_fixed_roster());
+    assert_eq!(data.primary_ids().unwrap(), [0, 2, 3]);
+    assert_eq!(data.fixed_position("last", 1), Some(1));
+    assert_eq!(data.fixed_position("first", 0), Some(2));
+    assert_eq!(data.fixed_position("first", -1), None);
+    assert_eq!(data.fixed_position("first", 1), None);
+    assert_eq!(data.fixed_position("empty", 0), None);
+    assert_eq!(data.fixed_position("unknown", 0), None);
+    assert_eq!(data.fixed_group_ids("z").unwrap(), [0, 3]);
+    assert_eq!(data.fixed_group_ids("").unwrap(), [1, 4, 5]);
+    assert!(data.fixed_group_ids("unknown").unwrap().is_empty());
+    assert_eq!(data.group_keys(), ["z", "a"]);
+    assert_eq!(data.group_keys(), original.group_keys());
+    for group in ["a", "z", "", "unknown"] {
+        assert_eq!(data.group(group), original.group(group));
+        assert_eq!(
+            data.shift_group_members(group),
+            original.shift_group_members(group)
+        );
+        assert_eq!(
+            data.group_is_resting(group),
+            original.group_is_resting(group)
+        );
+    }
+    assert!(data.has_referenced_replacement("other-column"));
+    assert!(!data.has_referenced_replacement("charge-target"));
+    assert_eq!(data.candidate_ids(0).unwrap(), [1, 4, 1]);
+    assert!(data.candidate_ids(2).is_none());
+    assert!(data.candidate_ids(3).is_none());
+    assert!(!data.replacement_exhausted("cover", Some(&data.operators["A"])));
+    let mut temporary = data.operators["A"].clone();
+    temporary.replacement = vec!["cover".into(), "C".into()];
+    assert!(data.replacement_exhausted("cover", Some(&temporary)));
+    commit_group_shifts(&mut original, &Map::default());
+    commit_group_shifts(&mut data, &Map::default());
+    assert!(
+        original
+            .group_shift_state
+            .iter()
+            .eq(data.group_shift_state.iter())
+    );
+    data.sync_operator_registration(Op::new("late"));
+    assert_eq!(data.candidate_ids(3).unwrap(), [6]);
+    let mut shared = Op::new("late");
+    shared.group_bindings = ["a", "z"]
+        .map(|group| GroupBinding {
+            group: group.into(),
+            ..Default::default()
+        })
+        .into();
+    data.sync_operator_registration(shared);
+    assert!(data.has_multi_group());
+    assert!(!data.has_fixed_roster());
+    assert!(data.candidate_ids(0).is_none());
+    assert!(data.fixed_group_ids("z").is_none());
+    assert_eq!(data.shift_group_members("z"), ["A", "C", "late"]);
+    data.sync_operator_registration(Op::new("late"));
+    assert!(data.has_fixed_roster());
+    let mut standalone = data.clone();
+    assert!(!standalone.has_fixed_roster());
+    standalone.operators.swap_indices(0, 3);
+    assert_eq!(standalone.group("z"), ["C", "A"]);
+}
+
+#[test]
+fn fixed_projection_refreshes_like_a_full_projection_and_expires_with_registration() {
+    let (mut w, mut data) = setup(json!({
+        "mowerSourcePlan": {
+            "central":[{"agent":"A","group":"g","replacement":["B"]}],
+            "dormitory_1":[{"agent":"Free"}]
+        },
+        "availableIdleOperators":["Unregistered"]
+    }));
+    data.index_roster();
+    let mut generic = data.clone_for_projection();
+    generic.unregistered_idle_names[0].clear();
+    generic.operators["A"].replacement[0].clear();
+    generic.release_projection();
+    let mut first = data.clone_for_fixed_projection();
+    assert_eq!(first.unregistered_idle_names, ["Unregistered"]);
+    assert_eq!(first.operators["A"].replacement, ["B"]);
+    let storage = first.operators["A"].name.as_ptr();
+    first.operators["A"].set_projected_position("central", 0);
+    first.operators["A"].dorm_mood_fallback = "stale".into();
+    first.operators["B"].temporary_dorm_fill = true;
+    first.operators["B"].rest_mood_release_limit = Some(14.);
+    first.pending_group_transitions.insert("g".into(), false);
+    first.group_shift_state.insert("g".into(), true);
+    first.dorm_mood_estimates.insert("B".into(), (14., 5));
+    first.idle_dorm_refresh_epoch = 5;
+    first.pos_mutation_epoch = 7;
+    first.recovery_order_version = 9;
+    first.release_fixed_projection();
+    data.now_micros = micros(2.);
+    data.group_dorms.push(Dorm {
+        position: ("dormitory_1".into(), 0),
+        auto_free: true,
+        ..Default::default()
+    });
+    data.group_recovery_return_micros.insert("g".into(), 70);
+    data.waiting_recovery_names.insert("B".into());
+    data.pending_group_transitions.insert("g".into(), true);
+    data.idle_dorm_search_exhausted = true;
+    let op = &mut data.operators["A"];
+    op.set_position("dormitory_1", 0);
+    op.mood = 9.;
+    op.time_stamp_micros = Some(25);
+    op.depletion_rate = 0.25;
+    op.temporary_dorm_fill = true;
+    op.dorm_mood_fallback = "dormitory_1".into();
+    op.dorm_mood_peers.insert("B".into(), Some(25));
+    op.dorm_recovery_observation = Some(("dormitory_1".into(), 0, 25, 94));
+    op.dorm_recovery_fixed.push(("B".into(), 0, 1));
+    op.refresh_order_rooms = (true, vec!["central".into()]);
+    let mut fast = data.clone_for_fixed_projection();
+    let full = data.clone_for_projection();
+    assert_eq!(storage, fast.operators["A"].name.as_ptr());
+    // Debug shows all observation and planning fields without the private
+    // immutable registry. Check both cleared and newly initialized values.
+    assert_eq!(format!("{fast:?}"), format!("{full:?}"));
+    assert_eq!(
+        data.copy_for_projection().operators["A"]
+            .refresh_order_rooms
+            .1,
+        ["central"]
+    );
+    fast.operators["A"].set_position("central", 0);
+    assert_eq!(data.current_operator("dormitory_1", 0).unwrap().name, "A");
+    assert!(data.current_operator("central", 0).is_none());
+    let nested = fast.clone_for_fixed_projection();
+    assert_eq!(nested.current_operator("central", 0).unwrap().name, "A");
+    nested.release_fixed_projection();
+    fast.release_fixed_projection();
+    let mut other = Op::new("A");
+    other.replacement = vec!["missing".into()];
+    other.native_name = "different".into();
+    data.sync_operator_registration(other);
+    let changed = data.clone_for_fixed_projection();
+    assert_eq!(changed.operators["A"].native_name, "different");
+    assert_eq!(changed.operators["A"].replacement, ["missing"]);
+    changed.release_fixed_projection();
+    w.config["mowerSourcePlan"] = json!({"meeting":[{"agent":"B","replacement":["A"]}]});
+    let rebuilt = make_scheduling_data(&mut w, Some(&data));
+    assert!(rebuilt.has_fixed_roster());
+    let switched = rebuilt.clone_for_fixed_projection();
+    assert_eq!(switched.operators[0].name, "B");
+    assert_eq!(switched.candidate_ids(0).unwrap(), [1]);
+    assert_eq!(switched.fixed_position("meeting", 0), Some(0));
+    assert_eq!(switched.fixed_position("central", 0), None);
 }

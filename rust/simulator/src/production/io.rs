@@ -28,20 +28,23 @@ impl Production {
     }
 
     pub fn native_remaining_seconds(&self, room: &str, f: &Frame) -> Result<f64> {
-        let station = self
+        let (index, _, station) = self
             .stations
-            .get(room)
+            .get_full(room)
             .with_context(|| format!("Native trade facility is unavailable: {room}"))?;
         let Some(active) = &station.active else {
             return Ok(0.0);
         };
-        let factor = if active.affected() {
-            f.evaluations[room].efficiency_percent / 100.0
-        } else {
+        let clock = &self.trade_clocks[index];
+        let factor = if !active.affected() {
             1.0
+        } else if self.cached.matches(f) {
+            clock.factor
+        } else {
+            f.evaluations[room].efficiency_percent / 100.0
         };
         ensure!(factor > 0.0, "Native trade timer is unavailable: {room}");
-        Ok((active.remaining / factor * 60.0).max(0.0))
+        Ok((clock.remaining / factor * 60.0).max(0.0))
     }
 
     pub fn native_collect_recycle_items(&mut self, w: &mut World) -> Result<()> {

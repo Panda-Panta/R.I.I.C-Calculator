@@ -1,7 +1,7 @@
 //! Room membership for the simulator's append-only roster. A member's bit is
 //! its registration ordinal. Actual slot numbers stay on Op so a room read
 //! between the two setters observes the same intermediate collision as Mower.
-use super::{Data, Op};
+use super::{Data, Op, index::RosterIndex};
 use crate::Map;
 use std::sync::{
     Arc,
@@ -17,6 +17,7 @@ type RoomMasks = Map<[AtomicU64; WORDS]>;
 pub struct LiveRooms {
     masks: Option<Arc<RoomMasks>>,
     registered: usize,
+    pub(super) roster: Option<Arc<RosterIndex>>,
 }
 
 #[derive(Default)]
@@ -51,20 +52,22 @@ impl std::fmt::Debug for LiveRooms {
 }
 
 impl Membership {
-    pub(super) fn relocate(&self, old: &str, new: &str) {
-        let Some(masks) = &self.masks else { return };
+    fn mark(&self, room: &str, present: bool) {
+        let Some(mask) = self.masks.as_ref().and_then(|m| m.get(room)) else {
+            return;
+        };
         let word = self.ordinal / 64;
         let bit = 1u64 << (self.ordinal % 64);
-        if !old.is_empty()
-            && let Some(mask) = masks.get(old)
-        {
+        if present {
+            mask[word].fetch_or(bit, Relaxed);
+        } else {
             mask[word].fetch_and(!bit, Relaxed);
         }
-        if !new.is_empty()
-            && let Some(mask) = masks.get(new)
-        {
-            mask[word].fetch_or(bit, Relaxed);
-        }
+    }
+
+    pub(super) fn relocate(&self, old: &str, new: &str) {
+        self.mark(old, false);
+        self.mark(new, true);
     }
 
     fn attach(op: &mut Op, ordinal: usize, table: &Arc<RoomMasks>) {
@@ -72,7 +75,7 @@ impl Membership {
             masks: Some(Arc::clone(table)),
             ordinal,
         };
-        op.membership.relocate("", &op.current_room);
+        op.membership.mark(&op.current_room, true);
     }
 }
 
@@ -83,6 +86,9 @@ impl Data {
             return;
         }
         let mut masks = RoomMasks::default();
+        // The empty room is the idle pool. An unregistered operator has no
+        // bit here, so attachment and removal are distinct from a departure.
+        masks.insert(String::new(), Default::default());
         for room in self.plan.keys().filter(|room| !room.is_empty()) {
             masks.insert(room.clone(), Default::default());
         }
@@ -90,10 +96,8 @@ impl Data {
         for (index, op) in self.operators.values_mut().enumerate() {
             Membership::attach(op, index, &table);
         }
-        self.live_rooms = LiveRooms {
-            masks: Some(table),
-            registered,
-        };
+        self.live_rooms.masks = Some(table);
+        self.live_rooms.registered = registered;
     }
 
     pub fn sync_operator_registration(&mut self, mut op: Op) {
@@ -101,23 +105,28 @@ impl Data {
         let count = self.operators.len();
         let (id, old) = self.operators.insert_full(op.name.clone(), op);
         self.pos_mutation_epoch += 1;
+        if self.live_rooms.roster.is_some() {
+            // Replacements retain the ordinal but can change all its bindings.
+            self.index_roster();
+        }
         let Some(table) = &self.live_rooms.masks else {
             return;
         };
         if count != self.live_rooms.registered || id >= WORDS * 64 {
             // An external structural change invalidates the registration ordinals.
-            self.live_rooms = LiveRooms::default();
+            self.live_rooms.masks = None;
+            self.live_rooms.registered = 0;
             return;
         }
         if let Some(previous) = old {
-            previous.membership.relocate(&previous.current_room, "");
+            previous.membership.mark(&previous.current_room, false);
         }
         Membership::attach(&mut self.operators[id], id, table);
         self.live_rooms.registered = self.operators.len();
     }
 
     #[inline]
-    pub(super) fn resident_ids<'a>(&'a self, room: &'a str) -> impl Iterator<Item = usize> + 'a {
+    pub(crate) fn resident_ids<'a>(&'a self, room: &'a str) -> impl Iterator<Item = usize> + 'a {
         let registered = self.operators.len();
         let mask = self
             .live_rooms

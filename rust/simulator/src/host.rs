@@ -24,7 +24,7 @@ pub struct Host {
     pub(crate) rates: Rates,
     recovery: Recovery,
     layout: Layout,
-    placement: Placement,
+    pub(crate) placement: Placement,
     bound_at: f64,
     check_sessions: bool,
     work_dirty: bool,

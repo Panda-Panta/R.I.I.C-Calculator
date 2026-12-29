@@ -107,6 +107,22 @@ impl<'a> Address<'a> {
         }
     }
 
+    pub(super) fn at_regular(
+        id: usize,
+        name: &'a str,
+        room: &'a str,
+        index: usize,
+        bed: usize,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            room,
+            index,
+            regular: Some(bed),
+        }
+    }
+
     fn destination(self, data: &mut Data) -> Option<&mut Dorm> {
         if let Some(i) = self.regular {
             Some(&mut data.dorms[i])

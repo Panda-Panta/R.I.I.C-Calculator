@@ -39,6 +39,7 @@ pub fn get_resting_plan(
             options,
             tasks: &options.tasks,
             admissions: &mut admissions,
+            fixed: None,
         },
     );
     options.dorm_admissions = admissions;
@@ -185,6 +186,10 @@ fn legacy_plan(
 }
 
 fn merge_plan(data: &Data, plan: &mut Plan, next: Plan, shared: bool) {
+    if plan.is_empty() {
+        *plan = next;
+        return;
+    }
     for (room, row) in next {
         if let Some(target) = plan.get_mut(&room) {
             for (index, (dest, name)) in target.iter_mut().zip(row).enumerate() {
@@ -208,13 +213,153 @@ pub(super) struct AdmissionContext<'a, 'b> {
     pub options: &'a RestingOptions<'b>,
     pub tasks: &'a [Task],
     pub admissions: &'a mut Map<String>,
+    pub fixed: Option<&'a FixedPosts>,
 }
 
 struct Admission {
     next: Plan,
-    matched: Map<String>,
+    matched: Vec<String>,
     beds: Vec<Dorm>,
     superseded: Set,
+}
+
+/// The indexed and augmenting matchers differ only in how they locate
+/// a cover. Both read the same current position, mood and reservations.
+fn cover_available(
+    data: &Data,
+    owner: &Op,
+    target: &Op,
+    name: &str,
+    member: bool,
+    options: &RestingOptions,
+) -> bool {
+    if data.excluded_candidates.contains(name)
+        || options.reserved_names.contains(name)
+        || data.reserved_product_replacements.contains(name)
+        || options.mastery_busy.contains(name)
+    {
+        return false;
+    }
+    let in_slot = target.current_room == owner.room && target.current_index == owner.index;
+    let departing =
+        member && target.current_room == target.room && target.current_index == target.index;
+    let dorm = owner.room.starts_with("dorm");
+    (target.current_room.is_empty() || target.is_resting() || in_slot || departing)
+        && (dorm || in_slot || !data.replacement_exhausted(name, Some(owner)))
+        && (in_slot
+            || departing
+            || !options
+                .dorm_replacements
+                .as_ref()
+                .is_some_and(|s| s.contains(name)))
+        && (dorm || target.current_room != owner.room || member || in_slot)
+}
+
+/// One distinct low-priority cover per primary work post. The mask is
+/// indexed by registration order, so it also identifies exactly which
+/// residents would leave a bed. Large or ambiguous rosters retain the
+/// general matching path. Only the fixed, revision-keyed roster builds this.
+#[derive(Debug)]
+pub(super) struct FixedPosts {
+    posts: Vec<(usize, usize)>,
+    covers: u128,
+}
+
+impl FixedPosts {
+    pub(super) fn compile(data: &Data, names: &[String]) -> Option<Self> {
+        if names.is_empty()
+            || data.operators.contains_key("Current")
+            || data.dorms.iter().any(|b| !b.position.0.starts_with("dorm"))
+        {
+            return None;
+        }
+        let mut posts = Vec::with_capacity(names.len());
+        let mut covers = 0u128;
+        for name in names {
+            let (owner, _, op) = data.operators.get_full(name)?;
+            let [target] = op.replacement.as_slice() else {
+                return None;
+            };
+            let (cover, _, replacement) = data.operators.get_full(target)?;
+            if !data.is_group_shift_anchor(op)
+                || op.multi_group()
+                || op.room.is_empty()
+                || !op.shift_group.is_empty()
+                || replacement.is_high()
+                || op.name != *name
+                || replacement.name != *target
+                || matches!(target.as_str(), "" | "Current" | "Free")
+                || slot(&data.plan, &op.room, op.index) != Some(name.as_str())
+                || cover >= u128::BITS as usize
+                || covers & (1 << cover) != 0
+            {
+                return None;
+            }
+            covers |= 1 << cover;
+            posts.push((owner, cover));
+        }
+        Some(Self { posts, covers })
+    }
+
+    /// With no preceding moves or queued dorm claims, this group has one
+    /// possible assignment and all its workers require the same checks.
+    /// Defer sorting and creating owned room rows until capacity is feasible.
+    fn choose(
+        &self,
+        data: &Data,
+        names: &[String],
+        transitions: &Map<bool>,
+        options: &RestingOptions,
+    ) -> Option<Admission> {
+        let mut leaving = false;
+        for &(owner, cover) in &self.posts {
+            let op = &data.operators[owner];
+            let target = &data.operators[cover];
+            if !cover_available(data, op, target, &target.name, false, options) {
+                return None;
+            }
+            leaving |= target.is_resting();
+        }
+        if !can_fit(data, names, &options.reserved_slots, |bed| {
+            leaving
+                && data
+                    .operators
+                    .get_index_of(&bed.name)
+                    .is_some_and(|i| i < u128::BITS as usize && self.covers & (1 << i) != 0)
+        }) {
+            return None;
+        }
+        let agents = ordered_agents(data, names, options)?;
+        let mut next = Plan::default();
+        for name in agents.iter() {
+            let op = &data.operators[name];
+            write_slot(
+                &mut next,
+                &op.room,
+                data.plan[&op.room].len(),
+                op.index as usize,
+                &op.replacement[0],
+            );
+        }
+        let beds = select_beds(
+            data,
+            &agents,
+            &next,
+            &options.reserved_slots,
+            transitions,
+            true,
+        )?;
+        let matched = agents
+            .iter()
+            .map(|name| data.operators[name].replacement[0].clone())
+            .collect();
+        Some(Admission {
+            next,
+            matched,
+            beds,
+            superseded: Set::default(),
+        })
+    }
 }
 
 pub(super) fn alpha_plan(
@@ -341,9 +486,14 @@ pub(super) fn alpha_plan(
         let mut seen = Set::default();
         existing.retain(|n| !admission.superseded.contains(n) && seen.insert(n.clone()));
     }
-    for cover in admission.matched.into_values() {
-        if !existing.contains(&cover) {
-            existing.push(cover)
+    // Both the augmented matching and the fixed mask guarantee unique covers.
+    if existing.is_empty() {
+        *existing = admission.matched;
+    } else {
+        for cover in admission.matched {
+            if !existing.contains(&cover) {
+                existing.push(cover)
+            }
         }
     }
     merge_plan(data, plan, admission.next, shared);
@@ -365,6 +515,22 @@ fn choose_admission(
     context: &AdmissionContext,
 ) -> Option<Admission> {
     let options = context.options;
+    if let Some(fixed) = context.fixed
+        && own_posts
+        && !shared
+        && existing.is_empty()
+        && context.admissions.is_empty()
+        && fixed
+            .posts
+            .iter()
+            .all(|&(i, _)| !data.operators[i].is_resting())
+        && !context.tasks.iter().any(|t| {
+            (t.kind == Kind::ShiftOff || t.retains_execution())
+                && t.plan.keys().any(|room| room.starts_with("dorm"))
+        })
+    {
+        return fixed.choose(data, names, transitions, options);
+    }
     let agents = ordered_agents(data, names, options)?;
     let already_resting: Set = agents
         .iter()
@@ -451,35 +617,20 @@ fn choose_admission(
                 return false;
             };
             if already_resting.contains(n)
-                || data.excluded_candidates.contains(n)
-                || options.reserved_names.contains(n)
-                || data.reserved_product_replacements.contains(n)
-                || options.mastery_busy.contains(n)
                 || existing.contains(n) && !superseded.contains(n) && prior != Some(n.as_str())
             {
                 return false;
             }
-            let in_slot = target.current_room == op.room && target.current_index == op.index;
-            let same_group = if op.multi_group() {
-                binding_groups
-                    .iter()
-                    .any(|g| same_group_primary_replacement(data, op, n, g))
-            } else {
-                same_group_primary_replacement(data, op, n, &op.group)
-            };
-            let member = same_group && agents.contains(n);
-            let departing = member
-                && target.current_room == target.room
-                && target.current_index == target.index;
-            (target.current_room.is_empty() || target.is_resting() || in_slot || departing)
-                && (dorm || in_slot || !data.replacement_exhausted(n, Some(candidates)))
-                && (in_slot
-                    || departing
-                    || !options
-                        .dorm_replacements
-                        .as_ref()
-                        .is_some_and(|s| s.contains(n)))
-                && (dorm || target.current_room != op.room || member || in_slot)
+            let member = target.is_high()
+                && agents.contains(n)
+                && if op.multi_group() {
+                    binding_groups
+                        .iter()
+                        .any(|g| same_group_primary_replacement(data, op, n, g))
+                } else {
+                    same_group_primary_replacement(data, op, n, &op.group)
+                };
+            cover_available(data, candidates, target, n, member, options)
         };
         if single {
             let cover = &op.replacement[0];
@@ -590,43 +741,65 @@ fn choose_admission(
                     );
                 }
             }
-            if !shared && !can_fit(data, &resting, &combined, &reserved_slots) {
+            if !shared
+                && !can_fit(data, &resting, &reserved_slots, |bed| {
+                    slot(&combined, &bed.position.0, bed.position.1)
+                        .is_some_and(|n| !n.is_empty() && n != "Current" && n != bed.name)
+                        || combined.values().any(|r| r.contains(&bed.name))
+                })
+            {
                 continue;
             }
-            let priority = if shared || !queued.is_empty() {
-                None
-            } else {
-                try_priority_dorm_admissions(data, &resting, &combined, &reserved_slots)
-            };
-            priority.or_else(|| {
-                let active: Set = transitions
-                    .iter()
-                    .filter(|(_, v)| **v)
-                    .map(|(group, _)| group.clone())
-                    .collect();
-                let mut projected = project_arrangements(data, &[&combined]);
-                let assigned = assign_dorm_group(
-                    &mut projected,
-                    &resting,
-                    (!active.is_empty()).then_some(&active),
-                    None,
-                    &combined,
-                    &reserved_slots,
-                );
-                projected.release_projection();
-                assigned
-            })
+            select_beds(
+                data,
+                &resting,
+                &combined,
+                &reserved_slots,
+                transitions,
+                !shared && queued.is_empty(),
+            )
         };
         if let Some(beds) = beds {
             return Some(Admission {
                 next: attempt,
-                matched: first,
+                matched: first.into_values().collect(),
                 beds,
                 superseded,
             });
         }
     }
     None
+}
+
+fn select_beds(
+    data: &Data,
+    resting: &[String],
+    plan: &Plan,
+    reserved_slots: &Set,
+    transitions: &Map<bool>,
+    priority: bool,
+) -> Option<Vec<Dorm>> {
+    if priority
+        && let Some(beds) = try_priority_dorm_admissions(data, resting, plan, reserved_slots)
+    {
+        return Some(beds);
+    }
+    let active: Set = transitions
+        .iter()
+        .filter(|(_, v)| **v)
+        .map(|(group, _)| group.clone())
+        .collect();
+    let mut projected = project_arrangements(data, &[plan]);
+    let assigned = assign_dorm_group(
+        &mut projected,
+        resting,
+        (!active.is_empty()).then_some(&active),
+        None,
+        plan,
+        reserved_slots,
+    );
+    projected.release_projection();
+    assigned
 }
 
 /// Earlier shifts win when several queued operations claim the same bed.
@@ -659,7 +832,12 @@ fn queued_admissions(data: &Data, tasks: &[Task]) -> Map<String> {
 
 /// Reject an impossible admission before creating a complete projection.
 /// This is an upper bound. Actual ownership is resolved by assign_dorm_group.
-fn can_fit(data: &Data, resting: &[String], allocation: &Plan, reserved: &Set) -> bool {
+fn can_fit(
+    data: &Data,
+    resting: &[String],
+    reserved: &Set,
+    vacated: impl Fn(&Dorm) -> bool,
+) -> bool {
     let mut required = 0;
     let mut tier = 7;
     for name in resting {
@@ -694,10 +872,7 @@ fn can_fit(data: &Data, resting: &[String], allocation: &Plan, reserved: &Set) -
         {
             return true;
         }
-        if slot(allocation, room, *index)
-            .is_some_and(|n| !n.is_empty() && n != "Current" && n != name)
-            || allocation.values().any(|r| r.contains(name))
-        {
+        if vacated(bed) {
             return true;
         }
         if data.free_room_excluded(name) {

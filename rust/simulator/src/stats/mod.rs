@@ -13,7 +13,10 @@ pub use score::{
     simulation_output_orders, virtual_gold_equivalent,
 };
 
-use crate::{EPS, Frame, Map, Rates, Value, World};
+use crate::{
+    EPS, Frame, Map, Rates, Set, Value, World,
+    placement::{Placement, UNREGISTERED},
+};
 use anyhow::{Result, ensure};
 use serde_json::json;
 
@@ -37,7 +40,6 @@ struct OperatorStats {
     exhausted: f64,
     rest: f64,
     permanent: f64,
-    role: Role,
 }
 
 impl OperatorStats {
@@ -79,12 +81,12 @@ impl Default for Team {
     }
 }
 impl Team {
-    fn names<'a>(&'a self, ops: &'a Map<OperatorStats>) -> Vec<&'a str> {
+    fn names<'a>(&'a self, ops: &'a Set) -> Vec<&'a str> {
         match self {
             Self::Slots(slots) => slots
                 .iter()
                 .filter(|&&i| i != EMPTY)
-                .map(|&i| ops.get_index(i).unwrap().0.as_str())
+                .map(|&i| ops[i].as_str())
                 .collect(),
             Self::Names(ids) => ids.iter().map(String::as_str).collect(),
         }
@@ -96,7 +98,6 @@ type Teams = indexmap::IndexMap<Team, f64, rustc_hash::FxBuildHasher>;
 #[derive(Default)]
 struct RoomStats {
     kind: String,
-    efficiency: f64,
     percent_hours: f64,
     occupied: f64,
     teams: Teams,
@@ -116,7 +117,7 @@ impl RoomStats {
         }
     }
 
-    fn place(&mut self, id: &str, index: Option<usize>, ops: &Map<OperatorStats>) {
+    fn place(&mut self, id: &str, index: Option<usize>, ops: &Set) {
         // A name seen before its morale row must retain that representation
         // if the scheduler later registers it, or the team would be split.
         let index = if index.is_none() {
@@ -175,7 +176,7 @@ impl RoomStats {
         self.teams[self.current] += dt;
     }
 
-    fn report(&self, id: &str, observed: f64, ops: &Map<OperatorStats>) -> Value {
+    fn report(&self, id: &str, observed: f64, ops: &Set) -> Value {
         let teams: Vec<_> = self
             .teams
             .iter()
@@ -195,7 +196,11 @@ impl RoomStats {
 pub struct Stats {
     warmup: f64,
     observed: f64,
-    operators: Map<OperatorStats>,
+    ids: Set,
+    operators: Vec<OperatorStats>,
+    roles: Vec<Role>,
+    duties: Vec<Role>,
+    duty_revision: Option<u64>,
     rooms: Map<RoomStats>,
     clues: clues::Reception,
     roster_key: Option<(u64, u64, usize)>,
@@ -205,12 +210,13 @@ pub struct Stats {
     resting: Vec<usize>,
     room_slots: Vec<Slot>,
     efficiency_revision: u64,
+    efficiency: Vec<f64>,
+    frame_order: bool,
 }
 
 struct Slot {
     room: Option<usize>,
     primary: Option<usize>,
-    previous: Option<usize>,
 }
 
 impl Stats {
@@ -233,7 +239,13 @@ impl Stats {
         let mut stats = Self {
             warmup: w.options["warmupHours"].as_f64().unwrap_or(0.),
             observed: 0.,
-            operators: Map::with_capacity_and_hasher(w.morale.len(), Default::default()),
+            ids: Set::with_capacity_and_hasher(w.morale.len(), Default::default()),
+            operators: Vec::with_capacity(w.morale.len()),
+            roles: Vec::with_capacity(w.morale.len()),
+            duties: Vec::with_capacity(w.morale.len()),
+            duty_revision: None,
+            efficiency: vec![0.; rooms.len()],
+            frame_order: false,
             rooms,
             clues: clues::Reception::new(w.positions.len()),
             roster_key: None,
@@ -259,18 +271,19 @@ impl Stats {
                 .or_else(|| w.config["initialMorale"][id].as_f64())
                 .or_else(|| w.schedule["assumptions"]["initialMorale"].as_f64())
                 .unwrap_or(*mood);
-            self.operators.insert(
-                id.clone(),
-                OperatorStats {
-                    initial,
-                    ..Default::default()
-                },
-            );
+            if !self.ids.insert(id.clone()) {
+                continue;
+            }
+            self.duties.push(Role::Idle);
+            self.operators.push(OperatorStats {
+                initial,
+                ..Default::default()
+            });
         }
     }
 
     pub fn advance(&mut self, w: &World, f: &Frame, dt: f64) -> Result<()> {
-        self.observe::<false>(w, f, dt, None, None)
+        self.observe::<false>(w, f, dt, None, None, None)
     }
 
     pub fn advance_with_rates(
@@ -281,7 +294,7 @@ impl Stats {
         rates: &Rates,
     ) -> Result<()> {
         let slopes = crate::morale::derivatives(w, rates);
-        self.observe::<false>(w, f, dt, Some(&slopes), None)
+        self.observe::<false>(w, f, dt, Some(&slopes), None, None)
     }
 
     /// The host changes projection_revision whenever physical assignments
@@ -294,21 +307,29 @@ impl Stats {
         slopes: &Map<f64>,
         projection_revision: u64,
     ) -> Result<()> {
-        self.observe::<false>(w, f, dt, Some(slopes), Some(projection_revision))
+        self.observe::<false>(w, f, dt, Some(slopes), Some(projection_revision), None)
     }
 
     /// The simulation host keeps morale and slopes in identical, append-only
     /// order. Only a physical move, a backup switch or a new morale row can
     /// change the role of an operator. Production revisions are independent.
-    pub(crate) fn advance_native(
+    pub(crate) fn advance_placed(
         &mut self,
         w: &World,
         f: &Frame,
         dt: f64,
         slopes: &Map<f64>,
         physical_revision: u64,
+        placement: &Placement,
     ) -> Result<()> {
-        self.observe::<true>(w, f, dt, Some(slopes), Some(physical_revision))
+        self.observe::<true>(
+            w,
+            f,
+            dt,
+            Some(slopes),
+            Some(physical_revision),
+            Some(placement),
+        )
     }
 
     fn observe<const NATIVE: bool>(
@@ -318,6 +339,7 @@ impl Stats {
         dt: f64,
         slopes: Option<&Map<f64>>,
         revision: Option<u64>,
+        placement: Option<&Placement>,
     ) -> Result<()> {
         let end = w.time + dt;
         ensure!(
@@ -333,7 +355,7 @@ impl Stats {
         }
         let key = revision.map(|r| (r, w.config_revision, w.morale.len()));
         if key.is_none() || key != self.roster_key {
-            self.refresh_roster(w);
+            self.refresh_roster(w, placement);
             self.roster_key = key;
         }
         for &index in &self.resting {
@@ -341,17 +363,22 @@ impl Stats {
         }
         // A zero-morale worker with a positive derivative is productive.
         // Standalone calls can supply externally reordered or sparse maps.
-        let exhausted = |index: usize, id: &str| {
+        let exhausted = |index: usize| {
             if NATIVE {
                 w.morale[index] <= 0. && slopes.unwrap()[index] <= 0.
             } else {
+                let id = &self.ids[index];
                 w.morale.get(id).copied().unwrap_or(0.) <= 0.
-                    && slopes.unwrap_or(&f.morale).get(id).copied().unwrap_or(0.) <= 0.
+                    && slopes
+                        .map_or_else(|| f.morale.get(id), |rates| rates.get(id))
+                        .copied()
+                        .unwrap_or(0.)
+                        <= 0.
             }
         };
         for &index in &self.main {
-            let (id, op) = self.operators.get_index_mut(index).unwrap();
-            if exhausted(index, id) {
+            let op = &mut self.operators[index];
+            if exhausted(index) {
                 op.exhausted += dt;
             } else {
                 op.work += dt;
@@ -359,9 +386,9 @@ impl Stats {
             }
         }
         for &index in &self.permanent {
-            let (id, op) = self.operators.get_index_mut(index).unwrap();
+            let op = &mut self.operators[index];
             op.permanent += dt;
-            if exhausted(index, id) {
+            if exhausted(index) {
                 op.exhausted += dt;
             } else {
                 op.work += dt;
@@ -369,8 +396,8 @@ impl Stats {
             }
         }
         for &index in &self.substitutes {
-            let (id, op) = self.operators.get_index_mut(index).unwrap();
-            if exhausted(index, id) {
+            let op = &mut self.operators[index];
+            if exhausted(index) {
                 op.exhausted += dt;
             } else {
                 op.work += dt;
@@ -383,33 +410,38 @@ impl Stats {
             self.refresh_efficiencies(f)?;
             self.efficiency_revision = if NATIVE { f.revision } else { 0 };
         }
-        for room in self.rooms.values_mut() {
-            room.sample(room.efficiency, dt);
+        for (room, &rate) in self.rooms.values_mut().zip(&self.efficiency) {
+            room.sample(rate, dt);
         }
         self.observed += dt;
         Ok(())
     }
 
+    pub(crate) fn ordered_efficiencies(&self) -> Option<&[f64]> {
+        self.frame_order.then_some(&self.efficiency)
+    }
     fn refresh_efficiencies(&mut self, f: &Frame) -> Result<()> {
         // Production evaluations follow projected output-room order.
-        for (i, (id, room)) in self.rooms.iter_mut().enumerate() {
-            room.efficiency = match f.evaluations.get_index(i) {
+        let recycle = f.level("recycle") > 0;
+        self.frame_order = self.rooms.len() == f.evaluations.len() + usize::from(recycle);
+        for (i, id) in self.rooms.keys().enumerate() {
+            self.efficiency[i] = match f.evaluations.get_index(i) {
                 Some((key, value)) if key == id && id != "recycle" => value.efficiency_percent,
-                _ if id == "recycle" && f.level("recycle") > 0 => try_recycle_efficiency(f, false)?,
-                _ => f.evaluations.get(id).map_or(0., |r| r.efficiency_percent),
+                _ if id == "recycle" && recycle => {
+                    self.frame_order &= i == f.evaluations.len();
+                    try_recycle_efficiency(f, false)?
+                }
+                _ => {
+                    self.frame_order = false;
+                    f.evaluations.get(id).map_or(0., |r| r.efficiency_percent)
+                }
             };
         }
         Ok(())
     }
 
-    fn refresh_roster(&mut self, w: &World) {
-        for op in self.operators.values_mut() {
-            op.role = Role::Idle;
-        }
-        self.main.clear();
-        self.permanent.clear();
-        self.substitutes.clear();
-        self.resting.clear();
+    fn refresh_duties(&mut self, w: &World, placement: Option<&Placement>) {
+        self.duties.fill(Role::Idle);
         if w.morale.len() > self.operators.len() {
             self.register(w);
         }
@@ -421,51 +453,73 @@ impl Stats {
             self.room_slots.clear();
             self.room_slots.extend(w.positions.iter().map(|p| Slot {
                 room: self.rooms.get_index_of(&p.room_id),
-                primary: self.operators.get_index_of(&p.primary),
-                previous: None,
+                primary: self.ids.get_index_of(&p.primary),
             }));
         }
-        for (p, slot) in w.positions.iter().zip(&mut self.room_slots) {
-            let Some(id) = w.occupants.get(&p.id).filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            // A physical swap usually changes only a handful of occupants.
-            // Retain last known dense indices across unrelated moves.
-            let index = if id == &p.primary {
-                slot.primary
-            } else if let Some(i) = slot.previous
-                && self.operators.get_index(i).unwrap().0 == id
-            {
-                Some(i)
-            } else {
-                slot.previous = self.operators.get_index_of(id);
-                slot.previous
+        for (pos, (p, slot)) in w.positions.iter().zip(&self.room_slots).enumerate() {
+            let (id, index) = match placement {
+                Some(state) => match state.occupants[pos] {
+                    None => continue,
+                    Some(UNREGISTERED) => (&w.occupants[&p.id], None),
+                    Some(i) => (&self.ids[i], Some(i)),
+                },
+                None => {
+                    let Some(id) = w.occupants.get(&p.id).filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    (id, self.ids.get_index_of(id))
+                }
             };
             if let Some(i) = index {
-                let op = &mut self.operators[i];
+                let role = &mut self.duties[i];
                 if p.dormitory {
-                    op.role = Role::Rest;
-                } else if matches!(op.role, Role::Idle) {
+                    *role = Role::Rest;
+                } else if matches!(*role, Role::Idle) {
                     let main = slot.primary == Some(i);
-                    op.role = Role::Work {
+                    *role = Role::Work {
                         main,
                         permanent: main && p.permanent,
                     };
                 }
             }
             if let Some(r) = slot.room {
-                self.rooms[r].place(id, index, &self.operators);
+                self.rooms[r].place(id, index, &self.ids);
             }
         }
+        for room in self.rooms.values_mut() {
+            room.refresh_team();
+        }
+    }
+
+    fn refresh_roster(&mut self, w: &World, placement: Option<&Placement>) {
+        // Moving a bed alone cannot change physical teams or work positions.
+        let revision = placement.map(|p| p.duty_revision);
+        if revision.is_none() || self.duty_revision != revision {
+            self.refresh_duties(w, placement);
+            self.duty_revision = revision;
+        }
+        self.main.clear();
+        self.permanent.clear();
+        self.substitutes.clear();
+        self.resting.clear();
+        self.roles.clone_from(&self.duties);
         // During an arrangement, a bed may overlap a work slot. Rest wins
         // over the first work position, even for permanent primary duties.
-        for id in w.beds.values() {
-            if let Some(op) = self.operators.get_mut(id) {
-                op.role = Role::Rest;
+        if let Some(state) = placement {
+            for bed in &state.bed_order.entries {
+                if bed.operator != UNREGISTERED {
+                    self.roles[bed.operator] = Role::Rest;
+                }
+            }
+        } else {
+            for id in w.beds.values() {
+                if let Some(i) = self.ids.get_index_of(id) {
+                    self.roles[i] = Role::Rest;
+                }
             }
         }
-        for (i, op) in self.operators.values().enumerate() {
-            match op.role {
+        for (i, &role) in self.roles.iter().enumerate() {
+            match role {
                 Role::Idle => (),
                 Role::Rest => self.resting.push(i),
                 Role::Work {
@@ -475,23 +529,21 @@ impl Stats {
                 Role::Work { .. } => self.substitutes.push(i),
             }
         }
-        for room in self.rooms.values_mut() {
-            room.refresh_team();
-        }
     }
 
     pub fn finish(&mut self, w: &World, report: &mut Value) {
         report["observedHours"] = self.observed.into();
         report["operators"] = Value::Array(
-            self.operators
+            self.ids
                 .iter()
+                .zip(&self.operators)
                 .map(|(id, op)| op.report(id, w, self.observed))
                 .collect(),
         );
         report["rooms"] = Value::Array(
             self.rooms
                 .iter()
-                .map(|(id, room)| room.report(id, self.observed, &self.operators))
+                .map(|(id, room)| room.report(id, self.observed, &self.ids))
                 .collect(),
         );
         report["receptionClues"] = self.clues.report();

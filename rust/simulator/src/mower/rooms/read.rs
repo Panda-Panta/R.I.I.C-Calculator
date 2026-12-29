@@ -4,7 +4,7 @@ use super::{
         Address, measured_dorm_departure, refresh_dorm_time, should_read_mood, timer_requested,
         update_detail,
     },
-    physical::{physical_rate, write_name},
+    physical::{physical_rate, read_physical, write_name},
 };
 use crate::{
     Host, Map, Plan, Set, Value, World, catalog, micros,
@@ -261,8 +261,17 @@ pub(super) fn observe(
 ) -> Result<()> {
     s.observation_revision += 1;
     let length = s.data.plan.get(room).map_or(5, Vec::len);
-    let scratch = s.room_buffers.read_physical(w, room, length);
-    let names = &scratch[..length];
+    // Managed rows reference immutable actor names and ordinal addresses.
+    // Keep the ordinary map lookup for public, unindexed and custom layouts.
+    let mut scratch = std::mem::take(&mut s.room_buffers.names);
+    let view = if s.room_buffers.managed {
+        s.room_buffers.physical.view(w, room, length)
+    } else {
+        None
+    };
+    if view.is_none() {
+        read_physical(&mut s.room_buffers.slots, &mut scratch, w, room, length);
+    }
     let dorm = room.starts_with("dorm");
     let alpha = s.data.alpha;
     let now = s.data.now_micros;
@@ -279,11 +288,25 @@ pub(super) fn observe(
         })
         .map(|t| t.kind);
 
-    for (index, name) in names.iter().enumerate() {
-        if name.is_empty() {
-            continue;
-        }
-        let registered = s.data.operators.get_index_of(name);
+    for index in 0..length {
+        let (name, operator, morale, regular) = if let Some(view) = &view {
+            let Some(occupant) = view.occupant(index) else {
+                continue;
+            };
+            (
+                occupant.name,
+                occupant.operator,
+                occupant.morale,
+                occupant.regular,
+            )
+        } else {
+            let name = &scratch[index];
+            if name.is_empty() {
+                continue;
+            }
+            (name, None, None, None)
+        };
+        let registered = operator.or_else(|| s.data.operators.get_index_of(name));
         let Some(id) = registered.or_else(|| {
             register_idle(&mut s.data, w, host, name);
             s.data.operators.get_index_of(name)
@@ -297,7 +320,11 @@ pub(super) fn observe(
                 && plan[index] != "Current"
                 && !plan.contains(name)
         });
-        let requested = timer_requested(&s.data, room, index, task.as_deref(), read.times);
+        let requested = if regular.is_some() {
+            !fia || read.times.contains(&index)
+        } else {
+            timer_requested(&s.data, room, index, task.as_deref(), read.times)
+        };
         let measure = departing && !fia
             || requested && (!dorm || !fia)
             || should_read_mood(now, op, room, requested, task.as_deref(), first);
@@ -307,7 +334,10 @@ pub(super) fn observe(
             s.room_buffers.prior_room.clone_from(&op.current_room);
         }
         let physical = if measure || requested {
-            w.morale.get(name).copied().unwrap_or(op.mood)
+            morale.map_or_else(
+                || w.morale.get(name).copied().unwrap_or(op.mood),
+                |id| w.morale[id],
+            )
         } else {
             op.mood
         };
@@ -330,7 +360,11 @@ pub(super) fn observe(
         {
             s.room_buffers.timer_labels.push(label);
         }
-        let address = Address::new(&s.data, id, name, room, index);
+        let address = if let Some(bed) = regular {
+            Address::at_regular(id, name, room, index, bed)
+        } else {
+            Address::new(&s.data, id, name, room, index)
+        };
         let missing = update_detail(
             &mut s.data,
             address,
@@ -408,15 +442,40 @@ pub(super) fn observe(
     let mut name = std::mem::take(&mut s.room_buffers.departure);
     let mut residents = std::mem::take(&mut s.room_buffers.residents);
     s.data.current_residents_into(room, &mut residents);
+    if let Some(view) = view {
+        // Every visible card now has its actual index. An outgoing resident
+        // can still claim that index, including negative or stale positions.
+        residents.retain(|&i| {
+            let op = &s.data.operators[i];
+            view.occupant(op.current_index as usize)
+                .is_none_or(|actual| {
+                    actual
+                        .operator
+                        .map_or_else(|| actual.name != &op.name, |id| id != i)
+                })
+        });
+        // Only a measured departure can require an exact row comparison.
+        // Its task may change between two departures, so keep the real names.
+        if !residents.is_empty() && alpha && dorm && task.is_some() {
+            view.copy_names(&mut scratch);
+        }
+    } else {
+        residents.retain(|&i| !scratch[..length].contains(&s.data.operators[i].name));
+    }
     for &i in &residents {
         let op = &s.data.operators[i];
-        if names.contains(&op.name) {
-            continue;
-        }
         name.clone_from(&op.name);
         let kept = alpha
             && if dorm {
-                measured_dorm_departure(&s.data, op, room, names, task.as_deref(), read.confirmed)
+                task.is_some()
+                    && measured_dorm_departure(
+                        &s.data,
+                        op,
+                        room,
+                        &scratch[..length],
+                        task.as_deref(),
+                        read.confirmed,
+                    )
             } else {
                 read.work_departures.contains(&i)
                     && op.time_stamp_micros == Some(now)
@@ -556,30 +615,56 @@ pub fn read_missing_return_recovery(
     {
         return Ok(());
     }
-    let mut requested = Set::default();
-    let mut groups = Set::default();
+    let requested = &mut s.room_buffers.residents;
+    requested.clear();
     for (room, row) in &task.plan {
         if room.starts_with("dorm") {
             continue;
         }
         for (i, name) in row.iter().enumerate() {
-            if let Some(op) = s.data.operators.get(name)
+            if let Some((id, _, op)) = s.data.operators.get_full(name)
                 && op.room == *room
                 && op.index == i as i32
             {
-                requested.insert(name.clone());
-                if !op.group.is_empty() {
-                    groups.insert(op.group.clone());
-                }
+                requested.push(id);
             }
         }
     }
     if requested.is_empty() {
         return Ok(());
     }
+
+    // A return includes the other resting members of each requested group.
+    // Static rosters can expand just those groups. Dynamic bindings still
+    // use live group membership. Both paths read in registration order.
+    let direct = requested.len();
+    for i in 0..direct {
+        let group = &s.data.operators[requested[i]].group;
+        if group.is_empty()
+            || requested[..i]
+                .iter()
+                .any(|&id| s.data.operators[id].group == *group)
+        {
+            continue;
+        }
+        if let Some(members) = s.data.fixed_group_ids(group) {
+            requested.extend_from_slice(members);
+        } else {
+            requested.extend(
+                s.data
+                    .operators
+                    .values()
+                    .enumerate()
+                    .filter_map(|(id, op)| (op.is_resting() && op.group == *group).then_some(id)),
+            );
+        }
+    }
+    requested.sort_unstable();
+    requested.dedup();
     let mut rooms = Map::<Vec<usize>>::default();
-    for op in s.data.operators.values() {
-        if !op.is_resting() || !requested.contains(&op.name) && !groups.contains(&op.group) {
+    for &id in requested.iter() {
+        let op = &s.data.operators[id];
+        if !op.is_resting() {
             continue;
         }
         if op.time_stamp_micros.is_some()
@@ -624,13 +709,21 @@ pub fn read_agent_mood(s: &mut Scheduler, w: &mut World, host: &mut Host) -> Res
     let train_due = s
         .last_train_mood_read_micros
         .is_none_or(|time| time + micros(2.5) <= now);
-    for op in s.data.operators.values() {
-        if !op.room.is_empty()
-            && op
-                .time_stamp_micros
-                .is_none_or(|time| time + freshness(op, false) < now)
+    let mut check_primary = |op: &Op| {
+        if op
+            .time_stamp_micros
+            .is_none_or(|time| time + freshness(op, false) < now)
         {
             add(&op.room);
+        }
+    };
+    if let Some(ids) = s.data.primary_ids() {
+        for &id in ids {
+            check_primary(&s.data.operators[id]);
+        }
+    } else {
+        for op in s.data.operators.values().filter(|op| !op.room.is_empty()) {
+            check_primary(op);
         }
     }
     if s.data.plan.contains_key("train") && train_due {
@@ -643,15 +736,16 @@ pub fn read_agent_mood(s: &mut Scheduler, w: &mut World, host: &mut Host) -> Res
         }
         // Refreshes may move operators. Re-read current positions for each
         // room. A cover expires at equality, a primary strictly afterwards.
-        let residents = &mut s.room_buffers.residents;
-        s.data.current_residents_into(room, residents);
-        if !residents.is_empty()
-            && residents.iter().all(|&id| {
-                let op = &s.data.operators[id];
-                op.time_stamp_micros
-                    .is_some_and(|time| time + freshness(op, true) > now)
-            })
-        {
+        let fresh = {
+            let mut residents = s.data.resident_ids(room).peekable();
+            residents.peek().is_some()
+                && residents.all(|id| {
+                    let op = &s.data.operators[id];
+                    op.time_stamp_micros
+                        .is_some_and(|time| time + freshness(op, true) > now)
+                })
+        };
+        if fresh {
             continue;
         }
         if room == "train" {

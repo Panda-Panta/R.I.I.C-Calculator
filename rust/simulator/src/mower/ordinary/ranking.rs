@@ -62,11 +62,18 @@ pub(super) struct PlanningIndex {
 struct FixedRoster {
     ranked: Vec<usize>,
     candidates: Vec<Candidate>,
-    groups: Plan,
+    groups: Map<FixedGroup>,
     exhausted: Set,
     has_standby: bool,
     has_dorm_group: bool,
     permanent_rooms: Option<i32>,
+}
+
+#[derive(Debug, Default)]
+struct FixedGroup {
+    names: Vec<String>,
+    has_standby: bool,
+    posts: Option<admission::FixedPosts>,
 }
 
 #[derive(Debug)]
@@ -103,17 +110,17 @@ impl FixedRoster {
     fn new(data: &Data) -> Self {
         let mut ranked = Vec::new();
         let mut candidates = Vec::new();
-        let mut groups = Plan::default();
+        let mut groups = Map::<FixedGroup>::default();
         let exhausted = exhaust_groups(data);
         let mut has_standby = false;
         for (i, op) in data.operators.values().enumerate() {
+            let standby = data.can_standby(op);
             if !op.group.is_empty() {
-                groups
-                    .entry(op.group.clone())
-                    .or_default()
-                    .push(op.name.clone());
+                let group = groups.entry(op.group.clone()).or_default();
+                group.names.push(op.name.clone());
+                group.has_standby |= standby;
             }
-            has_standby |= data.can_standby(op);
+            has_standby |= standby;
             if ranked_worker(data, op) {
                 ranked.push(i);
                 // An excluded worker can close capacity ahead of another
@@ -127,6 +134,9 @@ impl FixedRoster {
                     candidates.push(Candidate::new(i, op));
                 }
             }
+        }
+        for group in groups.values_mut() {
+            group.posts = admission::FixedPosts::compile(data, &group.names);
         }
         let permanent_rooms = data
             .dorms
@@ -405,7 +415,7 @@ pub(super) fn resting(
             ("", std::slice::from_ref(&name))
         } else if let Some((i, group, members)) = cached_group {
             attempted_indices.push(i);
-            (group, members)
+            (group, &members.names)
         } else {
             live_group = op.group.clone();
             attempted.insert(live_group.clone());
@@ -416,6 +426,7 @@ pub(super) fn resting(
             options,
             tasks: &q.tasks,
             admissions: &mut admissions,
+            fixed: cached_group.and_then(|(_, _, group)| group.posts.as_ref()),
         };
         if admission::alpha_plan(
             data,
@@ -463,14 +474,21 @@ fn takeover_exception(
         {
             return true;
         }
-    } else if fixed.is_none_or(|r| r.has_standby) {
-        let members = data.group(&op.group);
-        if members.iter().any(|n| {
-            data.operators
-                .get(n)
-                .is_some_and(|other| data.can_standby(other))
-        }) && !standby_candidates(data, &members).is_empty()
-        {
+    } else if let Some(group) = fixed.and_then(|r| r.groups.get(&op.group)) {
+        if group.has_standby && !standby_candidates(data, &group.names).is_empty() {
+            return true;
+        }
+    } else {
+        // Projections can share the configuration's ordinals, but not the
+        // runtime's name buffers. Materialize names only for an actual standby.
+        let has_standby = match data.fixed_group_ids(&op.group) {
+            Some(ids) => ids.iter().any(|&i| data.can_standby(&data.operators[i])),
+            None => data
+                .operators
+                .values()
+                .any(|other| other.group == op.group && data.can_standby(other)),
+        };
+        if has_standby && !standby_candidates(data, &data.group(&op.group)).is_empty() {
             return true;
         }
     }

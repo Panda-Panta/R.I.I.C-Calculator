@@ -8,6 +8,7 @@ pub mod global;
 mod host;
 mod layout;
 pub mod model;
+mod moods;
 pub mod morale;
 pub mod mower;
 mod placement;

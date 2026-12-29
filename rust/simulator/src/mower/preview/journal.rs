@@ -2,15 +2,41 @@
 //! before the checkpoint and started arrangements are deliberately retained.
 use super::*;
 
+/// While preview is in progress only peer tasks may leave the queue. Its
+/// active entry is the checkpoint, including any edits made by a preceding
+/// split. A direct call without a queued task needs its own snapshot.
+enum Checkpoint {
+    Queued(usize),
+    Detached(Box<Task>),
+}
+
 pub(super) struct Journal {
-    pub original: Task,
+    checkpoint: Checkpoint,
     pub simple: bool,
     removed: Vec<(usize, Task)>,
     fallbacks: Map<String>,
 }
 
 impl Journal {
-    pub fn new(data: &Data, task: &Task, noop: bool) -> Self {
+    pub fn new(data: &Data, task: &mut Task, queue: &mut Queue, noop: bool) -> Self {
+        let checkpoint = if let Some((i, queued)) =
+            queue.iter_mut().enumerate().find(|(_, q)| q.id == task.id)
+        {
+            // Plan equality alone ignores insertion order. A split or a
+            // correction can change either the slots or their replay order.
+            if queued.plan.iter().eq(task.plan.iter()) {
+                let plan = std::mem::take(&mut task.plan);
+                let cached = std::mem::take(&mut queued.plan);
+                queued.clone_from(task);
+                queued.plan = cached;
+                task.plan = plan;
+            } else {
+                queued.clone_from(task);
+            }
+            Checkpoint::Queued(i)
+        } else {
+            Checkpoint::Detached(Box::new(task.clone()))
+        };
         let simple = data.alpha
             && noop
             && !frozen(task)
@@ -22,10 +48,17 @@ impl Journal {
             && task.details.backup_shift_intent.is_none()
             && !data.has_multi_group();
         Self {
-            original: task.clone(),
+            checkpoint,
             simple,
             removed: Vec::new(),
             fallbacks: Map::default(),
+        }
+    }
+
+    pub fn original<'a>(&'a self, queue: &'a Queue) -> &'a Task {
+        match &self.checkpoint {
+            Checkpoint::Queued(i) => &queue[*i],
+            Checkpoint::Detached(task) => task,
         }
     }
 
@@ -37,6 +70,14 @@ impl Journal {
         }
         for i in (0..queue.len()).rev() {
             if coalesced.iter().any(|t| t.id == queue[i].id) {
+                if let Checkpoint::Queued(active) = &mut self.checkpoint {
+                    if i == *active {
+                        continue;
+                    }
+                    if i < *active {
+                        *active -= 1;
+                    }
+                }
                 self.removed.push((i, queue.remove(i)));
             }
         }
@@ -44,6 +85,11 @@ impl Journal {
 
     pub fn restore_pending(&mut self, queue: &mut Queue) {
         while let Some((i, t)) = self.removed.pop() {
+            if let Checkpoint::Queued(active) = &mut self.checkpoint
+                && i <= *active
+            {
+                *active += 1;
+            }
             queue.insert(i, t);
         }
     }
@@ -58,11 +104,12 @@ impl Journal {
     }
 
     pub fn rollback(mut self, data: &mut Data, task: &mut Task, queue: &mut Queue) {
-        if frozen(&self.original) {
+        let original = self.original(queue);
+        if frozen(original) {
             return;
         }
+        task.clone_from(original);
         self.restore_pending(queue);
-        *task = self.original;
         for (name, old) in self.fallbacks {
             if let Some(op) = data.operators.get_mut(&name) {
                 op.dorm_mood_fallback = old;

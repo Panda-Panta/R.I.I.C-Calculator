@@ -17,6 +17,16 @@ pub(super) struct Clock {
     notification_sleep: i64,
 }
 
+/// All entries are discarded on roster replacement. Defer reading the
+/// timings until the original call site so invalid clocks fail at the same
+/// step, including configurations that never perform an arrangement.
+#[derive(Default)]
+pub(super) struct Worker {
+    clock: Option<Clock>,
+    room_delay: Option<i64>,
+    pub device_wake: Option<i64>,
+}
+
 fn safe_duration(value: &Value) -> Option<i64> {
     let n = value.as_f64()?;
     (n.fract() == 0. && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as i64)
@@ -103,6 +113,28 @@ fn recovery_micros(queue: &Queue, now: i64, alpha: bool, adjust_orders: bool) ->
 }
 
 impl Scheduler {
+    pub(super) fn run_clock(&mut self, w: &World) -> Result<Option<Clock>> {
+        let Some(worker) = &mut self.worker else {
+            return Clock::read(w);
+        };
+        if worker.clock.is_none() {
+            worker.clock = Clock::read(w)?;
+        }
+        Ok(worker.clock)
+    }
+
+    pub(super) fn room_delay(&mut self, w: &World) -> Result<i64> {
+        let Some(worker) = &mut self.worker else {
+            return Clock::room_delay(w);
+        };
+        if let Some(delay) = worker.room_delay {
+            return Ok(delay);
+        }
+        let delay = Clock::room_delay(w)?;
+        worker.room_delay = Some(delay);
+        Ok(delay)
+    }
+
     pub(super) fn prepare_run_entry(&mut self, alpha: bool) -> bool {
         let now = self.data.now_micros;
         let before = micros(hours(now));
@@ -328,6 +360,22 @@ impl Scheduler {
         }
         self.queue.sort();
         !empty_due
+    }
+
+    /// Until the next worker settlement only the physical clock can move.
+    /// A certified device wait has no suspended task to retry. Subtract the
+    /// freshly rounded clock, even after a production split or a half tie.
+    #[inline]
+    pub(crate) fn next_action_internal(&mut self, w: &mut World, host: &mut Host) -> Result<f64> {
+        if let Some(wake) = self.worker.as_ref().and_then(|worker| worker.device_wake)
+            && self.config_revision == w.config_revision
+        {
+            let now = micros(w.time);
+            self.data.now_micros = now;
+            return Ok(hours((wake - now).max(0)));
+        }
+        self.planning_index.observe_layout(self.physical_revision);
+        self.next_action_hours(w, host)
     }
 
     /// New physical observations may interrupt an outer sleep. A room or
